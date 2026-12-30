@@ -1,0 +1,456 @@
+namespace collective.core
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct InstanceInfo {
+    pub instance_id: str
+    pub name: str
+    pub slug: str
+    pub public_url: str
+    pub ed25519_pub_hex: str
+    pub org: str
+    pub version: str
+    pub setup_required: bool
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct User {
+    pub id: str
+    pub username: str
+    pub display_name: str
+    pub role: str
+    pub invited_by: str
+    pub disabled: bool
+    pub created_at: i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Invite {
+    pub code: str
+    pub role: str
+    pub created_by: str
+    pub max_uses: i64
+    pub uses: i64
+    pub expires_at: i64
+    pub revoked: bool
+    pub created_at: i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AuthResponse {
+    pub token: str
+    pub user: User
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct NodeGpu {
+    pub id: str
+    pub node_id: str
+    pub gpu_index: i64
+    pub model_name: str
+    pub vram_total_mb: i64
+    pub vram_free_mb: i64
+    pub utilization_pct: i64
+    pub temp_c: i64
+    pub driver_version: str
+    pub available_for_training: bool
+    pub updated_at: i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct NodeModel {
+    pub id: str
+    pub node_id: str
+    pub upstream_model_id: str
+    pub public_model_id: str
+    pub max_concurrency: i64
+    pub context_length: i64
+    pub supports_streaming: bool
+    pub supports_tools: bool
+    pub enabled: bool
+    pub active_slots: i64 = 0
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Node {
+    pub id: str
+    pub owner_user_id: str
+    pub owner_username: str = ""
+    pub name: str
+    pub connection_mode: str
+    pub endpoint_url: str
+    pub backend_type: str
+    pub has_upstream_key: bool = false
+    pub max_concurrency: i64
+    pub priority: i64
+    pub weight: i64
+    pub visibility: str
+    pub status: str
+    pub last_heartbeat_at: i64
+    pub avg_latency_ms: i64
+    pub enabled: bool
+    pub created_at: i64
+    pub active_slots: i64 = 0
+    pub models: Vec<NodeModel> = []
+    pub gpus: Vec<NodeGpu> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct NodeCreated {
+    pub node: Node
+    pub agent_token: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CatalogModel {
+    pub id: str
+    pub total_concurrency: i64
+    pub active_slots: i64
+    pub online_nodes: i64
+    pub avg_latency_ms: i64
+    pub max_context_length: i64
+    pub providers: Vec<str>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ApiKey {
+    pub id: str
+    pub user_id: str
+    pub owner_username: str = ""
+    pub name: str
+    pub key_prefix: str
+    pub allowed_models: Vec<str>
+    pub routing_strategy: str
+    pub fallback_models: Vec<str>
+    pub rpm_limit: i64
+    pub tpm_limit: i64
+    pub monthly_token_limit: i64
+    pub tokens_used_month: i64
+    pub max_concurrency: i64
+    pub expires_at: i64
+    pub revoked: bool
+    pub last_used_at: i64
+    pub created_at: i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ApiKeyCreated {
+    pub api_key: ApiKey
+    pub secret_key: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UsageLog {
+    pub id: str
+    pub api_key_id: str
+    pub user_id: str
+    pub node_id: str
+    pub node_name: str = ""
+    pub requested_model: str
+    pub served_model: str
+    pub prompt_tokens: i64
+    pub completion_tokens: i64
+    pub latency_ms: i64
+    pub ttft_ms: i64
+    pub status_code: i64
+    pub streamed: bool
+    pub error_code: str
+    pub created_at: i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ComputePool {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub owner_user_id: str
+    pub visibility: str
+    pub created_at: i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TrainingJob {
+    pub id: str
+    pub pool_id: str
+    pub submitted_by: str
+    pub submitted_username: str = ""
+    pub name: str
+    pub job_type: str
+    pub base_model: str
+    pub dataset_uri: str
+    pub config_json: str
+    pub min_gpus: i64
+    pub min_vram_gb: i64
+    pub status: str
+    pub assigned_nodes: Vec<str>
+    pub created_at: i64
+    pub started_at: i64
+    pub finished_at: i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FederationPeer {
+    pub id: str
+    pub name: str
+    pub slug: str
+    pub endpoint_url: str
+    pub public_key_hex: str
+    pub direction: str
+    pub status: str
+    pub share_inference: bool
+    pub share_compute: bool
+    pub max_inbound_concurrency: i64
+    pub max_outbound_concurrency: i64
+    pub last_sync_at: i64
+    pub created_at: i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ClusterOverview {
+    pub instance: InstanceInfo
+    pub total_users: i64
+    pub total_nodes: i64
+    pub online_nodes: i64
+    pub tunnel_nodes: i64
+    pub total_models: i64
+    pub active_slots: i64
+    pub total_slots: i64
+    pub total_gpus: i64
+    pub total_vram_mb: i64
+    pub free_vram_mb: i64
+    pub total_requests: i64
+    pub total_tokens: i64
+    pub active_training_jobs: i64
+    pub active_federation_peers: i64
+    pub recent_logs: Vec<UsageLog>
+}
+
+// --- Request DTOs ---
+
+@derive(std.Json)
+pub struct SetupRequest {
+    pub setup_token: str = ""
+    pub username: str
+    pub display_name: str = ""
+    pub password: str
+    pub instance_name: str = ""
+}
+
+@derive(std.Json)
+pub struct LoginRequest {
+    pub username: str
+    pub password: str
+}
+
+@derive(std.Json)
+pub struct RegisterRequest {
+    pub invite_code: str
+    pub username: str
+    pub display_name: str = ""
+    pub password: str
+}
+
+@derive(std.Json)
+pub struct CreateInviteRequest {
+    pub role: str = "member"
+    pub max_uses: i64 = 1
+    pub expires_in_hours: i64 = 168
+}
+
+@derive(std.Json)
+pub struct CreateNodeRequest {
+    pub name: str
+    pub connection_mode: str = "direct"
+    pub endpoint_url: str = ""
+    pub backend_type: str = "openai"
+    pub upstream_api_key: str = ""
+    pub max_concurrency: i64 = 4
+    pub priority: i64 = 100
+    pub weight: i64 = 100
+    pub visibility: str = "collective"
+}
+
+@derive(std.Json)
+pub struct UpdateNodeRequest {
+    pub name: str = ""
+    pub endpoint_url: str = ""
+    pub backend_type: str = ""
+    pub upstream_api_key: str = ""
+    pub max_concurrency: i64 = -1
+    pub priority: i64 = -1
+    pub weight: i64 = -1
+    pub visibility: str = ""
+    pub enabled: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct UpsertModelRequest {
+    pub upstream_model_id: str
+    pub public_model_id: str = ""
+    pub max_concurrency: i64 = 2
+    pub context_length: i64 = 32768
+    pub supports_streaming: bool = true
+    pub supports_tools: bool = true
+    pub enabled: bool = true
+}
+
+@derive(std.Json)
+pub struct CreateApiKeyRequest {
+    pub name: str
+    pub allowed_models: Vec<str> = []
+    pub routing_strategy: str = "balanced"
+    pub fallback_models: Vec<str> = []
+    pub rpm_limit: i64 = 60
+    pub tpm_limit: i64 = 200000
+    pub monthly_token_limit: i64 = 0
+    pub max_concurrency: i64 = 4
+    pub expires_in_days: i64 = 0
+}
+
+@derive(std.Json)
+pub struct UpdateApiKeyRequest {
+    pub name: str = ""
+    pub allowed_models: Option<Vec<str>> = .None
+    pub routing_strategy: str = ""
+    pub fallback_models: Option<Vec<str>> = .None
+    pub rpm_limit: i64 = -1
+    pub tpm_limit: i64 = -1
+    pub monthly_token_limit: i64 = -1
+    pub max_concurrency: i64 = -1
+    pub revoked: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct CreatePoolRequest {
+    pub name: str
+    pub description: str = ""
+    pub visibility: str = "collective"
+}
+
+@derive(std.Json)
+pub struct CreateTrainingJobRequest {
+    pub pool_id: str = ""
+    pub name: str
+    pub job_type: str = "lora"
+    pub base_model: str
+    pub dataset_uri: str = ""
+    pub config_json: str = "{}"
+    pub min_gpus: i64 = 1
+    pub min_vram_gb: i64 = 24
+}
+
+@derive(std.Json)
+pub struct UpdateJobStatusRequest {
+    pub status: str
+}
+
+@derive(std.Json)
+pub struct CreateFederationPeerRequest {
+    pub name: str
+    pub slug: str
+    pub endpoint_url: str
+    pub public_key_hex: str = ""
+    pub direction: str = "mutual"
+    pub share_inference: bool = true
+    pub share_compute: bool = true
+    pub max_inbound_concurrency: i64 = 8
+    pub max_outbound_concurrency: i64 = 8
+}
+
+@derive(std.Json)
+pub struct UpdateFederationPeerRequest {
+    pub status: str = ""
+    pub share_inference: Option<bool> = .None
+    pub share_compute: Option<bool> = .None
+    pub max_inbound_concurrency: i64 = -1
+    pub max_outbound_concurrency: i64 = -1
+}
+
+// --- Agent Tunnel DTOs ---
+
+@derive(std.Json)
+pub struct AgentModelReport {
+    pub upstream_model_id: str
+    pub public_model_id: str = ""
+    pub context_length: i64 = 32768
+}
+
+@derive(std.Json)
+pub struct AgentGpuReport {
+    pub gpu_index: i64
+    pub model_name: str
+    pub vram_total_mb: i64
+    pub vram_free_mb: i64
+    pub utilization_pct: i64 = 0
+    pub temp_c: i64 = 0
+    pub driver_version: str = ""
+    pub available_for_training: bool = true
+}
+
+@derive(std.Json)
+pub struct TunnelHeartbeatRequest {
+    pub hostname: str = ""
+    pub backend_type: str = "openai"
+    pub models: Vec<AgentModelReport> = []
+    pub gpus: Vec<AgentGpuReport> = []
+}
+
+@derive(std.Json)
+pub struct TunnelHeartbeatResponse {
+    pub node_id: str
+    pub node_name: str
+    pub poll_interval_ms: i64
+}
+
+@derive(std.Json)
+pub struct TunnelJob {
+    pub job_id: str
+    pub method: str
+    pub path: str
+    pub upstream_model: str
+    pub body: str
+    pub stream: bool
+}
+
+@derive(std.Json)
+pub struct TunnelChunkRequest {
+    pub status: i64 = 200
+    pub content_type: str = "application/json"
+    pub data: str = ""
+    pub done: bool = false
+    pub error: str = ""
+    pub prompt_tokens: i64 = 0
+    pub completion_tokens: i64 = 0
+}
+
+// --- OpenAI-Compatible DTOs ---
+
+@derive(std.Json)
+pub struct OpenAiModel {
+    pub id: str
+    pub object: str = "model"
+    pub created: i64 = 1700000000
+    pub owned_by: str = "collective"
+}
+
+@derive(std.Json)
+pub struct OpenAiModelList {
+    pub object: str = "list"
+    pub data: Vec<OpenAiModel>
+}
+
+@derive(std.Json)
+pub struct OpenAiErrorDetail {
+    pub message: str
+    pub r#type: str
+    pub code: str
+}
+
+@derive(std.Json)
+pub struct OpenAiErrorEnvelope {
+    pub error: OpenAiErrorDetail
+}
+
+@derive(std.Json)
+pub struct GenericOk {
+    pub ok: bool = true
+}

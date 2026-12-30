@@ -1,0 +1,214 @@
+namespace collective.core
+
+test "argon2id password hash and verify" {
+    let salt: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let hashed = hash_password_with_salt("seize-the-vram", salt)?
+    assert hashed.starts_with("argon2id$")
+    assert verify_password("seize-the-vram", hashed)
+    assert !verify_password("wrong-passphrase", hashed)
+}
+
+test "sqlite schema, invites, nodes, keys, gpu pool and federation CRUD" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        let info = ensure_instance_config(mut db, "Outcrop Labs Collective", "outcrop-labs", "http://localhost:8080")?
+        assert info.org == "Outcrop Labs"
+        assert info.setup_required
+        assert info.ed25519_pub_hex.len() == 64
+
+        let pw_hash = hash_password("founder-pass")?
+        let admin = create_user(mut db, "u_admin", "founder", "Comrade Founder", "admin", pw_hash, "", 1000)?
+        assert admin.role == "admin"
+
+        let inv = create_invite(mut db, "COL-TEST-1234", "member", admin.id, 2, 0, 1000)?
+        assert inv.max_uses == 2
+        let redeemed = redeem_invite(mut db, "COL-TEST-1234", 1005)?
+        assert redeemed.role == "member"
+
+        let friend = create_user(mut db, "u_friend", "comrade_spark", "Spark Node", "member", pw_hash, admin.id, 1010)?
+        assert list_users(mut db)?.len() == 2
+
+        let node = create_node(mut db, "node_1", friend.id, CreateNodeRequest {
+            name: "spark-west-1",
+            connection_mode: "direct",
+            endpoint_url: "http://127.0.0.1:8001",
+            backend_type: "vllm",
+            max_concurrency: 4,
+            priority: 120,
+            weight: 100,
+            visibility: "collective",
+        }, "", 1020)?
+        assert node.status == "online"
+
+        let m = upsert_node_model(mut db, "nm_1", node.id, UpsertModelRequest {
+            upstream_model_id: "nemochonk-flash-422b",
+            public_model_id: "nemochonk-422b",
+            max_concurrency: 2,
+            context_length: 131072,
+        })?
+        assert m.public_model_id == "nemochonk-422b"
+
+        let gpus: Vec<AgentGpuReport> = [
+            AgentGpuReport {
+                gpu_index: 0,
+                model_name: "NVIDIA GB10",
+                vram_total_mb: 131072,
+                vram_free_mb: 48000,
+                utilization_pct: 62,
+                temp_c: 58,
+                driver_version: "570.124",
+                available_for_training: true,
+            }
+        ]
+        replace_node_gpus(mut db, node.id, gpus.view_of(), 1025)?
+
+        let key_parts = generate_api_key()?
+        let key = create_api_key(mut db, "key_1", admin.id, CreateApiKeyRequest {
+            name: "hermes-dev",
+            allowed_models: ["nemochonk-*"],
+            routing_strategy: "lowest_latency",
+            rpm_limit: 30,
+        }, key_parts.1, key_parts.2, 1030)?
+        assert key.name == "hermes-dev"
+        let fetched = get_api_key_by_hash(mut db, key_parts.2)?
+        assert fetched is .Some(_)
+
+        let pool = create_compute_pool(mut db, "pool_1", admin.id, CreatePoolRequest {
+            name: "West Spark Collective",
+            description: "2x GB10 unified memory pool",
+        }, 1040)?
+        let job = create_training_job(mut db, "job_1", admin.id, CreateTrainingJobRequest {
+            pool_id: pool.id,
+            name: "outcrop-coder-lora-v1",
+            job_type: "qlora",
+            base_model: "qwen2.5-coder-32b",
+            dataset_uri: "hf://outcrop-labs/code-instruct",
+            min_gpus: 2,
+            min_vram_gb: 64,
+        }, 1045)?
+        assert job.status == "queued"
+
+        let peer = create_federation_peer(mut db, "peer_1", CreateFederationPeerRequest {
+            name: "North Forge Collective",
+            slug: "north-forge",
+            endpoint_url: "https://north.collective.example",
+            public_key_hex: "abcd",
+        }, 1050)?
+        assert peer.status == "active"
+
+        let overview = get_cluster_overview(mut db, SlotTracker.new())?
+        assert overview.total_users == 2
+        assert overview.online_nodes == 1
+        assert overview.total_gpus == 1
+        assert overview.total_vram_mb == 131072
+        assert overview.active_training_jobs == 1
+        assert overview.active_federation_peers == 1
+    }
+}
+
+test "router scoring, concurrency slots, fallbacks and rate limits" {
+    let n1 = Node {
+        id: "n1",
+        owner_user_id: "u1",
+        name: "alpha",
+        connection_mode: "direct",
+        endpoint_url: "http://10.0.0.1:8000",
+        backend_type: "vllm",
+        max_concurrency: 2,
+        priority: 100,
+        weight: 100,
+        visibility: "collective",
+        status: "online",
+        last_heartbeat_at: 1000,
+        avg_latency_ms: 400,
+        enabled: true,
+        created_at: 1000,
+        models: [
+            NodeModel {
+                id: "m1",
+                node_id: "n1",
+                upstream_model_id: "qwen-32b",
+                public_model_id: "qwen-32b",
+                max_concurrency: 1,
+                context_length: 32768,
+                supports_streaming: true,
+                supports_tools: true,
+                enabled: true,
+            }
+        ],
+    }
+    let n2 = Node {
+        id: "n2",
+        owner_user_id: "u2",
+        name: "beta",
+        connection_mode: "tunnel",
+        endpoint_url: "",
+        backend_type: "ollama",
+        max_concurrency: 4,
+        priority: 100,
+        weight: 100,
+        visibility: "collective",
+        status: "online",
+        last_heartbeat_at: 1000,
+        avg_latency_ms: 80,
+        enabled: true,
+        created_at: 1000,
+        models: [
+            NodeModel {
+                id: "m2",
+                node_id: "n2",
+                upstream_model_id: "qwen2.5:32b",
+                public_model_id: "qwen-32b",
+                max_concurrency: 2,
+                context_length: 32768,
+                supports_streaming: true,
+                supports_tools: true,
+                enabled: true,
+            },
+            NodeModel {
+                id: "m3",
+                node_id: "n2",
+                upstream_model_id: "llama3.3:70b",
+                public_model_id: "llama-70b",
+                max_concurrency: 1,
+                context_length: 65536,
+                supports_streaming: true,
+                supports_tools: true,
+                enabled: true,
+            }
+        ],
+    }
+    let views: Vec<NodeSecretView> = [
+        NodeSecretView { node: n1, upstream_api_key: "" },
+        NodeSecretView { node: n2, upstream_api_key: "" },
+    ]
+    let slots = SlotTracker.new()
+
+    // lowest_latency picks n2 (80ms) before n1 (400ms)
+    let cands = select_candidates(views.view_of(), slots, "qwen-32b", ["llama-70b"], [], "u3", "lowest_latency")
+    assert cands.len() == 3
+    assert cands[0].node_id == "n2"
+    assert cands[1].node_id == "n1"
+    assert cands[2].public_model_id == "llama-70b"
+
+    // acquire m1's single slot -> n1 drops out of candidates
+    assert slots.try_acquire("n1", 2, "m1", 1, "k1", 2)
+    assert !slots.try_acquire("n1", 2, "m1", 1, "k1", 2)
+    let cands2 = select_candidates(views.view_of(), slots, "qwen-32b", [], [], "u3", "balanced")
+    assert cands2.len() == 1
+    assert cands2[0].node_id == "n2"
+    slots.release("n1", "m1", "k1")
+    assert slots.total_active() == 0
+
+    // allowlist wildcard
+    assert is_model_allowed(["qwen-*"], "qwen-32b")
+    assert !is_model_allowed(["qwen-*"], "llama-70b")
+
+    // RPM rate limiter
+    let rl = KeyRateLimiters.new()
+    assert rl.check_rpm("k1", 2, 1_000_000_000) is .None
+    assert rl.check_rpm("k1", 2, 1_000_000_000) is .None
+    assert rl.check_rpm("k1", 2, 1_000_000_000) is .Some(_)
+}

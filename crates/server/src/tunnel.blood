@@ -1,0 +1,176 @@
+namespace collective.server
+
+pub struct FlightRecord {
+    pub request_id: u64
+    pub api_key_id: str
+    pub user_id: str
+    pub node_id: str
+    pub node_name: str
+    pub node_model_id: str
+    pub requested_model: str
+    pub served_model: str
+    pub streamed: bool
+    pub started_ms: i64
+    pub first_byte_ms: i64
+    pub status_code: i64
+    pub prompt_tokens: i64
+    pub completion_tokens: i64
+    pub error_code: str
+    pub is_tunnel: bool
+    pub tunnel_job_id: str
+}
+
+pub struct TunnelFlight {
+    pub job_id: str
+    pub node_id: str
+    pub request_id: u64
+    pub chunks: Vec<str>
+    pub done: bool
+    pub error: str
+    pub status_code: i64
+    pub prompt_tokens: i64
+    pub completion_tokens: i64
+    pub created_ms: i64
+}
+
+pub struct TunnelBroker {
+    /// Pending jobs per node_id waiting to be polled by `collective-agent`.
+    pub queues: Map<str, Vec<collective.core.TunnelJob>>
+    /// Active tunnel flights keyed by `job_id`.
+    pub by_job: Map<str, TunnelFlight>
+    /// Lookup `request_id -> job_id` for `Exchange.pull`.
+    pub req_to_job: Map<u64, str>
+}
+
+pub fn TunnelBroker.new() -> TunnelBroker {
+    TunnelBroker {
+        queues: Map.new(),
+        by_job: Map.new(),
+        req_to_job: Map.new(),
+    }
+}
+
+pub fn TunnelBroker.enqueue(
+    mut b: TunnelBroker,
+    node_id: str,
+    request_id: u64,
+    job: collective.core.TunnelJob,
+    now_ms: i64,
+) {
+    let q = b.queues.remove(node_id) ?? []
+    let jid = job.job_id.clone()
+    q.push(job.clone())
+    b.queues.insert(node_id.clone(), move q)
+    b.req_to_job.insert(request_id, jid.clone())
+    b.by_job.insert(jid.clone(), TunnelFlight {
+        job_id: jid,
+        node_id: node_id.clone(),
+        request_id,
+        chunks: [],
+        done: false,
+        error: "",
+        status_code: 200,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        created_ms: now_ms,
+    })
+}
+
+pub fn TunnelBroker.poll_next(mut b: TunnelBroker, node_id: str) -> Option<collective.core.TunnelJob> {
+    let q = b.queues.remove(node_id) ?? return .None
+    if q.is_empty() { return .None }
+    let first = q[0].clone()
+    let rest: Vec<collective.core.TunnelJob> = []
+    for i in 1u64..q.len() {
+        rest.push(q[i].clone())
+    }
+    if !rest.is_empty() {
+        b.queues.insert(node_id.clone(), move rest)
+    }
+    .Some(first)
+}
+
+pub fn TunnelBroker.push_chunk(
+    mut b: TunnelBroker,
+    job_id: str,
+    node_id: str,
+    req: collective.core.TunnelChunkRequest,
+) -> bool {
+    let fl = b.by_job.remove(job_id) ?? return false
+    if fl.node_id != node_id {
+        b.by_job.insert(job_id.clone(), move fl)
+        return false
+    }
+    if !req.data.is_empty() {
+        fl.chunks.push(req.data.clone())
+    }
+    if req.status > 0 {
+        fl.status_code = req.status
+    }
+    if req.prompt_tokens > 0 {
+        fl.prompt_tokens = req.prompt_tokens
+    }
+    if req.completion_tokens > 0 {
+        fl.completion_tokens = req.completion_tokens
+    }
+    if !req.error.is_empty() {
+        fl.error = req.error.clone()
+        fl.done = true
+    }
+    if req.done {
+        fl.done = true
+    }
+    b.by_job.insert(job_id.clone(), move fl)
+    true
+}
+
+pub fn TunnelBroker.drain_for_request(
+    mut b: TunnelBroker,
+    request_id: u64,
+    now_ms: i64,
+    timeout_ms: i64,
+    mut out: std.bytes.Bytes,
+) -> (http.PullStep, i64, i64, i64, str) {
+    let jid = b.req_to_job.lookup(request_id) ?? return (.Done, 200, 0, 0, "")
+    let fl = b.by_job.remove(jid) ?? return (.Done, 200, 0, 0, "")
+    let wrote = !fl.chunks.is_empty()
+    for i in 0u64..fl.chunks.len() {
+        out.push_str(fl.chunks[i])
+    }
+    fl.chunks.clear()
+
+    let timed_out = !fl.done && (now_ms - fl.created_ms) > timeout_ms
+    let status = fl.status_code
+    let pt = fl.prompt_tokens
+    let ct = fl.completion_tokens
+    let err = if timed_out { "tunnel_timeout" } else { fl.error.clone() }
+    let is_done = fl.done || timed_out
+
+    if is_done {
+        let _ = b.req_to_job.remove(request_id)
+        if !err.is_empty() && !wrote {
+            let env = collective.core.OpenAiErrorEnvelope {
+                error: collective.core.OpenAiErrorDetail {
+                    message: "Tunnel agent error: $err",
+                    r#type: "server_error",
+                    code: err.clone(),
+                }
+            }
+            out.push_str(std.json.encode(env))
+        }
+        (.Done, status, pt, ct, err)
+    } else {
+        b.by_job.insert(jid.clone(), move fl)
+        if wrote {
+            (.More, status, pt, ct, "")
+        } else {
+            (.Wait, status, pt, ct, "")
+        }
+    }
+}
+
+pub fn TunnelBroker.cleanup_request(mut b: TunnelBroker, request_id: u64) {
+    if b.req_to_job.remove(request_id) is .Some(jid) {
+        let _ = b.by_job.remove(jid)
+    }
+}

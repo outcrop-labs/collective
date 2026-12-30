@@ -1,0 +1,1550 @@
+namespace collective.server
+
+pub struct ServerLaunchConfig {
+    pub db_path: str = ":memory:"
+    pub assets_dir: str = "./assets"
+    pub instance_name: str = "Outcrop Labs Collective"
+    pub instance_slug: str = "outcrop-labs"
+    pub public_url: str = "http://localhost:8080"
+    pub setup_token: str = ""
+    pub admin_user: str = ""
+    pub admin_pass: str = ""
+    pub session_ttl_s: i64 = 604800
+    pub max_fallbacks: u64 = 3
+    pub upstream_timeout_ms: i64 = 120_000
+}
+
+pub struct RuntimeState {
+    pub db: bsqlite.Database
+    pub assets_dir: str
+    pub slots: collective.core.SlotTracker
+    pub limiters: collective.core.KeyRateLimiters
+    pub broker: TunnelBroker
+    pub flights: Map<u64, FlightRecord>
+    pub setup_token: str
+    pub session_ttl_s: i64
+    pub max_fallbacks: u64
+    pub upstream_timeout_ms: i64
+}
+
+priv fn close_runtime_state(move s: Shared<Mutex<RuntimeState>>) needs { std.sys.Fs } {
+    Shared.release_mutex_with(move s) { move st =>
+        bsqlite.Database.close(move st.db)
+    }
+}
+
+priv fn open_runtime_state(cfg: ServerLaunchConfig) -> Shared<Mutex<RuntimeState>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { collective.core.StoreError } {
+    let db = if cfg.db_path == ":memory:" {
+        collective.core.open_memory_db()?
+    } else {
+        collective.core.open_db(cfg.db_path)?
+    }
+    errdefer bsqlite.Database.close(move db)
+    let _ = collective.core.ensure_instance_config(mut db, cfg.instance_name, cfg.instance_slug, cfg.public_url)?
+
+    // Optional env-driven bootstrap admin if DB has zero users
+    let ucount = collective.core.count_users(mut db)?
+    if ucount == 0 && !cfg.admin_user.trim().is_empty() && !cfg.admin_pass.is_empty() {
+        let uid = (try collective.core.new_id("usr")).ok() ?? "usr_founder"
+        let pw_opt: Option<str> = try collective.core.hash_password(cfg.admin_pass)
+        if pw_opt is .Some(pw_hash) {
+            let _ = try collective.core.create_user(mut db, uid, cfg.admin_user, "Founder", "admin", pw_hash, "", collective.core.now_epoch_s())
+        }
+    }
+
+    let st = RuntimeState {
+        db: move db,
+        assets_dir: cfg.assets_dir.clone(),
+        slots: collective.core.SlotTracker.new(),
+        limiters: collective.core.KeyRateLimiters.new(),
+        broker: TunnelBroker.new(),
+        flights: Map.new(),
+        setup_token: cfg.setup_token.clone(),
+        session_ttl_s: if cfg.session_ttl_s > 0 { cfg.session_ttl_s } else { 604800 },
+        max_fallbacks: if cfg.max_fallbacks > 0 { cfg.max_fallbacks } else { 3 },
+        upstream_timeout_ms: if cfg.upstream_timeout_ms > 0 { cfg.upstream_timeout_ms } else { 120_000 },
+    }
+    Shared.new_mutex(move st)
+}
+
+// Route IDs
+priv const R_HEALTH: u32 = 1u32
+priv const R_INSTANCE: u32 = 2u32
+priv const R_AUTH_SETUP: u32 = 10u32
+priv const R_AUTH_LOGIN: u32 = 11u32
+priv const R_AUTH_REGISTER: u32 = 12u32
+priv const R_AUTH_LOGOUT: u32 = 13u32
+priv const R_AUTH_ME: u32 = 14u32
+
+priv const R_OVERVIEW: u32 = 20u32
+priv const R_CATALOG: u32 = 21u32
+priv const R_USAGE: u32 = 22u32
+
+priv const R_USERS_LIST: u32 = 30u32
+priv const R_INVITES_LIST: u32 = 31u32
+priv const R_INVITES_CREATE: u32 = 32u32
+priv const R_INVITES_REVOKE: u32 = 33u32
+
+priv const R_NODES_LIST: u32 = 40u32
+priv const R_NODES_CREATE: u32 = 41u32
+priv const R_NODES_UPDATE: u32 = 42u32
+priv const R_NODES_DELETE: u32 = 43u32
+priv const R_NODE_MODELS_UPSERT: u32 = 44u32
+priv const R_NODE_MODELS_DELETE: u32 = 45u32
+priv const R_NODE_DISCOVER: u32 = 46u32
+
+priv const R_KEYS_LIST: u32 = 50u32
+priv const R_KEYS_CREATE: u32 = 51u32
+priv const R_KEYS_UPDATE: u32 = 52u32
+priv const R_KEYS_DELETE: u32 = 53u32
+
+priv const R_COMPUTE_GPUS: u32 = 60u32
+priv const R_COMPUTE_POOLS_LIST: u32 = 61u32
+priv const R_COMPUTE_POOLS_CREATE: u32 = 62u32
+priv const R_COMPUTE_JOBS_LIST: u32 = 63u32
+priv const R_COMPUTE_JOBS_CREATE: u32 = 64u32
+priv const R_COMPUTE_JOBS_UPDATE: u32 = 65u32
+
+priv const R_FED_PEERS_LIST: u32 = 70u32
+priv const R_FED_PEERS_CREATE: u32 = 71u32
+priv const R_FED_PEERS_UPDATE: u32 = 72u32
+priv const R_FED_PEERS_DELETE: u32 = 73u32
+
+priv const R_OAI_MODELS: u32 = 80u32
+priv const R_OAI_CHAT: u32 = 81u32
+priv const R_OAI_COMPLETIONS: u32 = 82u32
+priv const R_OAI_EMBEDDINGS: u32 = 83u32
+
+priv const R_TUNNEL_HEARTBEAT: u32 = 90u32
+priv const R_TUNNEL_NEXT: u32 = 91u32
+priv const R_TUNNEL_CHUNK: u32 = 92u32
+
+priv const R_UI_INDEX: u32 = 100u32
+priv const R_UI_ASSET: u32 = 101u32
+
+priv fn serve_static_asset(assets_dir: str, filename: str) -> http.Response needs { std.sys.Fs } {
+    if filename.is_empty() || filename.contains("/") || filename.contains("\\") || filename.contains("..") {
+        return http.Response.error_json(400, "bad_path", "invalid asset path")
+    }
+    let full = std.path.join(assets_dir, filename)
+    let bytes = match (try std.sys.Fs.read(full)) {
+        .Ok(b) => b,
+        .Err(_) => return http.Response.error_json(404, "not_found", "asset not found"),
+    }
+    let ct = if filename.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if filename.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if filename.ends_with(".js") {
+        "application/javascript; charset=utf-8"
+    } else if filename.ends_with(".wasm") {
+        "application/wasm"
+    } else if filename.ends_with(".svg") {
+        "image/svg+xml"
+    } else {
+        "application/octet-stream"
+    }
+    http.Response.bytes(200, move bytes).with_content_type(ct)
+}
+
+priv fn store_err_response(err: collective.core.StoreError) -> http.Response {
+    match err {
+        .NotFound { entity } => http.Response.error_json(404, "not_found", "$entity not found"),
+        .Conflict { detail } => http.Response.error_json(409, "conflict", detail),
+        .Unauthorized { detail } => http.Response.error_json(401, "unauthorized", detail),
+        .BadInput { detail } => http.Response.error_json(400, "bad_input", detail),
+        .Sql { detail } => http.Response.error_json(500, "db_error", detail),
+    }
+}
+
+priv fn oai_error(status: u16, err_type: str, code: str, message: str) -> http.Response {
+    http.Response.json(status, collective.core.OpenAiErrorEnvelope {
+        error: collective.core.OpenAiErrorDetail {
+            message: message.clone(),
+            r#type: err_type.clone(),
+            code: code.clone(),
+        }
+    })
+}
+
+priv fn attach_bearer(move req: http.ClientRequest, key: str) -> http.ClientRequest {
+    if key.is_empty() { return req }
+    let copy = req.clone()
+    (try req.with_bearer(key)).ok() ?? copy
+}
+
+priv fn decode_body<T: std.Json>(req: http.Request) -> Result<T, http.Response> {
+    let raw = req.body_bytes()
+    match (try std.json.decode_bytes<T>(raw)) {
+        .Ok(val) => .Ok(move val),
+        .Err(bad) => .Err(http.Response.error_json(400, "invalid_json", bad.format())),
+    }
+}
+
+priv fn auth_session(state: Shared<Mutex<RuntimeState>>, req: http.Request) -> Result<collective.core.User, http.Response> needs { std.sys.Fs, std.sys.Clock } {
+    let tok = req.bearer() ?? return .Err(http.Response.error_json(401, "unauthorized", "missing bearer token"))
+    let thash = collective.core.hash_token(tok)
+    let now = collective.core.now_epoch_s()
+    let found: Result<Option<collective.core.User>, collective.core.StoreError> = try {
+        Shared.with_mutex(state) { mut st =>
+            collective.core.get_session_user(mut st.db, thash, now)?
+        }
+    }
+    match found {
+        .Ok(.Some(u)) => .Ok(u),
+        .Ok(.None) => .Err(http.Response.error_json(401, "unauthorized", "invalid or expired session")),
+        .Err(e) => .Err(store_err_response(e)),
+    }
+}
+
+priv fn enrich_nodes_with_slots(nodes: Vec<collective.core.Node>, slots: collective.core.SlotTracker) -> Vec<collective.core.Node> {
+    let out: Vec<collective.core.Node> = []
+    for i in 0u64..nodes.len() {
+        let n = nodes[i].clone()
+        let models: Vec<collective.core.NodeModel> = []
+        for mi in 0u64..n.models.len() {
+            let m = n.models[mi].clone()
+            m.active_slots = slots.model_active(m.id)
+            models.push(m)
+        }
+        n.active_slots = slots.node_active(n.id)
+        n.models = models
+        out.push(n)
+    }
+    out
+}
+
+priv fn handle_openai_proxy(
+    state: Shared<Mutex<RuntimeState>>,
+    meta: http.RequestMeta,
+    req: http.Request,
+    openai_path: str,
+) -> http.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let tok = req.bearer() ?? return .Reply(oai_error(401, "authentication_error", "missing_api_key", "Missing Authorization: Bearer sk-col-... header"))
+    let thash = collective.core.hash_token(tok)
+    let now_s = collective.core.now_epoch_s()
+    let now_ms = collective.core.now_epoch_ms()
+    let now_ns = std.sys.Clock.now()
+
+    let body_bytes = req.body_bytes()
+    let parsed = match (try parse_openai_request(body_bytes)) {
+        .Ok(p) => p,
+        .Err(bad) => return .Reply(oai_error(400, "invalid_request_error", "invalid_json", bad.format())),
+    }
+    if parsed.model.trim().is_empty() {
+        return .Reply(oai_error(400, "invalid_request_error", "missing_model", "Field 'model' is required"))
+    }
+
+    // Resolve either sk-col-* API key OR UI session token (for Playground convenience)
+    let auth_res: Result<(Option<collective.core.ApiKey>, Option<collective.core.User>), http.Response> = Shared.with_mutex(state) { mut st =>
+        let key_opt = match (try collective.core.get_api_key_by_hash(mut st.db, thash)) {
+            .Ok(k) => k,
+            .Err(e) => return .Err(store_err_response(e)),
+        }
+        if key_opt is .Some(k) {
+            if k.revoked {
+                return .Err(oai_error(401, "authentication_error", "key_revoked", "API key has been revoked"))
+            }
+            if k.expires_at > 0 && now_s > k.expires_at {
+                return .Err(oai_error(401, "authentication_error", "key_expired", "API key has expired"))
+            }
+            if k.monthly_token_limit > 0 && k.tokens_used_month >= k.monthly_token_limit {
+                return .Err(oai_error(429, "rate_limit_error", "token_quota_exceeded", "Monthly token quota exceeded for this API key"))
+            }
+            if st.limiters.check_rpm(k.id, k.rpm_limit, now_ns) is .Some(retry_s) {
+                let r = oai_error(429, "rate_limit_error", "rpm_limit_exceeded", "Requests per minute limit exceeded")
+                    .with_header("Retry-After", "$retry_s")
+                return .Err(r)
+            }
+            if st.limiters.check_tpm(k.id, k.tpm_limit, now_ns) is .Some(retry_s) {
+                let r = oai_error(429, "rate_limit_error", "tpm_limit_exceeded", "Tokens per minute limit exceeded")
+                    .with_header("Retry-After", "$retry_s")
+                return .Err(r)
+            }
+            return .Ok((.Some(k), .None))
+        }
+        let user_opt = match (try collective.core.get_session_user(mut st.db, thash, now_s)) {
+            .Ok(u) => u,
+            .Err(e) => return .Err(store_err_response(e)),
+        }
+        if user_opt is .Some(u) {
+            return .Ok((.None, .Some(u)))
+        }
+        .Err(oai_error(401, "authentication_error", "invalid_api_key", "Invalid API key or session token"))
+    }
+
+    let (key_opt, user_opt) = match auth_res {
+        .Ok(pair) => pair,
+        .Err(resp) => return .Reply(resp),
+    }
+
+    let caller_user_id: str = match key_opt {
+        .Some(k) => k.user_id.clone(),
+        .None => match user_opt {
+            .Some(u) => u.id.clone(),
+            .None => "",
+        }
+    }
+    let key_id: str = match key_opt {
+        .Some(k) => k.id.clone(),
+        .None => "playground",
+    }
+    let key_max_conc: i64 = match key_opt {
+        .Some(k) => k.max_concurrency,
+        .None => 0,
+    }
+    let strategy: str = match key_opt {
+        .Some(k) => k.routing_strategy.clone(),
+        .None => "balanced",
+    }
+    let allowed_models: Vec<str> = match key_opt {
+        .Some(k) => k.allowed_models.clone(),
+        .None => [],
+    }
+    let combined_fallbacks: Vec<str> = parsed.fallback_models.clone()
+    if key_opt is .Some(k) {
+        for i in 0u64..k.fallback_models.len() {
+            combined_fallbacks.push(k.fallback_models[i].clone())
+        }
+    }
+
+    if !collective.core.is_model_allowed(allowed_models.view_of(), parsed.model) {
+        return .Reply(oai_error(403, "permission_error", "model_not_allowed", "API key is not permitted to use model '${parsed.model}'"))
+    }
+
+    // Select ordered candidates under lock
+    let (candidates, max_fb, timeout_ms) = Shared.with_mutex(state) { mut st =>
+        let views = (try collective.core.list_nodes_with_secrets(mut st.db)).ok() ?? []
+        let cands = collective.core.select_candidates(
+            views.view_of(),
+            st.slots,
+            parsed.model,
+            combined_fallbacks.view_of(),
+            allowed_models.view_of(),
+            caller_user_id,
+            strategy,
+        )
+        (cands, st.max_fallbacks, st.upstream_timeout_ms)
+    }
+
+    if candidates.is_empty() {
+        return .Reply(oai_error(503, "server_error", "no_available_node", "No online node with free concurrency slots serves '${parsed.model}'"))
+    }
+
+    // Streaming OR Tunnel route: acquire first available candidate and hand off to Pipe / Pull
+    let first = candidates[0].clone()
+    if parsed.stream || first.connection_mode == "tunnel" {
+        let acquired = Shared.with_mutex(state) { mut st =>
+            if !st.slots.try_acquire(
+                first.node_id,
+                first.node_max_concurrency,
+                first.node_model_id,
+                first.model_max_concurrency,
+                key_id,
+                key_max_conc,
+            ) {
+                return false
+            }
+            let job_id = if first.connection_mode == "tunnel" {
+                (try collective.core.new_id("tjob")).ok() ?? "tjob_${meta.request_id}"
+            } else {
+                ""
+            }
+            st.flights.insert(meta.request_id, FlightRecord {
+                request_id: meta.request_id,
+                api_key_id: key_id.clone(),
+                user_id: caller_user_id.clone(),
+                node_id: first.node_id.clone(),
+                node_name: first.node_name.clone(),
+                node_model_id: first.node_model_id.clone(),
+                requested_model: parsed.model.clone(),
+                served_model: first.public_model_id.clone(),
+                streamed: parsed.stream,
+                started_ms: now_ms,
+                first_byte_ms: 0,
+                status_code: 200,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                error_code: "",
+                is_tunnel: first.connection_mode == "tunnel",
+                tunnel_job_id: job_id.clone(),
+            })
+            if first.connection_mode == "tunnel" {
+                let rewritten = rewrite_model_field(body_bytes, first.upstream_model_id)
+                st.broker.enqueue(first.node_id, meta.request_id, collective.core.TunnelJob {
+                    job_id,
+                    method: "POST",
+                    path: openai_path.clone(),
+                    upstream_model: first.upstream_model_id.clone(),
+                    body: rewritten,
+                    stream: parsed.stream,
+                }, now_ms)
+            }
+            true
+        }
+        if !acquired {
+            return .Reply(oai_error(429, "rate_limit_error", "concurrency_limit", "Concurrency limit reached"))
+        }
+
+        let flight = http.FlightId.new(meta.request_id)
+        if first.connection_mode == "tunnel" {
+            let head = if parsed.stream {
+                http.ResponseHead.sse()
+            } else {
+                http.ResponseHead.ok().with_content_type("application/json") ?? http.ResponseHead.ok()
+            }
+            return .Pull { head, flight }
+        }
+
+        // Direct node streaming via PipeLane.Live
+        let upstream_url = build_upstream_url(first.endpoint_url, first.backend_type, openai_path)
+        let rewritten_body = rewrite_model_field(body_bytes, first.upstream_model_id)
+        let up_req = attach_bearer(
+            move http.ClientRequest.post(upstream_url)
+                .with_json_body(rewritten_body)
+                .with_timeout(http.ClientTimeout {
+                    connect_ms: 10_000,
+                    headers_ms: timeout_ms.to_u64(),
+                    total_ms: timeout_ms.to_u64(),
+                    idle_ms: 60_000,
+                }),
+            first.upstream_api_key,
+        )
+        return .Pipe { upstream: up_req, flight }
+    }
+
+    // Non-streaming direct node with automatic fallback across candidates
+    let attempts = if candidates.len() < max_fb { candidates.len() } else { max_fb }
+    let last_err_msg: str = "upstream failure"
+    let last_status: u16 = 502u16
+
+    for idx in 0u64..attempts {
+        let cand = candidates[idx].clone()
+        if cand.connection_mode != "direct" { continue }
+
+        let got_slot = Shared.with_mutex(state) { mut st =>
+            st.slots.try_acquire(
+                cand.node_id,
+                cand.node_max_concurrency,
+                cand.node_model_id,
+                cand.model_max_concurrency,
+                key_id,
+                key_max_conc,
+            )
+        }
+        if !got_slot { continue }
+
+        let attempt_start = collective.core.now_epoch_ms()
+        let upstream_url = build_upstream_url(cand.endpoint_url, cand.backend_type, openai_path)
+        let rewritten_body = rewrite_model_field(body_bytes, cand.upstream_model_id)
+        let up_req = attach_bearer(
+            move http.ClientRequest.post(upstream_url)
+                .with_json_body(rewritten_body)
+                .with_timeout(http.ClientTimeout {
+                    connect_ms: 10_000,
+                    headers_ms: timeout_ms.to_u64(),
+                    total_ms: timeout_ms.to_u64(),
+                    idle_ms: 60_000,
+                })
+                .with_max_response_bytes(16 * 1024 * 1024),
+            cand.upstream_api_key,
+        )
+
+        let exec_res = try http.Client.execute(up_req)
+        let elapsed = collective.core.now_epoch_ms() - attempt_start
+        let done_s = collective.core.now_epoch_s()
+        let done_ns = std.sys.Clock.now()
+
+        match exec_res {
+            .Ok(resp) => {
+                let status = resp.status
+                let body_vec = resp.body
+                let retryable = status == 429u16 || status >= 500u16
+                let tokens = extract_usage_tokens(body_vec.view_of())
+                let log_id = (try collective.core.new_id("log")).ok() ?? "log_${meta.request_id}"
+
+                Shared.with_mutex(state) { mut st =>
+                    st.slots.release(cand.node_id, cand.node_model_id, key_id)
+                    let _ = try collective.core.update_node_latency(mut st.db, cand.node_id, elapsed)
+                    if status >= 200u16 && status < 300u16 {
+                        if key_opt is .Some(k) {
+                            let total_tok = tokens.0 + tokens.1
+                            let _ = try collective.core.record_api_key_usage(mut st.db, k.id, total_tok, done_s)
+                            st.limiters.record_tokens(k.id, k.tpm_limit, total_tok, done_ns)
+                        }
+                    }
+                    let _ = try collective.core.insert_usage_log(mut st.db, collective.core.UsageLog {
+                        id: log_id,
+                        api_key_id: key_id.clone(),
+                        user_id: caller_user_id.clone(),
+                        node_id: cand.node_id.clone(),
+                        requested_model: parsed.model.clone(),
+                        served_model: cand.public_model_id.clone(),
+                        prompt_tokens: tokens.0,
+                        completion_tokens: tokens.1,
+                        latency_ms: elapsed,
+                        ttft_ms: elapsed,
+                        status_code: status.to_i64(),
+                        streamed: false,
+                        error_code: if retryable { "upstream_$status" } else { "" },
+                        created_at: done_s,
+                    })
+                }
+
+                if retryable && idx + 1 < attempts {
+                    last_status = status
+                    last_err_msg = "upstream node '${cand.node_name}' returned HTTP $status"
+                    continue
+                }
+
+                let ct = resp.headers.get("Content-Type") ?? "application/json"
+                let out_resp = http.Response.bytes(status, move body_vec)
+                    .with_content_type(ct)
+                    .with_header("X-Collective-Node", cand.node_name)
+                    .with_header("X-Collective-Model", cand.public_model_id)
+                    .with_header("X-Collective-Latency-Ms", "$elapsed")
+                return .Reply(out_resp)
+            },
+            .Err(cerr) => {
+                let err_desc = cerr.describe()
+                let log_id = (try collective.core.new_id("log")).ok() ?? "log_${meta.request_id}"
+                Shared.with_mutex(state) { mut st =>
+                    st.slots.release(cand.node_id, cand.node_model_id, key_id)
+                    let _ = try collective.core.insert_usage_log(mut st.db, collective.core.UsageLog {
+                        id: log_id,
+                        api_key_id: key_id.clone(),
+                        user_id: caller_user_id.clone(),
+                        node_id: cand.node_id.clone(),
+                        requested_model: parsed.model.clone(),
+                        served_model: cand.public_model_id.clone(),
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        latency_ms: elapsed,
+                        ttft_ms: 0,
+                        status_code: 502,
+                        streamed: false,
+                        error_code: "upstream_connect_error",
+                        created_at: done_s,
+                    })
+                }
+                last_status = 502u16
+                last_err_msg = "node '${cand.node_name}' failed: $err_desc"
+            }
+        }
+    }
+
+    .Reply(oai_error(last_status, "server_error", "all_nodes_failed", last_err_msg))
+}
+
+priv fn handle_discover_node(
+    state: Shared<Mutex<RuntimeState>>,
+    user: collective.core.User,
+    node_id: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let found = Shared.with_mutex(state) { mut st =>
+        let views = (try collective.core.list_nodes_with_secrets(mut st.db)).ok() ?? []
+        let matched: Option<collective.core.NodeSecretView> = .None
+        for i in 0u64..views.len() {
+            if views[i].node.id == node_id {
+                matched = .Some(views[i].clone())
+                break
+            }
+        }
+        matched
+    }
+    let nv = found ?? return http.Response.error_json(404, "not_found", "node not found")
+    if nv.node.owner_user_id != user.id && user.role != "admin" {
+        return http.Response.error_json(403, "forbidden", "only the node owner or an admin can run discovery")
+    }
+    if nv.node.connection_mode != "direct" || nv.node.endpoint_url.is_empty() {
+        return http.Response.error_json(400, "bad_input", "discovery is for direct URL nodes; tunnel agents self-report models")
+    }
+
+    let probe_path = if nv.node.backend_type == "ollama" { "/api/tags" } else { "/v1/models" }
+    let url = build_upstream_url(nv.node.endpoint_url, nv.node.backend_type, probe_path)
+    let up_req = attach_bearer(
+        move http.ClientRequest.get(url)
+            .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 10000, total_ms: 15000, idle_ms: 5000 }),
+        nv.upstream_api_key,
+    )
+
+    let resp = match (try http.Client.execute(up_req)) {
+        .Ok(r) => r,
+        .Err(e) => return http.Response.error_json(502, "discover_failed", e.describe()),
+    }
+    let discovered = parse_discovered_models(resp.body.view_of())
+    let now = collective.core.now_epoch_s()
+    let updated: Result<collective.core.Node, collective.core.StoreError> = try {
+        Shared.with_mutex(state) { mut st =>
+            collective.core.touch_node_heartbeat(mut st.db, node_id, "online", "", now)?
+            for i in 0u64..discovered.len() {
+                let mid = (try collective.core.new_id("mdl")).ok() ?? "mdl_${i}"
+                collective.core.ensure_discovered_node_model(mut st.db, mid, node_id, collective.core.UpsertModelRequest {
+                    upstream_model_id: discovered[i].clone(),
+                    public_model_id: discovered[i].clone(),
+                    max_concurrency: nv.node.max_concurrency,
+                    context_length: 32768,
+                    supports_streaming: true,
+                    supports_tools: true,
+                    enabled: true,
+                })?
+            }
+            collective.core.get_node(mut st.db, node_id)? ?? fail collective.core.StoreError.NotFound { entity: "node" }
+        }
+    }
+    match updated {
+        .Ok(n) => http.Response.json(200, n),
+        .Err(e) => store_err_response(e),
+    }
+}
+
+pub layer CollectiveExchange(cfg: ServerLaunchConfig): http.Exchange
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client }
+    fails { collective.core.StoreError }
+{
+    let state: Shared<Mutex<RuntimeState>> = open_runtime_state(cfg)?
+    defer close_runtime_state(move state)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/v1/health", R_HEALTH)?
+        b.add(.Get, "/api/v1/instance", R_INSTANCE)?
+
+        b.add(.Post, "/api/v1/auth/setup", R_AUTH_SETUP)?
+        b.add(.Post, "/api/v1/auth/login", R_AUTH_LOGIN)?
+        b.add(.Post, "/api/v1/auth/register", R_AUTH_REGISTER)?
+        b.add(.Post, "/api/v1/auth/logout", R_AUTH_LOGOUT)?
+        b.add(.Get, "/api/v1/auth/me", R_AUTH_ME)?
+
+        b.add(.Get, "/api/v1/overview", R_OVERVIEW)?
+        b.add(.Get, "/api/v1/catalog", R_CATALOG)?
+        b.add(.Get, "/api/v1/usage", R_USAGE)?
+
+        b.add(.Get, "/api/v1/users", R_USERS_LIST)?
+        b.add(.Get, "/api/v1/invites", R_INVITES_LIST)?
+        b.add(.Post, "/api/v1/invites", R_INVITES_CREATE)?
+        b.add(.Delete, "/api/v1/invites/{code}", R_INVITES_REVOKE)?
+
+        b.add(.Get, "/api/v1/nodes", R_NODES_LIST)?
+        b.add(.Post, "/api/v1/nodes", R_NODES_CREATE)?
+        b.add(.Patch, "/api/v1/nodes/{id}", R_NODES_UPDATE)?
+        b.add(.Delete, "/api/v1/nodes/{id}", R_NODES_DELETE)?
+        b.add(.Post, "/api/v1/nodes/{id}/models", R_NODE_MODELS_UPSERT)?
+        b.add(.Delete, "/api/v1/nodes/{id}/models/{model_id}", R_NODE_MODELS_DELETE)?
+        b.add(.Post, "/api/v1/nodes/{id}/discover", R_NODE_DISCOVER)?
+
+        b.add(.Get, "/api/v1/keys", R_KEYS_LIST)?
+        b.add(.Post, "/api/v1/keys", R_KEYS_CREATE)?
+        b.add(.Patch, "/api/v1/keys/{id}", R_KEYS_UPDATE)?
+        b.add(.Delete, "/api/v1/keys/{id}", R_KEYS_DELETE)?
+
+        b.add(.Get, "/api/v1/compute/gpus", R_COMPUTE_GPUS)?
+        b.add(.Get, "/api/v1/compute/pools", R_COMPUTE_POOLS_LIST)?
+        b.add(.Post, "/api/v1/compute/pools", R_COMPUTE_POOLS_CREATE)?
+        b.add(.Get, "/api/v1/compute/jobs", R_COMPUTE_JOBS_LIST)?
+        b.add(.Post, "/api/v1/compute/jobs", R_COMPUTE_JOBS_CREATE)?
+        b.add(.Patch, "/api/v1/compute/jobs/{id}", R_COMPUTE_JOBS_UPDATE)?
+
+        b.add(.Get, "/api/v1/federation/peers", R_FED_PEERS_LIST)?
+        b.add(.Post, "/api/v1/federation/peers", R_FED_PEERS_CREATE)?
+        b.add(.Patch, "/api/v1/federation/peers/{id}", R_FED_PEERS_UPDATE)?
+        b.add(.Delete, "/api/v1/federation/peers/{id}", R_FED_PEERS_DELETE)?
+
+        b.add(.Get, "/v1/models", R_OAI_MODELS)?
+        b.add(.Post, "/v1/chat/completions", R_OAI_CHAT)?
+        b.add(.Post, "/v1/completions", R_OAI_COMPLETIONS)?
+        b.add(.Post, "/v1/embeddings", R_OAI_EMBEDDINGS)?
+
+        b.add(.Post, "/tunnel/v1/heartbeat", R_TUNNEL_HEARTBEAT)?
+        b.add(.Get, "/tunnel/v1/next", R_TUNNEL_NEXT)?
+        b.add(.Post, "/tunnel/v1/jobs/{job_id}/chunk", R_TUNNEL_CHUNK)?
+
+        b.add(.Get, "/", R_UI_INDEX)?
+        b.add(.Get, "/assets/{file}", R_UI_ASSET)?
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let _ = try head.headers.set("Access-Control-Allow-Origin", "*")
+        let _ = try head.headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+        let _ = try head.headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+        let _ = try head.headers.set("Access-Control-Expose-Headers", "X-Collective-Node, X-Collective-Model, X-Collective-Latency-Ms, X-Collective-Request-Id")
+        Shared.with_mutex(state) { st =>
+            if st.flights.get_view(meta.request_id) is .Some(fl) {
+                let _ = try head.headers.set("X-Collective-Node", fl.node_name)
+                let _ = try head.headers.set("X-Collective-Model", fl.served_model)
+                let _ = try head.headers.set("X-Collective-Request-Id", "${meta.request_id}")
+            }
+        }
+    }
+
+    fn pipe_chunk(meta: http.RequestMeta, _flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
+        if chunk.len() > 0u64 {
+            out.push_bytes(chunk)
+            let tokens = extract_usage_from_sse(chunk)
+            let now_ms = collective.core.now_epoch_ms()
+            Shared.with_mutex(state) { mut st =>
+                if st.flights.remove(meta.request_id) is .Some(fl) {
+                    if fl.first_byte_ms == 0 {
+                        fl.first_byte_ms = now_ms
+                    }
+                    if tokens.0 > 0 || tokens.1 > 0 {
+                        fl.prompt_tokens = tokens.0
+                        fl.completion_tokens = tokens.1
+                    }
+                    st.flights.insert(meta.request_id, move fl)
+                }
+            }
+        }
+        if done { .Done } else { .More }
+    }
+
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let now_ms = collective.core.now_epoch_ms()
+        Shared.with_mutex(state) { mut st =>
+            let (step, status, pt, ct, err) = st.broker.drain_for_request(meta.request_id, now_ms, st.upstream_timeout_ms, mut out)
+            if st.flights.remove(meta.request_id) is .Some(fl) {
+                if fl.first_byte_ms == 0 && (step is .More || step is .Done) {
+                    fl.first_byte_ms = now_ms
+                }
+                fl.status_code = status
+                if pt > 0 || ct > 0 {
+                    fl.prompt_tokens = pt
+                    fl.completion_tokens = ct
+                }
+                if !err.is_empty() {
+                    fl.error_code = err
+                }
+                st.flights.insert(meta.request_id, move fl)
+            }
+            step
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let now_ms = collective.core.now_epoch_ms()
+        let now_s = collective.core.now_epoch_s()
+        let now_ns = std.sys.Clock.now()
+        let log_id = (try collective.core.new_id("log")).ok() ?? "log_${meta.request_id}"
+        Shared.with_mutex(state) { mut st =>
+            st.broker.cleanup_request(meta.request_id)
+            if st.flights.remove(meta.request_id) is .Some(fl) {
+                st.slots.release(fl.node_id, fl.node_model_id, fl.api_key_id)
+                let elapsed = now_ms - fl.started_ms
+                let ttft = if fl.first_byte_ms > fl.started_ms { fl.first_byte_ms - fl.started_ms } else { elapsed }
+                let _ = try collective.core.update_node_latency(mut st.db, fl.node_id, ttft)
+                let total_tok = fl.prompt_tokens + fl.completion_tokens
+                if fl.api_key_id != "playground" && total_tok > 0 {
+                    let _ = try collective.core.record_api_key_usage(mut st.db, fl.api_key_id, total_tok, now_s)
+                    if (try collective.core.get_api_key_by_id(mut st.db, fl.api_key_id)).ok() is .Some(.Some(k)) {
+                        st.limiters.record_tokens(k.id, k.tpm_limit, total_tok, now_ns)
+                    }
+                }
+                let _ = try collective.core.insert_usage_log(mut st.db, collective.core.UsageLog {
+                    id: log_id,
+                    api_key_id: fl.api_key_id,
+                    user_id: fl.user_id,
+                    node_id: fl.node_id,
+                    requested_model: fl.requested_model,
+                    served_model: fl.served_model,
+                    prompt_tokens: fl.prompt_tokens,
+                    completion_tokens: fl.completion_tokens,
+                    latency_ms: elapsed,
+                    ttft_ms: ttft,
+                    status_code: fl.status_code,
+                    streamed: fl.streamed,
+                    error_code: fl.error_code,
+                    created_at: now_s,
+                })
+            }
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.method() is .Options {
+            return .Reply(http.Response.no_content())
+        }
+        if http.unmatched_response(req) is .Some(answer) {
+            return .Reply(answer)
+        }
+
+        match req.route_id {
+            R_HEALTH => .Reply(http.Response.json(200, collective.core.GenericOk {})),
+
+            R_INSTANCE => {
+                let res: Result<collective.core.InstanceInfo, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        collective.core.get_instance_info(mut st.db)?
+                    }
+                }
+                match res {
+                    .Ok(info) => .Reply(http.Response.json(200, info)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_AUTH_SETUP => {
+                let body = match decode_body<collective.core.SetupRequest>(req) {
+                    .Ok(v) => v,
+                    .Err(r) => return .Reply(r),
+                }
+                if body.password.len() < 6 {
+                    return .Reply(http.Response.error_json(400, "weak_password", "Password must be at least 6 characters"))
+                }
+                let pw_opt: Option<str> = try collective.core.hash_password(body.password)
+                let pw_hash = pw_opt ?? return .Reply(http.Response.error_json(500, "crypto_error", "Failed to hash password"))
+                let uid = (try collective.core.new_id("usr")).ok() ?? "usr_founder"
+                let sess_tok = (try collective.core.random_hex(32)).ok() ?? "fallback_sess"
+                let sess_hash = collective.core.hash_token(sess_tok)
+                let now = collective.core.now_epoch_s()
+
+                let res: Result<collective.core.AuthResponse, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        if collective.core.count_users(mut st.db)? > 0 {
+                            fail collective.core.StoreError.Conflict { detail: "collective is already initialized" }
+                        }
+                        if !st.setup_token.is_empty() && body.setup_token.trim() != st.setup_token {
+                            fail collective.core.StoreError.Unauthorized { detail: "invalid founder setup token" }
+                        }
+                        if !body.instance_name.trim().is_empty() {
+                            collective.core.update_instance_name(mut st.db, body.instance_name)?
+                        }
+                        let user = collective.core.create_user(mut st.db, uid, body.username, body.display_name, "admin", pw_hash, "", now)?
+                        collective.core.create_session(mut st.db, sess_hash, user.id, now + st.session_ttl_s, now)?
+                        collective.core.AuthResponse { token: sess_tok.clone(), user }
+                    }
+                }
+                match res {
+                    .Ok(auth) => .Reply(http.Response.json(201, auth)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_AUTH_LOGIN => {
+                let body = match decode_body<collective.core.LoginRequest>(req) {
+                    .Ok(v) => v,
+                    .Err(r) => return .Reply(r),
+                }
+                let found: Result<Option<(collective.core.User, str)>, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        collective.core.get_user_auth(mut st.db, body.username)?
+                    }
+                }
+                let (user, stored_hash) = match found {
+                    .Ok(.Some(pair)) => pair,
+                    .Ok(.None) => return .Reply(http.Response.error_json(401, "invalid_credentials", "Invalid username or password")),
+                    .Err(e) => return .Reply(store_err_response(e)),
+                }
+                if user.disabled || !collective.core.verify_password(body.password, stored_hash) {
+                    return .Reply(http.Response.error_json(401, "invalid_credentials", "Invalid username or password"))
+                }
+                let sess_tok = (try collective.core.random_hex(32)).ok() ?? "fallback_sess"
+                let sess_hash = collective.core.hash_token(sess_tok)
+                let now = collective.core.now_epoch_s()
+                let saved: Result<(), collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        collective.core.create_session(mut st.db, sess_hash, user.id, now + st.session_ttl_s, now)?
+                    }
+                }
+                match saved {
+                    .Ok(_) => .Reply(http.Response.json(200, collective.core.AuthResponse { token: sess_tok, user })),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_AUTH_REGISTER => {
+                let body = match decode_body<collective.core.RegisterRequest>(req) {
+                    .Ok(v) => v,
+                    .Err(r) => return .Reply(r),
+                }
+                if body.password.len() < 6 {
+                    return .Reply(http.Response.error_json(400, "weak_password", "Password must be at least 6 characters"))
+                }
+                let pw_opt: Option<str> = try collective.core.hash_password(body.password)
+                let pw_hash = pw_opt ?? return .Reply(http.Response.error_json(500, "crypto_error", "Failed to hash password"))
+                let uid = (try collective.core.new_id("usr")).ok() ?? "usr_member"
+                let sess_tok = (try collective.core.random_hex(32)).ok() ?? "fallback_sess"
+                let sess_hash = collective.core.hash_token(sess_tok)
+                let now = collective.core.now_epoch_s()
+
+                let res: Result<collective.core.AuthResponse, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        let inv = collective.core.redeem_invite(mut st.db, body.invite_code, now)?
+                        let user = collective.core.create_user(mut st.db, uid, body.username, body.display_name, inv.role, pw_hash, inv.created_by, now)?
+                        collective.core.create_session(mut st.db, sess_hash, user.id, now + st.session_ttl_s, now)?
+                        collective.core.AuthResponse { token: sess_tok.clone(), user }
+                    }
+                }
+                match res {
+                    .Ok(auth) => .Reply(http.Response.json(201, auth)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_AUTH_LOGOUT => {
+                if req.bearer() is .Some(tok) {
+                    let thash = collective.core.hash_token(tok)
+                    Shared.with_mutex(state) { mut st =>
+                        let _ = try collective.core.delete_session(mut st.db, thash)
+                    }
+                }
+                .Reply(http.Response.json(200, collective.core.GenericOk {}))
+            },
+
+            R_AUTH_ME => {
+                match auth_session(state, req) {
+                    .Ok(u) => .Reply(http.Response.json(200, u)),
+                    .Err(r) => .Reply(r),
+                }
+            },
+
+            R_OVERVIEW => {
+                let _user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                let res: Result<collective.core.ClusterOverview, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        collective.core.get_cluster_overview(mut st.db, st.slots)?
+                    }
+                }
+                match res {
+                    .Ok(ov) => .Reply(http.Response.json(200, ov)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_CATALOG => {
+                let user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                let res: Result<Vec<collective.core.CatalogModel>, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        let nodes = collective.core.list_nodes(mut st.db)?
+                        collective.core.build_catalog(nodes.view_of(), st.slots, user.id)
+                    }
+                }
+                match res {
+                    .Ok(cat) => .Reply(http.Response.json(200, cat)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_USAGE => {
+                let _user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                let res: Result<Vec<collective.core.UsageLog>, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        collective.core.list_usage_logs(mut st.db, 100)?
+                    }
+                }
+                match res {
+                    .Ok(logs) => .Reply(http.Response.json(200, logs)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_USERS_LIST => {
+                let _user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                let res: Result<Vec<collective.core.User>, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        collective.core.list_users(mut st.db)?
+                    }
+                }
+                match res {
+                    .Ok(users) => .Reply(http.Response.json(200, users)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_INVITES_LIST => {
+                let _user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                let res: Result<Vec<collective.core.Invite>, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        collective.core.list_invites(mut st.db)?
+                    }
+                }
+                match res {
+                    .Ok(invs) => .Reply(http.Response.json(200, invs)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_INVITES_CREATE => {
+                let user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                if user.role == "guest" {
+                    return .Reply(http.Response.error_json(403, "forbidden", "guests cannot mint invites"))
+                }
+                let body = match decode_body<collective.core.CreateInviteRequest>(req) {
+                    .Ok(v) => v,
+                    .Err(r) => return .Reply(r),
+                }
+                let role = if body.role == "admin" && user.role != "admin" { "member" } else if body.role.is_empty() { "member" } else { body.role }
+                let code = (try collective.core.generate_invite_code()).ok() ?? "COL-0000-0000-0000"
+                let now = collective.core.now_epoch_s()
+                let exp = if body.expires_in_hours > 0 { now + body.expires_in_hours * 3600 } else { 0 }
+                let res: Result<collective.core.Invite, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        collective.core.create_invite(mut st.db, code, role, user.username, body.max_uses, exp, now)?
+                    }
+                }
+                match res {
+                    .Ok(inv) => .Reply(http.Response.json(201, inv)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_INVITES_REVOKE => {
+                let user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                if user.role == "guest" {
+                    return .Reply(http.Response.error_json(403, "forbidden", "forbidden"))
+                }
+                let code = req.param(0) ?? return .Reply(http.Response.error_json(400, "bad_input", "missing code"))
+                let res: Result<(), collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        collective.core.revoke_invite(mut st.db, code)?
+                    }
+                }
+                match res {
+                    .Ok(_) => .Reply(http.Response.json(200, collective.core.GenericOk {})),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_NODES_LIST => {
+                let user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                let res: Result<Vec<collective.core.Node>, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        let raw = collective.core.list_nodes(mut st.db)?
+                        let visible: Vec<collective.core.Node> = []
+                        for i in 0u64..raw.len() {
+                            if raw[i].visibility != "private" || raw[i].owner_user_id == user.id || user.role == "admin" {
+                                visible.push(raw[i].clone())
+                            }
+                        }
+                        enrich_nodes_with_slots(visible, st.slots)
+                    }
+                }
+                match res {
+                    .Ok(nodes) => .Reply(http.Response.json(200, nodes)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_NODES_CREATE => {
+                let user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                let body = match decode_body<collective.core.CreateNodeRequest>(req) {
+                    .Ok(v) => v,
+                    .Err(r) => return .Reply(r),
+                }
+                if body.name.trim().is_empty() {
+                    return .Reply(http.Response.error_json(400, "bad_input", "node name is required"))
+                }
+                let nid = (try collective.core.new_id("node")).ok() ?? "node_1"
+                let agent_tok = if body.connection_mode == "tunnel" {
+                    let r = (try collective.core.random_hex(24)).ok() ?? "agent_tok"
+                    "agt-col-$r"
+                } else {
+                    ""
+                }
+                let agent_hash = if !agent_tok.is_empty() { collective.core.hash_token(agent_tok) } else { "" }
+                let now = collective.core.now_epoch_s()
+                let res: Result<collective.core.Node, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        collective.core.create_node(mut st.db, nid, user.id, body, agent_hash, now)?
+                    }
+                }
+                match res {
+                    .Ok(node) => .Reply(http.Response.json(201, collective.core.NodeCreated { node, agent_token: agent_tok })),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_NODES_UPDATE => {
+                let user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                let nid = req.param(0) ?? return .Reply(http.Response.error_json(400, "bad_input", "missing node id"))
+                let body = match decode_body<collective.core.UpdateNodeRequest>(req) {
+                    .Ok(v) => v,
+                    .Err(r) => return .Reply(r),
+                }
+                let res: Result<collective.core.Node, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        let cur = collective.core.get_node(mut st.db, nid)? ?? fail collective.core.StoreError.NotFound { entity: "node" }
+                        if cur.owner_user_id != user.id && user.role != "admin" {
+                            fail collective.core.StoreError.Unauthorized { detail: "not node owner" }
+                        }
+                        collective.core.update_node(mut st.db, nid, body)?
+                    }
+                }
+                match res {
+                    .Ok(node) => .Reply(http.Response.json(200, node)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_NODES_DELETE => {
+                let user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                let nid = req.param(0) ?? return .Reply(http.Response.error_json(400, "bad_input", "missing node id"))
+                let res: Result<(), collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        let cur = collective.core.get_node(mut st.db, nid)? ?? fail collective.core.StoreError.NotFound { entity: "node" }
+                        if cur.owner_user_id != user.id && user.role != "admin" {
+                            fail collective.core.StoreError.Unauthorized { detail: "not node owner" }
+                        }
+                        collective.core.delete_node(mut st.db, nid)?
+                    }
+                }
+                match res {
+                    .Ok(_) => .Reply(http.Response.json(200, collective.core.GenericOk {})),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_NODE_MODELS_UPSERT => {
+                let user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                let nid = req.param(0) ?? return .Reply(http.Response.error_json(400, "bad_input", "missing node id"))
+                let body = match decode_body<collective.core.UpsertModelRequest>(req) {
+                    .Ok(v) => v,
+                    .Err(r) => return .Reply(r),
+                }
+                let mid = (try collective.core.new_id("mdl")).ok() ?? "mdl_1"
+                let res: Result<collective.core.NodeModel, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        let cur = collective.core.get_node(mut st.db, nid)? ?? fail collective.core.StoreError.NotFound { entity: "node" }
+                        if cur.owner_user_id != user.id && user.role != "admin" {
+                            fail collective.core.StoreError.Unauthorized { detail: "not node owner" }
+                        }
+                        collective.core.upsert_node_model(mut st.db, mid, nid, body)?
+                    }
+                }
+                match res {
+                    .Ok(m) => .Reply(http.Response.json(200, m)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_NODE_MODELS_DELETE => {
+                let user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                let nid = req.param(0) ?? return .Reply(http.Response.error_json(400, "bad_input", "missing node id"))
+                let mid = req.param(1) ?? return .Reply(http.Response.error_json(400, "bad_input", "missing model id"))
+                let res: Result<(), collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        let cur = collective.core.get_node(mut st.db, nid)? ?? fail collective.core.StoreError.NotFound { entity: "node" }
+                        if cur.owner_user_id != user.id && user.role != "admin" {
+                            fail collective.core.StoreError.Unauthorized { detail: "not node owner" }
+                        }
+                        collective.core.delete_node_model(mut st.db, nid, mid)?
+                    }
+                }
+                match res {
+                    .Ok(_) => .Reply(http.Response.json(200, collective.core.GenericOk {})),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_NODE_DISCOVER => {
+                let user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                let nid = req.param(0) ?? return .Reply(http.Response.error_json(400, "bad_input", "missing node id"))
+                .Reply(handle_discover_node(state, user, nid))
+            },
+
+            R_KEYS_LIST => {
+                let user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                let filter: Option<str> = if user.role == "admin" { .None } else { .Some(user.id.clone()) }
+                let res: Result<Vec<collective.core.ApiKey>, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        collective.core.list_api_keys(mut st.db, filter)?
+                    }
+                }
+                match res {
+                    .Ok(keys) => .Reply(http.Response.json(200, keys)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_KEYS_CREATE => {
+                let user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                let body = match decode_body<collective.core.CreateApiKeyRequest>(req) {
+                    .Ok(v) => v,
+                    .Err(r) => return .Reply(r),
+                }
+                if body.name.trim().is_empty() {
+                    return .Reply(http.Response.error_json(400, "bad_input", "key name is required"))
+                }
+                let kid = (try collective.core.new_id("key")).ok() ?? "key_1"
+                let kp = match (try collective.core.generate_api_key()) {
+                    .Ok(v) => v,
+                    .Err(_) => return .Reply(http.Response.error_json(500, "crypto_error", "failed to generate api key")),
+                }
+                let now = collective.core.now_epoch_s()
+                let res: Result<collective.core.ApiKey, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        collective.core.create_api_key(mut st.db, kid, user.id, body, kp.1, kp.2, now)?
+                    }
+                }
+                match res {
+                    .Ok(api_key) => .Reply(http.Response.json(201, collective.core.ApiKeyCreated { api_key, secret_key: kp.0 })),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_KEYS_UPDATE => {
+                let user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                let kid = req.param(0) ?? return .Reply(http.Response.error_json(400, "bad_input", "missing key id"))
+                let body = match decode_body<collective.core.UpdateApiKeyRequest>(req) {
+                    .Ok(v) => v,
+                    .Err(r) => return .Reply(r),
+                }
+                let res: Result<collective.core.ApiKey, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        let cur = collective.core.get_api_key_by_id(mut st.db, kid)? ?? fail collective.core.StoreError.NotFound { entity: "api_key" }
+                        if cur.user_id != user.id && user.role != "admin" {
+                            fail collective.core.StoreError.Unauthorized { detail: "not key owner" }
+                        }
+                        collective.core.update_api_key(mut st.db, kid, body)?
+                    }
+                }
+                match res {
+                    .Ok(k) => .Reply(http.Response.json(200, k)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_KEYS_DELETE => {
+                let user = match auth_session(state, req) {
+                    .Ok(u) => u,
+                    .Err(r) => return .Reply(r),
+                }
+                let kid = req.param(0) ?? return .Reply(http.Response.error_json(400, "bad_input", "missing key id"))
+                let res: Result<(), collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        let cur = collective.core.get_api_key_by_id(mut st.db, kid)? ?? fail collective.core.StoreError.NotFound { entity: "api_key" }
+                        if cur.user_id != user.id && user.role != "admin" {
+                            fail collective.core.StoreError.Unauthorized { detail: "not key owner" }
+                        }
+                        collective.core.delete_api_key(mut st.db, kid)?
+                    }
+                }
+                match res {
+                    .Ok(_) => .Reply(http.Response.json(200, collective.core.GenericOk {})),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            // --- Pillar 2: Compute / GPU Pooling ---
+            R_COMPUTE_GPUS => {
+                let _user = match auth_session(state, req) { .Ok(u) => u, .Err(r) => return .Reply(r) }
+                let res: Result<Vec<collective.core.NodeGpu>, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st => collective.core.list_all_gpus(mut st.db)? }
+                }
+                match res {
+                    .Ok(g) => .Reply(http.Response.json(200, g)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_COMPUTE_POOLS_LIST => {
+                let _user = match auth_session(state, req) { .Ok(u) => u, .Err(r) => return .Reply(r) }
+                let res: Result<Vec<collective.core.ComputePool>, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st => collective.core.list_compute_pools(mut st.db)? }
+                }
+                match res {
+                    .Ok(p) => .Reply(http.Response.json(200, p)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_COMPUTE_POOLS_CREATE => {
+                let user = match auth_session(state, req) { .Ok(u) => u, .Err(r) => return .Reply(r) }
+                let body = match decode_body<collective.core.CreatePoolRequest>(req) { .Ok(v) => v, .Err(r) => return .Reply(r) }
+                let pid = (try collective.core.new_id("pool")).ok() ?? "pool_1"
+                let now = collective.core.now_epoch_s()
+                let res: Result<collective.core.ComputePool, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st => collective.core.create_compute_pool(mut st.db, pid, user.id, body, now)? }
+                }
+                match res {
+                    .Ok(p) => .Reply(http.Response.json(201, p)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_COMPUTE_JOBS_LIST => {
+                let _user = match auth_session(state, req) { .Ok(u) => u, .Err(r) => return .Reply(r) }
+                let res: Result<Vec<collective.core.TrainingJob>, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st => collective.core.list_training_jobs(mut st.db)? }
+                }
+                match res {
+                    .Ok(j) => .Reply(http.Response.json(200, j)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_COMPUTE_JOBS_CREATE => {
+                let user = match auth_session(state, req) { .Ok(u) => u, .Err(r) => return .Reply(r) }
+                let body = match decode_body<collective.core.CreateTrainingJobRequest>(req) { .Ok(v) => v, .Err(r) => return .Reply(r) }
+                let jid = (try collective.core.new_id("job")).ok() ?? "job_1"
+                let now = collective.core.now_epoch_s()
+                let res: Result<collective.core.TrainingJob, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st => collective.core.create_training_job(mut st.db, jid, user.id, body, now)? }
+                }
+                match res {
+                    .Ok(j) => .Reply(http.Response.json(201, j)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_COMPUTE_JOBS_UPDATE => {
+                let _user = match auth_session(state, req) { .Ok(u) => u, .Err(r) => return .Reply(r) }
+                let jid = req.param(0) ?? return .Reply(http.Response.error_json(400, "bad_input", "missing job id"))
+                let body = match decode_body<collective.core.UpdateJobStatusRequest>(req) { .Ok(v) => v, .Err(r) => return .Reply(r) }
+                let now = collective.core.now_epoch_s()
+                let res: Result<(), collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st => collective.core.update_training_job_status(mut st.db, jid, body.status, now)? }
+                }
+                match res {
+                    .Ok(_) => .Reply(http.Response.json(200, collective.core.GenericOk {})),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            // --- Pillar 3: Federation ---
+            R_FED_PEERS_LIST => {
+                let _user = match auth_session(state, req) { .Ok(u) => u, .Err(r) => return .Reply(r) }
+                let res: Result<Vec<collective.core.FederationPeer>, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st => collective.core.list_federation_peers(mut st.db)? }
+                }
+                match res {
+                    .Ok(peers) => .Reply(http.Response.json(200, peers)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_FED_PEERS_CREATE => {
+                let user = match auth_session(state, req) { .Ok(u) => u, .Err(r) => return .Reply(r) }
+                if user.role != "admin" {
+                    return .Reply(http.Response.error_json(403, "forbidden", "only admins can add federation peers"))
+                }
+                let body = match decode_body<collective.core.CreateFederationPeerRequest>(req) { .Ok(v) => v, .Err(r) => return .Reply(r) }
+                let pid = (try collective.core.new_id("peer")).ok() ?? "peer_1"
+                let now = collective.core.now_epoch_s()
+                let res: Result<collective.core.FederationPeer, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st => collective.core.create_federation_peer(mut st.db, pid, body, now)? }
+                }
+                match res {
+                    .Ok(p) => .Reply(http.Response.json(201, p)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_FED_PEERS_UPDATE => {
+                let user = match auth_session(state, req) { .Ok(u) => u, .Err(r) => return .Reply(r) }
+                if user.role != "admin" {
+                    return .Reply(http.Response.error_json(403, "forbidden", "only admins can update federation peers"))
+                }
+                let pid = req.param(0) ?? return .Reply(http.Response.error_json(400, "bad_input", "missing peer id"))
+                let body = match decode_body<collective.core.UpdateFederationPeerRequest>(req) { .Ok(v) => v, .Err(r) => return .Reply(r) }
+                let res: Result<(), collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st => collective.core.update_federation_peer(mut st.db, pid, body)? }
+                }
+                match res {
+                    .Ok(_) => .Reply(http.Response.json(200, collective.core.GenericOk {})),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_FED_PEERS_DELETE => {
+                let user = match auth_session(state, req) { .Ok(u) => u, .Err(r) => return .Reply(r) }
+                if user.role != "admin" {
+                    return .Reply(http.Response.error_json(403, "forbidden", "only admins can remove federation peers"))
+                }
+                let pid = req.param(0) ?? return .Reply(http.Response.error_json(400, "bad_input", "missing peer id"))
+                let res: Result<(), collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st => collective.core.delete_federation_peer(mut st.db, pid)? }
+                }
+                match res {
+                    .Ok(_) => .Reply(http.Response.json(200, collective.core.GenericOk {})),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            // --- OpenAI-Compatible Data Plane ---
+            R_OAI_MODELS => {
+                let tok = req.bearer() ?? return .Reply(oai_error(401, "authentication_error", "missing_api_key", "Missing bearer token"))
+                let thash = collective.core.hash_token(tok)
+                let now = collective.core.now_epoch_s()
+                let res: Result<collective.core.OpenAiModelList, http.Response> = Shared.with_mutex(state) { mut st =>
+                    let key_opt = (try collective.core.get_api_key_by_hash(mut st.db, thash)).ok() ?? .None
+                    let user_opt = (try collective.core.get_session_user(mut st.db, thash, now)).ok() ?? .None
+                    let (caller_uid, allowed): (str, Vec<str>) = match key_opt {
+                        .Some(k) => {
+                            if k.revoked { return .Err(oai_error(401, "authentication_error", "key_revoked", "API key revoked")) }
+                            (k.user_id, k.allowed_models)
+                        },
+                        .None => match user_opt {
+                            .Some(u) => (u.id, []),
+                            .None => return .Err(oai_error(401, "authentication_error", "invalid_api_key", "Invalid API key")),
+                        }
+                    }
+                    let nodes = (try collective.core.list_nodes(mut st.db)).ok() ?? []
+                    let cat = collective.core.build_catalog(nodes.view_of(), st.slots, caller_uid)
+                    let data: Vec<collective.core.OpenAiModel> = []
+                    for i in 0u64..cat.len() {
+                        if cat[i].online_nodes > 0 && collective.core.is_model_allowed(allowed.view_of(), cat[i].id) {
+                            data.push(collective.core.OpenAiModel {
+                                id: cat[i].id.clone(),
+                                created: now,
+                                owned_by: "outcrop-labs-collective",
+                            })
+                        }
+                    }
+                    .Ok(collective.core.OpenAiModelList { data })
+                }
+                match res {
+                    .Ok(list) => .Reply(http.Response.json(200, list)),
+                    .Err(r) => .Reply(r),
+                }
+            },
+
+            R_OAI_CHAT => handle_openai_proxy(state, meta, req, "/v1/chat/completions"),
+            R_OAI_COMPLETIONS => handle_openai_proxy(state, meta, req, "/v1/completions"),
+            R_OAI_EMBEDDINGS => handle_openai_proxy(state, meta, req, "/v1/embeddings"),
+
+            // --- Outbound Reverse Tunnel Endpoints ---
+            R_TUNNEL_HEARTBEAT => {
+                let tok = req.bearer() ?? return .Reply(http.Response.error_json(401, "unauthorized", "missing agent token"))
+                let thash = collective.core.hash_token(tok)
+                let body = match decode_body<collective.core.TunnelHeartbeatRequest>(req) {
+                    .Ok(v) => v,
+                    .Err(r) => return .Reply(r),
+                }
+                let now = collective.core.now_epoch_s()
+                let res: Result<collective.core.TunnelHeartbeatResponse, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        let node = collective.core.get_node_by_agent_token_hash(mut st.db, thash)? ?? fail collective.core.StoreError.Unauthorized { detail: "invalid agent token" }
+                        collective.core.touch_node_heartbeat(mut st.db, node.id, "online", body.backend_type, now)?
+                        for i in 0u64..body.models.len() {
+                            let mr = body.models[i]
+                            let mid = (try collective.core.new_id("mdl")).ok() ?? "mdl_${i}"
+                            collective.core.ensure_discovered_node_model(mut st.db, mid, node.id, collective.core.UpsertModelRequest {
+                                upstream_model_id: mr.upstream_model_id.clone(),
+                                public_model_id: if mr.public_model_id.is_empty() { mr.upstream_model_id.clone() } else { mr.public_model_id.clone() },
+                                max_concurrency: node.max_concurrency,
+                                context_length: if mr.context_length > 0 { mr.context_length } else { 32768 },
+                                supports_streaming: true,
+                                supports_tools: true,
+                                enabled: true,
+                            })?
+                        }
+                        if !body.gpus.is_empty() {
+                            collective.core.replace_node_gpus(mut st.db, node.id, body.gpus.view_of(), now)?
+                        }
+                        collective.core.TunnelHeartbeatResponse {
+                            node_id: node.id,
+                            node_name: node.name,
+                            poll_interval_ms: 100,
+                        }
+                    }
+                }
+                match res {
+                    .Ok(hb) => .Reply(http.Response.json(200, hb)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_TUNNEL_NEXT => {
+                let tok = req.bearer() ?? return .Reply(http.Response.error_json(401, "unauthorized", "missing agent token"))
+                let thash = collective.core.hash_token(tok)
+                let now = collective.core.now_epoch_s()
+                let res: Result<Option<collective.core.TunnelJob>, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        let node = collective.core.get_node_by_agent_token_hash(mut st.db, thash)? ?? fail collective.core.StoreError.Unauthorized { detail: "invalid agent token" }
+                        collective.core.touch_node_heartbeat(mut st.db, node.id, "online", "", now)?
+                        st.broker.poll_next(node.id)
+                    }
+                }
+                match res {
+                    .Ok(.Some(job)) => .Reply(http.Response.json(200, job)),
+                    .Ok(.None) => .Reply(http.Response.no_content()),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_TUNNEL_CHUNK => {
+                let tok = req.bearer() ?? return .Reply(http.Response.error_json(401, "unauthorized", "missing agent token"))
+                let thash = collective.core.hash_token(tok)
+                let job_id = req.param(0) ?? return .Reply(http.Response.error_json(400, "bad_input", "missing job_id"))
+                let body = match decode_body<collective.core.TunnelChunkRequest>(req) {
+                    .Ok(v) => v,
+                    .Err(r) => return .Reply(r),
+                }
+                let res: Result<bool, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        let node = collective.core.get_node_by_agent_token_hash(mut st.db, thash)? ?? fail collective.core.StoreError.Unauthorized { detail: "invalid agent token" }
+                        st.broker.push_chunk(job_id, node.id, body)
+                    }
+                }
+                match res {
+                    .Ok(true) => .Reply(http.Response.json(200, collective.core.GenericOk {})),
+                    .Ok(false) => .Reply(http.Response.error_json(404, "not_found", "tunnel job not found")),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_UI_INDEX => {
+                let dir = Shared.with_mutex(state) { st => st.assets_dir.clone() }
+                .Reply(serve_static_asset(dir, "index.html"))
+            },
+
+            R_UI_ASSET => {
+                let file = req.param(0) ?? return .Reply(http.Response.error_json(400, "bad_path", "missing asset"))
+                let dir = Shared.with_mutex(state) { st => st.assets_dir.clone() }
+                .Reply(serve_static_asset(dir, file))
+            },
+
+            _ => .Reply(http.Response.error_json(404, "not_found", "route not found")),
+        }
+    }
+}

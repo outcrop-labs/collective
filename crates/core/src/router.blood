@@ -1,0 +1,294 @@
+namespace collective.core
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RouteCandidate {
+    pub node_id: str
+    pub node_name: str
+    pub connection_mode: str
+    pub endpoint_url: str
+    pub backend_type: str
+    pub upstream_api_key: str
+    pub node_model_id: str
+    pub upstream_model_id: str
+    pub public_model_id: str
+    pub score: i64
+    pub avg_latency_ms: i64
+    pub priority: i64
+    pub weight: i64
+    pub node_active_slots: i64
+    pub node_max_concurrency: i64
+    pub model_active_slots: i64
+    pub model_max_concurrency: i64
+}
+
+pub struct SlotTracker {
+    pub node_slots: Map<str, i64>
+    pub model_slots: Map<str, i64>
+    pub key_slots: Map<str, i64>
+}
+
+pub fn SlotTracker.new() -> SlotTracker {
+    SlotTracker {
+        node_slots: Map.new(),
+        model_slots: Map.new(),
+        key_slots: Map.new(),
+    }
+}
+
+pub fn SlotTracker.node_active(t: SlotTracker, node_id: str) -> i64 {
+    t.node_slots.lookup(node_id) ?? 0
+}
+
+pub fn SlotTracker.model_active(t: SlotTracker, model_id: str) -> i64 {
+    t.model_slots.lookup(model_id) ?? 0
+}
+
+pub fn SlotTracker.key_active(t: SlotTracker, key_id: str) -> i64 {
+    t.key_slots.lookup(key_id) ?? 0
+}
+
+pub fn SlotTracker.total_active(t: SlotTracker) -> i64 {
+    let total: i64 = 0
+    let keys = t.node_slots.keys_view()
+    for i in 0u64..keys.len() {
+        total += t.node_slots.lookup(keys[i]) ?? 0
+    }
+    total
+}
+
+pub fn SlotTracker.try_acquire(
+    mut t: SlotTracker,
+    node_id: str,
+    node_max: i64,
+    model_id: str,
+    model_max: i64,
+    key_id: str,
+    key_max: i64,
+) -> bool {
+    let na = t.node_active(node_id)
+    let ma = t.model_active(model_id)
+    let ka = t.key_active(key_id)
+    if node_max > 0 && na >= node_max { return false }
+    if model_max > 0 && ma >= model_max { return false }
+    if key_max > 0 && ka >= key_max { return false }
+    t.node_slots.insert(node_id.clone(), na + 1)
+    t.model_slots.insert(model_id.clone(), ma + 1)
+    if key_id.len() > 0 {
+        t.key_slots.insert(key_id.clone(), ka + 1)
+    }
+    true
+}
+
+pub fn SlotTracker.release(mut t: SlotTracker, node_id: str, model_id: str, key_id: str) {
+    let na = t.node_active(node_id)
+    if na > 1 {
+        t.node_slots.insert(node_id.clone(), na - 1)
+    } else {
+        let _ = t.node_slots.remove(node_id)
+    }
+    let ma = t.model_active(model_id)
+    if ma > 1 {
+        t.model_slots.insert(model_id.clone(), ma - 1)
+    } else {
+        let _ = t.model_slots.remove(model_id)
+    }
+    if key_id.len() > 0 {
+        let ka = t.key_active(key_id)
+        if ka > 1 {
+            t.key_slots.insert(key_id.clone(), ka - 1)
+        } else {
+            let _ = t.key_slots.remove(key_id)
+        }
+    }
+}
+
+pub struct NodeSecretView {
+    pub node: Node
+    pub upstream_api_key: str
+}
+
+pub fn is_model_allowed(allowed: [str], model_id: str) -> bool {
+    if allowed.len() == 0 { return true }
+    for i in 0u64..allowed.len() {
+        let pat = allowed[i]
+        if pat == "*" || pat == model_id {
+            return true
+        }
+        if pat.ends_with("*") {
+            let prefix = pat[0..pat.len() - 1]
+            if model_id.starts_with(prefix) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn score_candidate(
+    strategy: str,
+    priority: i64,
+    weight: i64,
+    avg_latency_ms: i64,
+    active_slots: i64,
+    max_concurrency: i64,
+    model_rank: i64,
+) -> i64 {
+    // Lower score = higher preference. Model fallback rank dominates first.
+    let rank_penalty: i64 = model_rank * 10_000_000
+    let cap: i64 = if max_concurrency > 0 { max_concurrency } else { 1 }
+    let util_pct: i64 = (active_slots * 1000) / cap
+    let lat: i64 = if avg_latency_ms > 0 { avg_latency_ms } else { 250 }
+    let prio_bonus: i64 = if priority > 0 { 1000 - priority } else { 1000 }
+    let weight_adj: i64 = if weight > 0 { 1000 / weight } else { 1000 }
+
+    if strategy == "lowest_latency" {
+        rank_penalty + lat * 10 + util_pct
+    } else if strategy == "priority" {
+        rank_penalty + prio_bonus * 1000 + util_pct
+    } else {
+        // "balanced" (default): utilization + latency + priority/weight tie-breakers
+        rank_penalty + util_pct * 4 + lat + prio_bonus + weight_adj
+    }
+}
+
+pub fn select_candidates(
+    nodes: [NodeSecretView],
+    slots: SlotTracker,
+    requested_model: str,
+    fallback_models: [str],
+    allowed_models: [str],
+    caller_user_id: str,
+    strategy: str,
+) -> Vec<RouteCandidate> {
+    let target_models: Vec<str> = []
+    if requested_model.len() > 0 && is_model_allowed(allowed_models, requested_model) {
+        target_models.push(requested_model.clone())
+    }
+    for i in 0u64..fallback_models.len() {
+        let fm = fallback_models[i]
+        if fm != requested_model && is_model_allowed(allowed_models, fm) {
+            target_models.push(fm.clone())
+        }
+    }
+
+    let out: Vec<RouteCandidate> = []
+    for r in 0u64..target_models.len() {
+        let want = target_models[r]
+        let rank = r.to_i64()
+        for ni in 0u64..nodes.len() {
+            let nv = nodes[ni]
+            let n = nv.node
+            if !n.enabled || n.status != "online" { continue }
+            if n.visibility == "private" && n.owner_user_id != caller_user_id { continue }
+            let n_active = slots.node_active(n.id)
+            if n.max_concurrency > 0 && n_active >= n.max_concurrency { continue }
+
+            for mi in 0u64..n.models.len() {
+                let m = n.models[mi]
+                if !m.enabled { continue }
+                if m.public_model_id != want && m.upstream_model_id != want { continue }
+                let m_active = slots.model_active(m.id)
+                if m.max_concurrency > 0 && m_active >= m.max_concurrency { continue }
+
+                let score = score_candidate(
+                    strategy,
+                    n.priority,
+                    n.weight,
+                    n.avg_latency_ms,
+                    n_active,
+                    n.max_concurrency,
+                    rank,
+                )
+                out.push(RouteCandidate {
+                    node_id: n.id.clone(),
+                    node_name: n.name.clone(),
+                    connection_mode: n.connection_mode.clone(),
+                    endpoint_url: n.endpoint_url.clone(),
+                    backend_type: n.backend_type.clone(),
+                    upstream_api_key: nv.upstream_api_key.clone(),
+                    node_model_id: m.id.clone(),
+                    upstream_model_id: m.upstream_model_id.clone(),
+                    public_model_id: m.public_model_id.clone(),
+                    score,
+                    avg_latency_ms: n.avg_latency_ms,
+                    priority: n.priority,
+                    weight: n.weight,
+                    node_active_slots: n_active,
+                    node_max_concurrency: n.max_concurrency,
+                    model_active_slots: m_active,
+                    model_max_concurrency: m.max_concurrency,
+                })
+            }
+        }
+    }
+
+    out.sort_by { a, b => a.score.cmp(b.score) }
+    out
+}
+
+pub struct KeyRateLimiters {
+    pub rpm: Map<str, ratelimit.Limiter>
+    pub tpm: Map<str, ratelimit.Limiter>
+}
+
+pub fn KeyRateLimiters.new() -> KeyRateLimiters {
+    KeyRateLimiters {
+        rpm: Map.new(),
+        tpm: Map.new(),
+    }
+}
+
+pub fn KeyRateLimiters.check_rpm(mut rl: KeyRateLimiters, key_id: str, rpm_limit: i64, now_ns: u64) -> Option<u64> {
+    if rpm_limit <= 0 { return .None }
+    let limit_u = rpm_limit.to_u64()
+    let lim = match rl.rpm.remove(key_id) {
+        .Some(existing) => existing,
+        .None => {
+            let cfg = ratelimit.Config { rate: ratelimit.Rate.per_minute(limit_u), burst: limit_u }
+            ratelimit.Limiter.new(cfg)
+        }
+    }
+    let retry_after: Option<u64> = match lim.check_n(now_ns, 1) {
+        .Allowed => .None,
+        .Denied { retry_after_ns } => {
+            let secs = if retry_after_ns == 0 { 1u64 } else { (retry_after_ns - 1) / ratelimit.NS_PER_SEC + 1 }
+            .Some(secs)
+        },
+        .ExceedsBurst => .Some(60u64),
+    }
+    rl.rpm.insert(key_id.clone(), move lim)
+    retry_after
+}
+
+pub fn KeyRateLimiters.record_tokens(mut rl: KeyRateLimiters, key_id: str, tpm_limit: i64, tokens: i64, now_ns: u64) {
+    if tpm_limit <= 0 || tokens <= 0 { return }
+    let limit_u = tpm_limit.to_u64()
+    let lim = match rl.tpm.remove(key_id) {
+        .Some(existing) => existing,
+        .None => {
+            let cfg = ratelimit.Config { rate: ratelimit.Rate.per_minute(limit_u), burst: limit_u }
+            ratelimit.Limiter.new(cfg)
+        }
+    }
+    let weight = if tokens.to_u64() > limit_u { limit_u } else { tokens.to_u64() }
+    let _ = lim.check_n(now_ns, weight)
+    rl.tpm.insert(key_id.clone(), move lim)
+}
+
+pub fn KeyRateLimiters.check_tpm(mut rl: KeyRateLimiters, key_id: str, tpm_limit: i64, now_ns: u64) -> Option<u64> {
+    if tpm_limit <= 0 { return .None }
+    let lim = match rl.tpm.remove(key_id) {
+        .Some(existing) => existing,
+        .None => return .None,
+    }
+    let retry_after: Option<u64> = match lim.check_n(now_ns, 1) {
+        .Allowed => .None,
+        .Denied { retry_after_ns } => {
+            let secs = if retry_after_ns == 0 { 1u64 } else { (retry_after_ns - 1) / ratelimit.NS_PER_SEC + 1 }
+            .Some(secs)
+        },
+        .ExceedsBurst => .Some(60u64),
+    }
+    rl.tpm.insert(key_id.clone(), move lim)
+    retry_after
+}

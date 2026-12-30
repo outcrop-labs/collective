@@ -1,0 +1,1036 @@
+namespace collective.web
+
+pub fn esc(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn fmt_gb(mb: i64) -> str {
+    if mb <= 0 { return "0" }
+    let whole = mb / 1024
+    let tenths = ((mb % 1024) * 10) / 1024
+    if tenths == 0 { "$whole" } else { "$whole.$tenths" }
+}
+
+priv fn fmt_ctx(ctx: i64) -> str {
+    if ctx >= 1024 {
+        let k = ctx / 1024
+        "${k}K"
+    } else {
+        "$ctx"
+    }
+}
+
+priv fn fmt_pct(num: i64, den: i64) -> i64 {
+    if den <= 0 { return 0 }
+    let p = (num * 100) / den
+    if p < 0 { 0 } else if p > 100 { 100 } else { p }
+}
+
+priv fn node_name_for(s: UiState, node_id: str) -> str {
+    for i in 0u64..s.nodes.len() {
+        if s.nodes[i].id == node_id {
+            return s.nodes[i].name.clone()
+        }
+    }
+    node_id.clone()
+}
+
+priv fn led(kind: str) -> str {
+    "<span class=\"led led-$kind\" aria-hidden=\"true\"></span>"
+}
+
+// --- Heraldic Soviet GPU Shield Crest ---
+priv fn brand_mark_svg(px: u64) -> str {
+    """
+    <svg class="brand-mark" viewBox="0 0 64 64" width="$px" height="$px" aria-hidden="true">
+      <polygon points="32,2.5 56,11 60,35 47,55.5 32,62 17,55.5 4,35 8,11" fill="#FF2A3C" stroke="#F2F0EB" stroke-width="2.2" stroke-linejoin="miter"/>
+      <polygon points="32,7 51.5,14 55,34 44,51.5 32,57.2 20,51.5 9,34 12.5,14" fill="#090B0E"/>
+      <polygon points="32,56 13.5,18 22,14" fill="#FF2A3C" fill-opacity="0.24"/>
+      <polygon points="32,56 50.5,18 42,14" fill="#FF2A3C" fill-opacity="0.24"/>
+      <polygon points="32,9 34.4,14.4 40.2,15 35.8,18.8 37.1,24.5 32,21.4 26.9,24.5 28.2,18.8 23.8,15 29.6,14.4" fill="#FF2A3C" stroke="#F2F0EB" stroke-width="1.2" stroke-linejoin="round"/>
+      <path d="M13.5,26.5 H17 V47.5" fill="none" stroke="#F2F0EB" stroke-width="2.2" stroke-linecap="square"/>
+      <polygon points="17,28.5 48,28.5 50.5,31 50.5,44.5 17,44.5" fill="#12161E" stroke="#F2F0EB" stroke-width="2"/>
+      <rect x="22" y="44.5" width="19" height="4" fill="#FFB000"/>
+      <line x1="26.5" y1="44.5" x2="26.5" y2="48.5" stroke="#090B0E" stroke-width="1.5"/>
+      <line x1="31.5" y1="44.5" x2="31.5" y2="48.5" stroke="#090B0E" stroke-width="1.5"/>
+      <line x1="36.5" y1="44.5" x2="36.5" y2="48.5" stroke="#090B0E" stroke-width="1.5"/>
+      <circle cx="26.5" cy="36.5" r="4.5" fill="#07080A" stroke="#00F0FF" stroke-width="1.6"/>
+      <rect x="25.2" y="35.2" width="2.6" height="2.6" fill="#00F0FF"/>
+      <circle cx="39.5" cy="36.5" r="4.5" fill="#07080A" stroke="#FF2A3C" stroke-width="1.6"/>
+      <rect x="38.2" y="35.2" width="2.6" height="2.6" fill="#FF2A3C"/>
+    </svg>
+    """
+}
+
+// --- Floating Toast ---
+priv fn render_toast(s: UiState, mut out: std.bytes.Bytes) {
+    if s.toast_msg.is_empty() { return }
+    let cls = if s.toast_kind == "err" { "toast toast-err" } else { "toast toast-ok" }
+    let dot = if s.toast_kind == "err" { "err" } else { "ok" }
+    out.push_str("<div class=\"$cls\" role=\"status\">")
+    out.push_str(led(dot))
+    out.push_str("<span class=\"toast-text\">")
+    out.push_str(esc(s.toast_msg))
+    out.push_str("</span><button class=\"icon-btn\" data-action=\"clear_toast\" aria-label=\"Dismiss\">&times;</button></div>")
+}
+
+// --- Auth Monolith ---
+priv fn render_auth_gate(s: UiState, mut out: std.bytes.Bytes) {
+    let mode = if s.instance.setup_required { "setup" } else { s.auth_mode }
+    out.push_str("<div class=\"auth-shell\">")
+    out.push_str("<div class=\"auth-card reticle\">")
+    out.push_str("<div class=\"accent-bar\"></div>")
+    out.push_str("<div class=\"auth-head\">")
+    out.push_str("<div class=\"auth-brand\">")
+    out.push_str(brand_mark_svg(40))
+    out.push_str("<span class=\"wordmark\">COLLECTIVE</span>")
+    out.push_str("<span class=\"eyebrow\">OUTCROP LABS</span>")
+    out.push_str("</div>")
+
+    if mode == "setup" {
+        out.push_str("<h1 class=\"auth-h1\">Initialize Node</h1>")
+    } else if mode == "register" {
+        out.push_str("<h1 class=\"auth-h1\">Redeem Invite</h1>")
+    } else {
+        out.push_str("<h1 class=\"auth-h1\">Operator Sign-In</h1>")
+    }
+    out.push_str("</div>")
+
+    if !s.instance.setup_required {
+        out.push_str("<div class=\"seg-tabs\">")
+        let l_cls = if mode == "login" { "seg-tab active" } else { "seg-tab" }
+        let r_cls = if mode == "register" { "seg-tab active" } else { "seg-tab" }
+        out.push_str("<button type=\"button\" class=\"$l_cls\" data-action=\"auth_mode\" data-arg=\"login\">Sign in</button>")
+        out.push_str("<button type=\"button\" class=\"$r_cls\" data-action=\"auth_mode\" data-arg=\"register\">Redeem invite</button>")
+        out.push_str("</div>")
+    }
+
+    if mode == "setup" {
+        out.push_str("<form class=\"form-stack\" data-form=\"setup\">")
+        out.push_str("<label class=\"field\"><span>Collective name</span><input name=\"instance_name\" value=\"")
+        out.push_str(esc(s.instance.name))
+        out.push_str("\" required /></label>")
+        out.push_str("<label class=\"field\"><span>Setup token</span><input class=\"mono\" name=\"setup_token\" placeholder=\"COL-XXXX-XXXX-XXXX\" autocomplete=\"off\" required /></label>")
+        out.push_str("<div class=\"field-row\">")
+        out.push_str("<label class=\"field\"><span>Username</span><input name=\"username\" placeholder=\"jon\" autocomplete=\"username\" required /></label>")
+        out.push_str("<label class=\"field\"><span>Display name</span><input name=\"display_name\" placeholder=\"Jon\" /></label>")
+        out.push_str("</div>")
+        out.push_str("<label class=\"field\"><span>Password</span><input type=\"password\" name=\"password\" placeholder=\"At least 6 characters\" autocomplete=\"new-password\" required /></label>")
+        out.push_str("<button type=\"submit\" class=\"btn btn-primary btn-full\">Initialize</button>")
+        out.push_str("</form>")
+    } else if mode == "register" {
+        out.push_str("<form class=\"form-stack\" data-form=\"register\">")
+        out.push_str("<label class=\"field\"><span>Invite code</span><input class=\"mono\" name=\"invite_code\" placeholder=\"COL-XXXX-XXXX-XXXX\" autocomplete=\"off\" required /></label>")
+        out.push_str("<div class=\"field-row\">")
+        out.push_str("<label class=\"field\"><span>Username</span><input name=\"username\" placeholder=\"alex\" autocomplete=\"username\" required /></label>")
+        out.push_str("<label class=\"field\"><span>Display name</span><input name=\"display_name\" placeholder=\"Alex\" /></label>")
+        out.push_str("</div>")
+        out.push_str("<label class=\"field\"><span>Password</span><input type=\"password\" name=\"password\" autocomplete=\"new-password\" required /></label>")
+        out.push_str("<button type=\"submit\" class=\"btn btn-primary btn-full\">Join collective</button>")
+        out.push_str("</form>")
+    } else {
+        out.push_str("<form class=\"form-stack\" data-form=\"login\">")
+        out.push_str("<label class=\"field\"><span>Username</span><input name=\"username\" placeholder=\"jon\" autocomplete=\"username\" required /></label>")
+        out.push_str("<label class=\"field\"><span>Password</span><input type=\"password\" name=\"password\" autocomplete=\"current-password\" required /></label>")
+        out.push_str("<button type=\"submit\" class=\"btn btn-primary btn-full\">Authenticate</button>")
+        out.push_str("</form>")
+    }
+
+    out.push_str("<div class=\"auth-foot mono\"><span>SEIZE THE MEANS OF COMPUTE</span><span>v${esc(s.instance.version)}</span></div>")
+    out.push_str("</div>")
+    render_toast(s, mut out)
+    out.push_str("</div>")
+}
+
+// --- View 1: Overview (Headerless Command Strip + Reticle KPI Deck) ---
+priv fn render_overview(s: UiState, mut out: std.bytes.Bytes) {
+    let ov = s.overview
+    let used_vram = if ov.total_vram_mb > ov.free_vram_mb { ov.total_vram_mb - ov.free_vram_mb } else { 0 }
+    let vram_pct = fmt_pct(used_vram, ov.total_vram_mb)
+    let slot_pct = fmt_pct(ov.active_slots, ov.total_slots)
+    let pulse_dot = if ov.online_nodes > 0 { "ok" } else { "warn" }
+
+    out.push_str("<div class=\"cmd-bar\">")
+    out.push_str("<div class=\"cmd-left\">")
+    out.push_str(led(pulse_dot))
+    out.push_str("<span class=\"cmd-callsign\">")
+    out.push_str(esc(s.instance.name))
+    out.push_str("</span>")
+    out.push_str("<div class=\"endpoint-pill\"><span class=\"mono muted\">")
+    out.push_str(esc("${s.origin}/v1"))
+    out.push_str("</span><button class=\"btn btn-ghost btn-xs\" data-action=\"copy\" data-arg=\"")
+    out.push_str(esc("${s.origin}/v1"))
+    out.push_str("\">Copy</button></div>")
+    out.push_str("</div>")
+    out.push_str("<div class=\"cmd-right\">")
+    out.push_str("<button class=\"btn btn-ghost btn-xs\" data-action=\"refresh\">Sync</button>")
+    out.push_str("<button class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"add_node\">Connect node</button>")
+    out.push_str("</div></div>")
+
+    // 4-tile Reticle KPI Deck with Segmented Cassette LED Bars
+    out.push_str("<div class=\"kpi-grid reticle\">")
+    out.push_str("<div class=\"kpi\"><div class=\"eyebrow\">ACTIVE MODELS</div><div class=\"kpi-num\">${ov.total_models}</div><div class=\"kpi-meta\">${ov.online_nodes} online nodes</div></div>")
+
+    out.push_str("<div class=\"kpi\"><div class=\"eyebrow\">NODES ONLINE</div><div class=\"kpi-num\">${ov.online_nodes}<span class=\"kpi-denom\"> / ${ov.total_nodes}</span></div><div class=\"kpi-meta\">")
+    if s.advanced_mode {
+        out.push_str("${ov.active_slots}/${ov.total_slots} slots &middot; ${ov.tunnel_nodes} tunneled")
+    } else {
+        out.push_str("${ov.total_users} operators")
+    }
+    out.push_str("</div><div class=\"bar\"><div class=\"bar-fill ok\" style=\"width:${slot_pct}%\"></div></div></div>")
+
+    out.push_str("<div class=\"kpi\"><div class=\"eyebrow\">DISPATCHES</div><div class=\"kpi-num\">${ov.total_requests}</div><div class=\"kpi-meta mono\">${ov.total_tokens} tok</div></div>")
+
+    out.push_str("<div class=\"kpi\"><div class=\"eyebrow\">POOLED VRAM</div><div class=\"kpi-num\">${fmt_gb(ov.total_vram_mb)}<span class=\"kpi-denom\"> GB</span></div><div class=\"kpi-meta\">${fmt_gb(ov.free_vram_mb)} GB free &middot; ${ov.total_gpus} GPUs</div>")
+    out.push_str("<div class=\"bar\"><div class=\"bar-fill warn\" style=\"width:${vram_pct}%\"></div></div></div>")
+    out.push_str("</div>")
+
+    // Quick-start checklist only when 0 nodes exist
+    if ov.total_nodes == 0 {
+        out.push_str("<div class=\"onboard-card\">")
+        out.push_str("<div class=\"onboard-step\"><span class=\"step-idx mono\">01</span><div><div class=\"step-title\">Connect a node</div></div><button class=\"btn btn-secondary btn-sm\" data-action=\"open_modal\" data-arg=\"add_node\">Connect node</button></div>")
+        out.push_str("<div class=\"onboard-step\"><span class=\"step-idx mono\">02</span><div><div class=\"step-title\">Create an API key</div></div><button class=\"btn btn-secondary btn-sm\" data-action=\"open_modal\" data-arg=\"create_key\">Create key</button></div>")
+        out.push_str("<div class=\"onboard-step\"><span class=\"step-idx mono\">03</span><div><div class=\"step-title\">Invite members</div></div><button class=\"btn btn-secondary btn-sm\" data-action=\"open_modal\" data-arg=\"create_invite\">Invite</button></div>")
+        out.push_str("</div>")
+    }
+
+    // Live Telemetry Ledger
+    out.push_str("<section class=\"section\">")
+    out.push_str("<div class=\"section-head\"><span class=\"eyebrow\">LIVE LEDGER // RECENT REQUESTS</span></div>")
+    if ov.recent_logs.is_empty() {
+        out.push_str("<div class=\"empty\"><p>No requests yet.</p><button class=\"btn btn-secondary btn-sm\" data-action=\"nav\" data-arg=\"playground\">Open Playground</button></div>")
+    } else {
+        let dense = if s.advanced_mode { "table dense" } else { "table" }
+        out.push_str("<div class=\"table-card\"><table class=\"$dense\"><thead><tr><th>Model</th><th>Node</th><th>Tokens</th><th>Latency</th>")
+        if s.advanced_mode {
+            out.push_str("<th>TTFT</th><th>Mode</th>")
+        }
+        out.push_str("<th>Status</th></tr></thead><tbody>")
+        for i in 0u64..ov.recent_logs.len() {
+            let l = ov.recent_logs[i]
+            let st_kind = if l.status_code >= 200 && l.status_code < 300 { "ok" } else { "err" }
+            let total_tok = l.prompt_tokens + l.completion_tokens
+            out.push_str("<tr><td class=\"mono primary\">")
+            out.push_str(esc(l.served_model))
+            out.push_str("</td><td>")
+            out.push_str(esc(l.node_name))
+            out.push_str("</td><td class=\"mono\">")
+            if s.advanced_mode {
+                out.push_str("${l.prompt_tokens} / ${l.completion_tokens}")
+            } else {
+                out.push_str("$total_tok")
+            }
+            out.push_str("</td><td class=\"mono\">${l.latency_ms} ms</td>")
+            if s.advanced_mode {
+                let mode_str = if l.streamed { "SSE" } else { "JSON" }
+                out.push_str("<td class=\"mono muted\">${l.ttft_ms} ms</td><td class=\"mono muted\">$mode_str</td>")
+            }
+            out.push_str("<td><span class=\"status-pill\">")
+            out.push_str(led(st_kind))
+            out.push_str("<span class=\"mono\">${l.status_code}</span></span></td></tr>")
+        }
+        out.push_str("</tbody></table></div>")
+    }
+    out.push_str("</section>")
+}
+
+// --- View 2: Models (Headerless Search + Count Bar) ---
+priv fn render_models(s: UiState, mut out: std.bytes.Bytes) {
+    let flt = s.model_filter.trim()
+    let online_cnt: u64 = 0
+    for i in 0u64..s.catalog.len() {
+        if s.catalog[i].online_nodes > 0 { online_cnt += 1 }
+    }
+
+    out.push_str("<div class=\"cmd-bar\">")
+    out.push_str("<div class=\"cmd-left\">")
+    out.push_str("<input class=\"search\" placeholder=\"Filter models...\" value=\"")
+    out.push_str(esc(s.model_filter))
+    out.push_str("\" data-bind=\"model_filter\" />")
+    out.push_str("<span class=\"chip-stat mono\">$online_cnt / ${s.catalog.len()} ONLINE</span>")
+    out.push_str("</div>")
+    out.push_str("<div class=\"cmd-right\">")
+    out.push_str("<button class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"add_node\">Connect node</button>")
+    out.push_str("</div></div>")
+
+    let shown: u64 = 0
+    let dense = if s.advanced_mode { "table dense" } else { "table" }
+    out.push_str("<div class=\"table-card\"><table class=\"$dense\"><thead><tr><th>Model</th><th>Status</th><th>Context</th>")
+    if s.advanced_mode {
+        out.push_str("<th>Slots</th><th>Avg latency</th><th>Providers</th>")
+    } else {
+        out.push_str("<th>Nodes</th>")
+    }
+    out.push_str("<th class=\"col-right\"></th></tr></thead><tbody>")
+
+    for i in 0u64..s.catalog.len() {
+        let m = s.catalog[i]
+        if !flt.is_empty() && !m.id.contains(flt) { continue }
+        shown += 1
+        let dot = if m.online_nodes > 0 { "ok" } else { "idle" }
+        let st_txt = if m.online_nodes > 0 { "Online" } else { "Offline" }
+        out.push_str("<tr class=\"clickable\" data-action=\"select_model\" data-arg=\"")
+        out.push_str(esc(m.id))
+        out.push_str("\"><td class=\"mono primary\">")
+        out.push_str(esc(m.id))
+        out.push_str("</td><td><span class=\"status-pill\">")
+        out.push_str(led(dot))
+        out.push_str("$st_txt</span></td><td class=\"mono muted\">${fmt_ctx(m.max_context_length)}</td>")
+        if s.advanced_mode {
+            out.push_str("<td class=\"mono\">${m.active_slots} / ${m.total_concurrency}</td><td class=\"mono muted\">${m.avg_latency_ms} ms</td><td class=\"muted\">")
+            out.push_str(esc(std.text.join(m.providers, ", ")))
+            out.push_str("</td>")
+        } else {
+            out.push_str("<td class=\"mono muted\">${m.online_nodes}</td>")
+        }
+        out.push_str("<td class=\"col-right\"><button class=\"btn btn-secondary btn-xs\" data-action=\"open_playground_model\" data-arg=\"")
+        out.push_str(esc(m.id))
+        out.push_str("\">Try &rarr;</button></td></tr>")
+    }
+    out.push_str("</tbody></table></div>")
+
+    if shown == 0 {
+        out.push_str("<div class=\"empty\"><p>")
+        if s.catalog.is_empty() {
+            out.push_str("No models available.")
+        } else {
+            out.push_str("No models match \"${esc(flt)}\".")
+        }
+        out.push_str("</p>")
+        if s.catalog.is_empty() {
+            out.push_str("<button class=\"btn btn-primary btn-sm\" data-action=\"open_modal\" data-arg=\"add_node\">Connect node</button>")
+        }
+        out.push_str("</div>")
+    }
+}
+
+// --- View 3: Playground (Headerless HUD Bar + Reticle Composer) ---
+priv fn render_playground(s: UiState, mut out: std.bytes.Bytes) {
+    out.push_str("<div class=\"pg-shell\">")
+
+    out.push_str("<div class=\"pg-bar\">")
+    out.push_str("<div class=\"pg-bar-left\">")
+    out.push_str("<span class=\"eyebrow\">TARGET //</span>")
+    out.push_str("<select class=\"model-select mono\" data-bind=\"pg_model\">")
+    if s.catalog.is_empty() {
+        out.push_str("<option value=\"\">No online models</option>")
+    } else {
+        for i in 0u64..s.catalog.len() {
+            let m = s.catalog[i]
+            let sel = if s.pg_model == m.id || (s.pg_model.is_empty() && i == 0) { " selected" } else { "" }
+            out.push_str("<option value=\"${esc(m.id)}\"$sel>${esc(m.id)}</option>")
+        }
+    }
+    out.push_str("</select>")
+    let stream_tag = if s.pg_stream { "SSE" } else { "JSON" }
+    out.push_str("<span class=\"chip-stat mono\">$stream_tag</span>")
+    out.push_str("</div>")
+
+    out.push_str("<div class=\"pg-bar-right\">")
+    if !s.pg_last_node.is_empty() {
+        out.push_str("<span class=\"telemetry-pill mono\">")
+        out.push_str(led("ok"))
+        out.push_str("${esc(s.pg_last_node)} &middot; ${s.pg_last_latency_ms}ms</span>")
+    }
+    let param_cls = if s.pg_show_params { "btn btn-secondary btn-xs" } else { "btn btn-ghost btn-xs" }
+    out.push_str("<button type=\"button\" class=\"$param_cls\" data-action=\"toggle_pg_params\">Params</button>")
+    if !s.pg_messages.is_empty() {
+        out.push_str("<button type=\"button\" class=\"btn btn-ghost btn-xs\" data-action=\"clear_chat\">Clear</button>")
+    }
+    out.push_str("</div></div>")
+
+    if s.pg_show_params {
+        out.push_str("<div class=\"pg-params\">")
+        out.push_str("<label class=\"field-inline\"><span>Streaming</span><select data-bind=\"pg_stream\"><option value=\"1\"")
+        if s.pg_stream { out.push_str(" selected") }
+        out.push_str(">SSE live stream</option><option value=\"0\"")
+        if !s.pg_stream { out.push_str(" selected") }
+        out.push_str(">Buffered JSON (+ failover)</option></select></label>")
+        if s.advanced_mode {
+            out.push_str("<label class=\"field\" style=\"flex:1\"><span>System prompt</span><input data-bind=\"pg_system\" value=\"")
+            out.push_str(esc(s.pg_system))
+            out.push_str("\" placeholder=\"Optional system instructions...\" /></label>")
+        }
+        out.push_str("</div>")
+    }
+
+    out.push_str("<div class=\"pg-messages\" data-scroll-id=\"pg-chat\" data-autoscroll=\"bottom\">")
+    if s.pg_messages.is_empty() {
+        out.push_str("<div class=\"pg-empty\"><div class=\"reticle-mark\">[ LINK READY ]</div><p>Select a model and transmit a prompt.</p></div>")
+    } else {
+        for i in 0u64..s.pg_messages.len() {
+            let msg = s.pg_messages[i]
+            let is_user = msg.role == "user"
+            let cls = if is_user { "msg msg-user" } else { "msg msg-asst" }
+            let label = if is_user { "OPERATOR" } else { "RESPONSE" }
+            out.push_str("<div class=\"$cls\"><div class=\"msg-meta mono\"><span>$label</span>")
+            if !msg.node_name.is_empty() {
+                out.push_str("<span class=\"cyan-txt\">// ${esc(msg.node_name)}</span>")
+            }
+            out.push_str("</div><div class=\"msg-body\">")
+            out.push_str(esc(msg.content))
+            out.push_str("</div></div>")
+        }
+    }
+    out.push_str("</div>")
+
+    out.push_str("<div class=\"pg-composer-wrap\">")
+    out.push_str("<form class=\"pg-composer reticle\" data-form=\"playground_send\">")
+    out.push_str("<textarea name=\"prompt\" rows=\"2\" placeholder=\"Send a message...\" required></textarea>")
+    let btn_label = if s.pg_streaming { "Streaming..." } else { "Send" }
+    out.push_str("<div class=\"pg-composer-foot\"><span class=\"mono muted\">CTRL+ENTER</span><button type=\"submit\" class=\"btn btn-primary btn-sm\">$btn_label</button></div>")
+    out.push_str("</form></div>")
+    out.push_str("</div>")
+}
+
+// --- View 4: API Keys (Headerless Auth Bar) ---
+priv fn render_keys(s: UiState, mut out: std.bytes.Bytes) {
+    let active_cnt: u64 = 0
+    for i in 0u64..s.keys.len() {
+        if !s.keys[i].revoked { active_cnt += 1 }
+    }
+
+    out.push_str("<div class=\"cmd-bar\">")
+    out.push_str("<div class=\"cmd-left\">")
+    out.push_str("<span class=\"chip-stat mono\">$active_cnt ACTIVE KEYS</span>")
+    out.push_str("<div class=\"endpoint-pill\"><span class=\"mono muted\">")
+    out.push_str(esc("${s.origin}/v1"))
+    out.push_str("</span><button class=\"btn btn-ghost btn-xs\" data-action=\"copy\" data-arg=\"")
+    out.push_str(esc("${s.origin}/v1"))
+    out.push_str("\">Copy /v1</button></div>")
+    out.push_str("</div>")
+    out.push_str("<div class=\"cmd-right\"><button class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"create_key\">Create key</button></div>")
+    out.push_str("</div>")
+
+    if !s.revealed_secret_key.is_empty() {
+        out.push_str("<div class=\"reveal-banner reticle\">")
+        out.push_str("<div class=\"reveal-head\"><div><div class=\"eyebrow warn-txt\">SHOWN ONCE</div><div class=\"reveal-title\">Copy your new API key now — it cannot be retrieved later.</div></div><button class=\"icon-btn\" data-action=\"dismiss_key_reveal\">&times;</button></div>")
+        out.push_str("<div class=\"code-well\"><code class=\"mono\">")
+        out.push_str(esc(s.revealed_secret_key))
+        out.push_str("</code><button class=\"btn btn-primary btn-xs\" data-action=\"copy\" data-arg=\"")
+        out.push_str(esc(s.revealed_secret_key))
+        out.push_str("\">Copy</button></div></div>")
+    }
+
+    if s.keys.is_empty() {
+        out.push_str("<div class=\"empty\"><p>No API keys.</p><button class=\"btn btn-primary btn-sm\" data-action=\"open_modal\" data-arg=\"create_key\">Create key</button></div>")
+    } else {
+        let dense = if s.advanced_mode { "table dense" } else { "table" }
+        out.push_str("<div class=\"table-card\"><table class=\"$dense\"><thead><tr><th>Name</th><th>Key</th><th>Usage</th>")
+        if s.advanced_mode {
+            out.push_str("<th>Strategy</th><th>Limits (RPM / TPM / Conc)</th><th>Scope</th>")
+        }
+        out.push_str("<th>Status</th><th class=\"col-right\"></th></tr></thead><tbody>")
+
+        for i in 0u64..s.keys.len() {
+            let k = s.keys[i]
+            let dot = if k.revoked { "err" } else { "ok" }
+            let st_txt = if k.revoked { "Revoked" } else { "Active" }
+            let rev_arg = if k.revoked { "${k.id}|0" } else { "${k.id}|1" }
+            let rev_lbl = if k.revoked { "Restore" } else { "Revoke" }
+            let usage_txt = if k.monthly_token_limit > 0 {
+                "${k.tokens_used_month} / ${k.monthly_token_limit} tok"
+            } else {
+                "${k.tokens_used_month} tok"
+            }
+            out.push_str("<tr><td><div class=\"primary\">")
+            out.push_str(esc(k.name))
+            out.push_str("</div>")
+            if !k.owner_username.is_empty() && s.advanced_mode {
+                out.push_str("<div class=\"muted\">${esc(k.owner_username)}</div>")
+            }
+            out.push_str("</td><td class=\"mono muted\">${esc(k.key_prefix)}&hellip;</td><td class=\"mono\">$usage_txt</td>")
+            if s.advanced_mode {
+                out.push_str("<td class=\"mono muted\">${esc(k.routing_strategy)}</td><td class=\"mono muted\">${k.rpm_limit} / ${k.tpm_limit} / ${k.max_concurrency}</td><td class=\"mono muted\">")
+                if k.allowed_models.is_empty() {
+                    out.push_str("All")
+                } else {
+                    out.push_str(esc(std.text.join(k.allowed_models, ", ")))
+                }
+                out.push_str("</td>")
+            }
+            out.push_str("<td><span class=\"status-pill\">")
+            out.push_str(led(dot))
+            out.push_str("$st_txt</span></td><td class=\"col-right row-actions\"><button class=\"btn btn-ghost btn-xs\" data-action=\"toggle_key\" data-arg=\"${esc(rev_arg)}\">$rev_lbl</button><button class=\"btn btn-danger-ghost btn-xs\" data-action=\"confirm_delete\" data-arg=\"delete_key|${esc(k.id)}|${esc(k.name)}\">Delete</button></td></tr>")
+        }
+        out.push_str("</tbody></table></div>")
+    }
+}
+
+// --- View 5: Nodes & Members (Merged Segmented Bar + Actions) ---
+priv fn render_nodes(s: UiState, mut out: std.bytes.Bytes) {
+    let n_cls = if s.nodes_subtab != "members" { "seg-tab active" } else { "seg-tab" }
+    let m_cls = if s.nodes_subtab == "members" { "seg-tab active" } else { "seg-tab" }
+
+    out.push_str("<div class=\"cmd-bar\">")
+    out.push_str("<div class=\"cmd-left\">")
+    out.push_str("<div class=\"inline-tabs\">")
+    out.push_str("<button class=\"$n_cls\" data-action=\"nodes_subtab\" data-arg=\"nodes\">Nodes <span class=\"count mono\">${s.nodes.len()}</span></button>")
+    out.push_str("<button class=\"$m_cls\" data-action=\"nodes_subtab\" data-arg=\"members\">Members &amp; Invites <span class=\"count mono\">${s.users.len()}</span></button>")
+    out.push_str("</div></div>")
+    out.push_str("<div class=\"cmd-right\">")
+    out.push_str("<button class=\"btn btn-secondary\" data-action=\"open_modal\" data-arg=\"create_invite\">Invite member</button>")
+    out.push_str("<button class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"add_node\">Connect node</button>")
+    out.push_str("</div></div>")
+
+    if !s.revealed_agent_token.is_empty() {
+        let cmd = "collective-agent --hub ${s.origin} --token ${s.revealed_agent_token} --backend http://127.0.0.1:11434"
+        out.push_str("<div class=\"reveal-banner reticle\">")
+        out.push_str("<div class=\"reveal-head\"><div><div class=\"eyebrow warn-txt\">AGENT CREDENTIAL — ${esc(s.revealed_agent_node_name)}</div><div class=\"reveal-title\">Run on the host machine to connect without port forwarding:</div></div><button class=\"icon-btn\" data-action=\"dismiss_agent_reveal\">&times;</button></div>")
+        out.push_str("<div class=\"code-well\"><code class=\"mono\">")
+        out.push_str(esc(cmd))
+        out.push_str("</code><button class=\"btn btn-primary btn-xs\" data-action=\"copy\" data-arg=\"")
+        out.push_str(esc(cmd))
+        out.push_str("\">Copy</button></div></div>")
+    }
+
+    if s.nodes_subtab == "members" {
+        out.push_str("<section class=\"section\">")
+        out.push_str("<div class=\"section-head\"><span class=\"eyebrow\">OPERATORS</span></div>")
+        out.push_str("<div class=\"table-card\"><table class=\"table\"><thead><tr><th>Username</th><th>Display name</th><th>Role</th><th>Invited by</th></tr></thead><tbody>")
+        for i in 0u64..s.users.len() {
+            let u = s.users[i]
+            let inv_by = if u.invited_by.is_empty() { "Founder" } else { u.invited_by }
+            out.push_str("<tr><td class=\"mono primary\">${esc(u.username)}</td><td>${esc(u.display_name)}</td><td><span class=\"pill\">${esc(u.role)}</span></td><td class=\"muted\">${esc(inv_by)}</td></tr>")
+        }
+        out.push_str("</tbody></table></div></section>")
+
+        out.push_str("<section class=\"section\">")
+        out.push_str("<div class=\"section-head\"><span class=\"eyebrow\">INVITE CODES</span><button class=\"btn btn-secondary btn-xs\" data-action=\"open_modal\" data-arg=\"create_invite\">New invite</button></div>")
+        if s.invites.is_empty() {
+            out.push_str("<div class=\"empty\"><p>No invite codes.</p><button class=\"btn btn-secondary btn-sm\" data-action=\"open_modal\" data-arg=\"create_invite\">Create invite</button></div>")
+        } else {
+            out.push_str("<div class=\"table-card\"><table class=\"table\"><thead><tr><th>Code</th><th>Role</th><th>Uses</th><th>Status</th><th class=\"col-right\"></th></tr></thead><tbody>")
+            for i in 0u64..s.invites.len() {
+                let inv = s.invites[i]
+                let active = !inv.revoked && inv.uses < inv.max_uses
+                let dot = if active { "ok" } else { "idle" }
+                let st_txt = if inv.revoked { "Revoked" } else if inv.uses >= inv.max_uses { "Used" } else { "Active" }
+                out.push_str("<tr><td class=\"mono primary\">${esc(inv.code)}</td><td><span class=\"pill\">${esc(inv.role)}</span></td><td class=\"mono muted\">${inv.uses} / ${inv.max_uses}</td><td><span class=\"status-pill\">")
+                out.push_str(led(dot))
+                out.push_str("$st_txt</span></td><td class=\"col-right row-actions\"><button class=\"btn btn-ghost btn-xs\" data-action=\"copy\" data-arg=\"${esc(inv.code)}\">Copy</button>")
+                if active {
+                    out.push_str("<button class=\"btn btn-danger-ghost btn-xs\" data-action=\"confirm_delete\" data-arg=\"revoke_invite|${esc(inv.code)}|${esc(inv.code)}\">Revoke</button>")
+                }
+                out.push_str("</td></tr>")
+            }
+            out.push_str("</tbody></table></div>")
+        }
+        out.push_str("</section>")
+        return
+    }
+
+    if s.nodes.is_empty() {
+        out.push_str("<div class=\"empty\"><p>No nodes connected.</p><button class=\"btn btn-primary btn-sm\" data-action=\"open_modal\" data-arg=\"add_node\">Connect node</button></div>")
+    } else {
+        let dense = if s.advanced_mode { "table dense" } else { "table" }
+        out.push_str("<div class=\"table-card\"><table class=\"$dense\"><thead><tr><th>Node</th><th>Owner</th><th>Mode</th><th>Models</th>")
+        if s.advanced_mode {
+            out.push_str("<th>Slots</th><th>Latency</th><th>Priority</th>")
+        }
+        out.push_str("<th>Status</th><th class=\"col-right\"></th></tr></thead><tbody>")
+
+        for i in 0u64..s.nodes.len() {
+            let n = s.nodes[i]
+            let is_on = n.status == "online" && n.enabled
+            let dot = if is_on { "ok" } else if !n.enabled { "idle" } else { "warn" }
+            let st_txt = if !n.enabled { "Disabled" } else if n.status == "online" { "Online" } else { "Offline" }
+            let mode_lbl = if n.connection_mode == "tunnel" { "Tunnel" } else { "Direct" }
+            out.push_str("<tr class=\"clickable\" data-action=\"select_node\" data-arg=\"${esc(n.id)}\">")
+            out.push_str("<td><div class=\"primary\">${esc(n.name)}</div><div class=\"mono muted\">${esc(n.backend_type)}</div></td>")
+            out.push_str("<td class=\"muted\">${esc(n.owner_username)}</td>")
+            out.push_str("<td><span class=\"pill\">$mode_lbl</span></td>")
+            out.push_str("<td class=\"mono\">${n.models.len()}</td>")
+            if s.advanced_mode {
+                out.push_str("<td class=\"mono\">${n.active_slots} / ${n.max_concurrency}</td><td class=\"mono muted\">${n.avg_latency_ms} ms</td><td class=\"mono muted\">${n.priority}</td>")
+            }
+            out.push_str("<td><span class=\"status-pill\">")
+            out.push_str(led(dot))
+            out.push_str("$st_txt</span></td><td class=\"col-right\"><button class=\"btn btn-ghost btn-xs\" data-action=\"select_node\" data-arg=\"${esc(n.id)}\">Inspect &rarr;</button></td></tr>")
+        }
+        out.push_str("</tbody></table></div>")
+    }
+}
+
+// --- View 6: GPU Pool (Headerless Hardware Readout + Segmented VRAM Meters) ---
+priv fn render_compute(s: UiState, mut out: std.bytes.Bytes) {
+    let total_vram: i64 = 0
+    let free_vram: i64 = 0
+    for i in 0u64..s.gpus.len() {
+        total_vram += s.gpus[i].vram_total_mb
+        free_vram += s.gpus[i].vram_free_mb
+    }
+
+    out.push_str("<div class=\"cmd-bar\">")
+    out.push_str("<div class=\"cmd-left\">")
+    out.push_str("<span class=\"chip-stat mono\">${s.gpus.len()} GPUS</span>")
+    out.push_str("<span class=\"chip-stat mono\">${fmt_gb(free_vram)} / ${fmt_gb(total_vram)} GB FREE</span>")
+    out.push_str("<span class=\"chip-stat mono\">${s.jobs.len()} JOBS</span>")
+    out.push_str("</div>")
+    out.push_str("<div class=\"cmd-right\">")
+    if s.advanced_mode {
+        out.push_str("<button class=\"btn btn-secondary\" data-action=\"open_modal\" data-arg=\"create_pool\">New pool</button>")
+    }
+    out.push_str("<button class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"create_job\">New job</button>")
+    out.push_str("</div></div>")
+
+    out.push_str("<section class=\"section\"><div class=\"section-head\"><span class=\"eyebrow\">HARDWARE FLEET</span></div>")
+    if s.gpus.is_empty() {
+        out.push_str("<div class=\"empty\"><p>No GPUs reported.</p><button class=\"btn btn-secondary btn-sm\" data-action=\"open_modal\" data-arg=\"add_node\">Connect node</button></div>")
+    } else {
+        out.push_str("<div class=\"table-card\"><table class=\"table\"><thead><tr><th>Device</th><th>Node</th><th>VRAM</th><th>Load</th>")
+        if s.advanced_mode {
+            out.push_str("<th>Temp</th><th>Driver</th>")
+        }
+        out.push_str("</tr></thead><tbody>")
+        for i in 0u64..s.gpus.len() {
+            let g = s.gpus[i]
+            let used = if g.vram_total_mb > g.vram_free_mb { g.vram_total_mb - g.vram_free_mb } else { 0 }
+            let pct = fmt_pct(used, g.vram_total_mb)
+            out.push_str("<tr><td class=\"primary\">${esc(g.model_name)} <span class=\"mono muted\">#${g.gpu_index}</span></td><td>${esc(node_name_for(s, g.node_id))}</td><td><div class=\"inline-meter\"><span class=\"mono\">${fmt_gb(used)}/${fmt_gb(g.vram_total_mb)} GB</span><div class=\"bar bar-inline\"><div class=\"bar-fill warn\" style=\"width:${pct}%\"></div></div></div></td><td class=\"mono\">${g.utilization_pct}%</td>")
+            if s.advanced_mode {
+                out.push_str("<td class=\"mono muted\">${g.temp_c}&deg;C</td><td class=\"mono muted\">${esc(g.driver_version)}</td>")
+            }
+            out.push_str("</tr>")
+        }
+        out.push_str("</tbody></table></div>")
+    }
+    out.push_str("</section>")
+
+    out.push_str("<section class=\"section\"><div class=\"section-head\"><span class=\"eyebrow\">JOB QUEUE</span></div>")
+    if s.jobs.is_empty() {
+        out.push_str("<div class=\"empty\"><p>No training jobs.</p><button class=\"btn btn-primary btn-sm\" data-action=\"open_modal\" data-arg=\"create_job\">New job</button></div>")
+    } else {
+        out.push_str("<div class=\"table-card\"><table class=\"table\"><thead><tr><th>Job</th><th>Recipe</th><th>Base model</th>")
+        if s.advanced_mode {
+            out.push_str("<th>Resources</th><th>Submitted by</th>")
+        }
+        out.push_str("<th>Status</th><th class=\"col-right\"></th></tr></thead><tbody>")
+        for i in 0u64..s.jobs.len() {
+            let j = s.jobs[i]
+            let dot = if j.status == "completed" { "ok" } else if j.status == "failed" || j.status == "cancelled" { "err" } else { "warn" }
+            out.push_str("<tr><td class=\"primary\">${esc(j.name)}</td><td><span class=\"pill\">${esc(j.job_type)}</span></td><td class=\"mono muted\">${esc(j.base_model)}</td>")
+            if s.advanced_mode {
+                out.push_str("<td class=\"mono muted\">${j.min_gpus} GPU &middot; ${j.min_vram_gb} GB</td><td class=\"muted\">${esc(j.submitted_username)}</td>")
+            }
+            out.push_str("<td><span class=\"status-pill\">")
+            out.push_str(led(dot))
+            out.push_str("${esc(j.status)}</span></td><td class=\"col-right\">")
+            if j.status == "queued" || j.status == "running" {
+                out.push_str("<button class=\"btn btn-danger-ghost btn-xs\" data-action=\"cancel_job\" data-arg=\"${esc(j.id)}\">Cancel</button>")
+            }
+            out.push_str("</td></tr>")
+        }
+        out.push_str("</tbody></table></div>")
+    }
+    out.push_str("</section>")
+}
+
+// --- View 7: Federation (Merged Identity Command Bar) ---
+priv fn render_federation(s: UiState, mut out: std.bytes.Bytes) {
+    out.push_str("<div class=\"cmd-bar\">")
+    out.push_str("<div class=\"cmd-left\">")
+    out.push_str("<span class=\"cmd-callsign\">${esc(s.instance.slug)}</span>")
+    if s.advanced_mode && s.instance.ed25519_pub_hex.len() >= 16 {
+        let short_pk = s.instance.ed25519_pub_hex[0..16]
+        out.push_str("<div class=\"endpoint-pill\"><span class=\"mono muted\">ed25519:${esc(short_pk)}&hellip;</span><button class=\"btn btn-ghost btn-xs\" data-action=\"copy\" data-arg=\"${esc(s.instance.ed25519_pub_hex)}\">Copy pubkey</button></div>")
+    } else {
+        out.push_str("<button class=\"btn btn-secondary btn-xs\" data-action=\"copy\" data-arg=\"${esc(s.instance.ed25519_pub_hex)}\">Copy Ed25519 pubkey</button>")
+    }
+    out.push_str("</div>")
+    out.push_str("<div class=\"cmd-right\"><button class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"create_peer\">Link collective</button></div>")
+    out.push_str("</div>")
+
+    if s.peers.is_empty() {
+        out.push_str("<div class=\"empty\"><p>No federated collectives.</p><button class=\"btn btn-primary btn-sm\" data-action=\"open_modal\" data-arg=\"create_peer\">Link collective</button></div>")
+    } else {
+        out.push_str("<div class=\"table-card\"><table class=\"table\"><thead><tr><th>Collective</th><th>Endpoint</th>")
+        if s.advanced_mode {
+            out.push_str("<th>Direction</th><th>Quota (in / out)</th>")
+        }
+        out.push_str("<th>Status</th><th class=\"col-right\"></th></tr></thead><tbody>")
+        for i in 0u64..s.peers.len() {
+            let p = s.peers[i]
+            let dot = if p.status == "active" { "ok" } else if p.status == "suspended" { "err" } else { "warn" }
+            let next_st = if p.status == "active" { "suspended" } else { "active" }
+            let next_lbl = if p.status == "active" { "Pause" } else { "Activate" }
+            out.push_str("<tr><td><div class=\"primary\">${esc(p.name)}</div><div class=\"mono muted\">${esc(p.slug)}</div></td><td class=\"mono muted\">${esc(p.endpoint_url)}</td>")
+            if s.advanced_mode {
+                out.push_str("<td class=\"muted\">${esc(p.direction)}</td><td class=\"mono muted\">${p.max_inbound_concurrency} / ${p.max_outbound_concurrency}</td>")
+            }
+            out.push_str("<td><span class=\"status-pill\">")
+            out.push_str(led(dot))
+            out.push_str("${esc(p.status)}</span></td><td class=\"col-right row-actions\"><button class=\"btn btn-ghost btn-xs\" data-action=\"set_peer_status\" data-arg=\"${esc(p.id)}|$next_st\">$next_lbl</button><button class=\"btn btn-danger-ghost btn-xs\" data-action=\"confirm_delete\" data-arg=\"delete_peer|${esc(p.id)}|${esc(p.name)}\">Unlink</button></td></tr>")
+        }
+        out.push_str("</tbody></table></div>")
+    }
+}
+
+// --- Right Slide-Over Drawers ---
+priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
+    if !s.selected_node_id.is_empty() {
+        let found: Option<Node> = .None
+        for i in 0u64..s.nodes.len() {
+            if s.nodes[i].id == s.selected_node_id {
+                found = .Some(s.nodes[i].clone())
+                break
+            }
+        }
+        if found is .Some(n) {
+            let dot = if n.status == "online" && n.enabled { "ok" } else { "idle" }
+            let toggle_lbl = if n.enabled { "Disable node" } else { "Enable node" }
+            let toggle_arg = if n.enabled { "${n.id}|0" } else { "${n.id}|1" }
+            out.push_str("<div class=\"backdrop\" data-backdrop=\"drawer\">")
+            out.push_str("<aside class=\"drawer\">")
+            out.push_str("<div class=\"drawer-head\"><div><div class=\"eyebrow\">NODE INSPECTOR</div><h2 class=\"drawer-title\">${esc(n.name)}</h2></div><button class=\"icon-btn\" data-action=\"close_drawer\" aria-label=\"Close\">&times;</button></div>")
+            out.push_str("<div class=\"drawer-body\">")
+
+            out.push_str("<div class=\"meta-grid\">")
+            let st_cap = if !n.enabled { "Disabled" } else if n.status == "online" { "Online" } else { "Offline" }
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">STATUS</span><div class=\"status-pill\">${led(dot)}$st_cap</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">CONNECTION</span><div class=\"mono\">${esc(n.connection_mode)} &middot; ${esc(n.backend_type)}</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">OWNER</span><div>${esc(n.owner_username)}</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">CONCURRENCY</span><div class=\"mono\">${n.active_slots} / ${n.max_concurrency} slots</div></div>")
+            out.push_str("</div>")
+
+            if !n.endpoint_url.is_empty() {
+                out.push_str("<div class=\"drawer-block\"><div class=\"eyebrow\">ENDPOINT</div><div class=\"code-well\"><code class=\"mono\">${esc(n.endpoint_url)}</code></div></div>")
+            }
+
+            if s.advanced_mode {
+                out.push_str("<div class=\"meta-grid\">")
+                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">PRIORITY</span><div class=\"mono\">${n.priority}</div></div>")
+                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">WEIGHT</span><div class=\"mono\">${n.weight}</div></div>")
+                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">AVG LATENCY</span><div class=\"mono\">${n.avg_latency_ms} ms</div></div>")
+                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">VISIBILITY</span><div>${esc(n.visibility)}</div></div>")
+                out.push_str("</div>")
+            }
+
+            out.push_str("<div class=\"drawer-block\"><div class=\"section-head\"><span class=\"eyebrow\">MODELS (${n.models.len()})</span><div class=\"row-actions\">")
+            if n.connection_mode == "direct" {
+                out.push_str("<button class=\"btn btn-ghost btn-xs\" data-action=\"discover_node\" data-arg=\"${esc(n.id)}\">Discover</button>")
+            }
+            out.push_str("<button class=\"btn btn-secondary btn-xs\" data-action=\"open_modal_arg\" data-arg=\"add_model|${esc(n.id)}\">Add model</button>")
+            out.push_str("</div></div>")
+            if n.models.is_empty() {
+                out.push_str("<div class=\"muted\">No models registered on this node.</div>")
+            } else {
+                out.push_str("<div class=\"item-list\">")
+                for mi in 0u64..n.models.len() {
+                    let m = n.models[mi]
+                    out.push_str("<div class=\"item-row\"><div><div class=\"mono primary\">${esc(m.public_model_id)}</div>")
+                    if m.upstream_model_id != m.public_model_id || s.advanced_mode {
+                        out.push_str("<div class=\"mono muted\">upstream: ${esc(m.upstream_model_id)} &middot; cap ${m.max_concurrency}</div>")
+                    }
+                    out.push_str("</div><button class=\"btn btn-danger-ghost btn-xs\" data-action=\"delete_model\" data-arg=\"${esc(n.id)}|${esc(m.id)}\">Remove</button></div>")
+                }
+                out.push_str("</div>")
+            }
+            out.push_str("</div>")
+
+            if !n.gpus.is_empty() {
+                out.push_str("<div class=\"drawer-block\"><div class=\"eyebrow\">GPUS (${n.gpus.len()})</div><div class=\"item-list\">")
+                for gi in 0u64..n.gpus.len() {
+                    let g = n.gpus[gi]
+                    out.push_str("<div class=\"item-row\"><div><div class=\"primary\">${esc(g.model_name)}</div><div class=\"mono muted\">${fmt_gb(g.vram_free_mb)} / ${fmt_gb(g.vram_total_mb)} GB free &middot; ${g.utilization_pct}% util</div></div><span class=\"mono muted\">${g.temp_c}&deg;C</span></div>")
+                }
+                out.push_str("</div></div>")
+            }
+
+            out.push_str("</div>")
+            out.push_str("<div class=\"drawer-foot\"><button class=\"btn btn-secondary btn-sm\" data-action=\"toggle_node\" data-arg=\"${esc(toggle_arg)}\">$toggle_lbl</button><button class=\"btn btn-danger-ghost btn-sm\" data-action=\"confirm_delete\" data-arg=\"delete_node|${esc(n.id)}|${esc(n.name)}\">Delete node</button></div>")
+            out.push_str("</aside></div>")
+            return
+        }
+    }
+
+    if !s.selected_model_id.is_empty() {
+        let found: Option<CatalogModel> = .None
+        for i in 0u64..s.catalog.len() {
+            if s.catalog[i].id == s.selected_model_id {
+                found = .Some(s.catalog[i].clone())
+                break
+            }
+        }
+        if found is .Some(m) {
+            let curl = "curl ${s.origin}/v1/chat/completions -H \"Authorization: Bearer sk-col-...\" -H \"Content-Type: application/json\" -d '{\"model\":\"${m.id}\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'"
+            out.push_str("<div class=\"backdrop\" data-backdrop=\"drawer\">")
+            out.push_str("<aside class=\"drawer\">")
+            out.push_str("<div class=\"drawer-head\"><div><div class=\"eyebrow\">MODEL INSPECTOR</div><h2 class=\"drawer-title mono\">${esc(m.id)}</h2></div><button class=\"icon-btn\" data-action=\"close_drawer\" aria-label=\"Close\">&times;</button></div>")
+            out.push_str("<div class=\"drawer-body\">")
+            out.push_str("<div class=\"meta-grid\">")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">ONLINE NODES</span><div class=\"mono\">${m.online_nodes}</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">MAX CONTEXT</span><div class=\"mono\">${fmt_ctx(m.max_context_length)}</div></div>")
+            if s.advanced_mode {
+                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">ACTIVE SLOTS</span><div class=\"mono\">${m.active_slots} / ${m.total_concurrency}</div></div>")
+                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">AVG LATENCY</span><div class=\"mono\">${m.avg_latency_ms} ms</div></div>")
+            }
+            out.push_str("</div>")
+
+            out.push_str("<div class=\"drawer-block\"><div class=\"eyebrow\">PROVIDERS</div><div class=\"pill-wrap\">")
+            for pi in 0u64..m.providers.len() {
+                out.push_str("<span class=\"pill\">${esc(m.providers[pi])}</span>")
+            }
+            out.push_str("</div></div>")
+
+            out.push_str("<div class=\"drawer-block\"><div class=\"section-head\"><span class=\"eyebrow\">CURL</span><button class=\"btn btn-ghost btn-xs\" data-action=\"copy\" data-arg=\"${esc(curl)}\">Copy</button></div><pre class=\"code-block mono\">${esc(curl)}</pre></div>")
+            out.push_str("</div>")
+            out.push_str("<div class=\"drawer-foot\"><button class=\"btn btn-primary btn-full\" data-action=\"open_playground_model\" data-arg=\"${esc(m.id)}\">Open in Playground</button></div>")
+            out.push_str("</aside></div>")
+        }
+    }
+}
+
+// --- Modal Dialogs ---
+priv fn render_adv_toggle(open: bool, mut out: std.bytes.Bytes) {
+    let arrow = if open { "▾" } else { "▸" }
+    out.push_str("<button type=\"button\" class=\"adv-toggle\" data-action=\"toggle_form_advanced\"><span>$arrow Advanced options</span></button>")
+}
+
+priv fn render_modal(s: UiState, mut out: std.bytes.Bytes) {
+    if s.modal.is_empty() { return }
+    let dis = if s.busy { " disabled" } else { "" }
+
+    out.push_str("<div class=\"backdrop\" data-backdrop=\"modal\">")
+    out.push_str("<div class=\"modal reticle\" role=\"dialog\" aria-modal=\"true\">")
+
+    if s.modal == "add_node" {
+        out.push_str("<div class=\"modal-head\"><div><div class=\"eyebrow\">NODE</div><h2 class=\"modal-title\">Connect node</h2></div><button class=\"icon-btn\" data-action=\"close_modal\">&times;</button></div>")
+        out.push_str("<form class=\"form-stack\" data-form=\"create_node\">")
+        out.push_str("<label class=\"field\"><span>Node name</span><input name=\"name\" placeholder=\"spark-west-1\" required /></label>")
+        out.push_str("<label class=\"field\"><span>Connection type</span><select name=\"connection_mode\" data-bind=\"new_node_mode\">")
+        let t_sel = if s.new_node_mode == "tunnel" { " selected" } else { "" }
+        let d_sel = if s.new_node_mode != "tunnel" { " selected" } else { "" }
+        out.push_str("<option value=\"tunnel\"$t_sel>Outbound tunnel agent (behind NAT)</option>")
+        out.push_str("<option value=\"direct\"$d_sel>Direct URL (Tailscale, WireGuard, HTTPS)</option>")
+        out.push_str("</select></label>")
+
+        if s.new_node_mode == "tunnel" {
+            out.push_str("<div class=\"hint-box\">Generates a one-line <span class=\"mono\">collective-agent</span> command on submit.</div>")
+        } else {
+            out.push_str("<label class=\"field\"><span>Endpoint URL</span><input class=\"mono\" name=\"endpoint_url\" placeholder=\"http://127.0.0.1:8000\" required /></label>")
+        }
+
+        out.push_str("<label class=\"field\"><span>Backend engine</span><select name=\"backend_type\"><option value=\"openai\">OpenAI-compatible</option><option value=\"vllm\">vLLM</option><option value=\"ollama\">Ollama</option><option value=\"llamacpp\">llama.cpp</option></select></label>")
+
+        render_adv_toggle(s.show_form_advanced, mut out)
+        if s.show_form_advanced {
+            out.push_str("<div class=\"adv-panel\">")
+            out.push_str("<div class=\"field-row-3\">")
+            out.push_str("<label class=\"field\"><span>Max concurrency</span><input type=\"number\" name=\"max_concurrency\" value=\"4\" min=\"1\" /></label>")
+            out.push_str("<label class=\"field\"><span>Priority</span><input type=\"number\" name=\"priority\" value=\"100\" /></label>")
+            out.push_str("<label class=\"field\"><span>Visibility</span><select name=\"visibility\"><option value=\"collective\">Collective</option><option value=\"federated\">Federated</option><option value=\"private\">Private</option></select></label>")
+            out.push_str("</div>")
+            if s.new_node_mode != "tunnel" {
+                out.push_str("<label class=\"field\"><span>Upstream API key (optional)</span><input type=\"password\" name=\"upstream_api_key\" placeholder=\"sk-...\" /></label>")
+            }
+            out.push_str("</div>")
+        }
+        out.push_str("<div class=\"modal-foot\"><button type=\"button\" class=\"btn btn-ghost\" data-action=\"close_modal\">Cancel</button><button type=\"submit\" class=\"btn btn-primary\"$dis>Connect</button></div>")
+        out.push_str("</form>")
+
+    } else if s.modal == "create_key" {
+        out.push_str("<div class=\"modal-head\"><div><div class=\"eyebrow\">BEARER KEY</div><h2 class=\"modal-title\">Create API key</h2></div><button class=\"icon-btn\" data-action=\"close_modal\">&times;</button></div>")
+        out.push_str("<form class=\"form-stack\" data-form=\"create_key\">")
+        out.push_str("<label class=\"field\"><span>Name</span><input name=\"name\" placeholder=\"e.g. Cursor, Hermes, CI\" required /></label>")
+
+        render_adv_toggle(s.show_form_advanced, mut out)
+        if s.show_form_advanced {
+            out.push_str("<div class=\"adv-panel\">")
+            out.push_str("<label class=\"field\"><span>Routing strategy</span><select name=\"routing_strategy\"><option value=\"balanced\">Balanced (load + latency)</option><option value=\"lowest_latency\">Lowest latency</option><option value=\"priority\">Highest priority</option><option value=\"random\">Weighted random</option></select></label>")
+            out.push_str("<div class=\"field-row\">")
+            out.push_str("<label class=\"field\"><span>Allowed models (optional)</span><input class=\"mono\" name=\"allowed_models\" placeholder=\"qwen-*, llama-70b\" /></label>")
+            out.push_str("<label class=\"field\"><span>Fallback models</span><input class=\"mono\" name=\"fallback_models\" placeholder=\"qwen-32b\" /></label>")
+            out.push_str("</div>")
+            out.push_str("<div class=\"field-row-2\">")
+            out.push_str("<label class=\"field\"><span>RPM limit</span><input type=\"number\" name=\"rpm_limit\" value=\"60\" min=\"0\" /></label>")
+            out.push_str("<label class=\"field\"><span>TPM limit</span><input type=\"number\" name=\"tpm_limit\" value=\"200000\" min=\"0\" /></label>")
+            out.push_str("<label class=\"field\"><span>Monthly token cap (0 = inf)</span><input type=\"number\" name=\"monthly_token_limit\" value=\"0\" min=\"0\" /></label>")
+            out.push_str("<label class=\"field\"><span>Max concurrency</span><input type=\"number\" name=\"max_concurrency\" value=\"4\" min=\"0\" /></label>")
+            out.push_str("</div></div>")
+        }
+        out.push_str("<div class=\"modal-foot\"><button type=\"button\" class=\"btn btn-ghost\" data-action=\"close_modal\">Cancel</button><button type=\"submit\" class=\"btn btn-primary\"$dis>Create key</button></div>")
+        out.push_str("</form>")
+
+    } else if s.modal == "create_invite" {
+        out.push_str("<div class=\"modal-head\"><div><div class=\"eyebrow\">ACCESS</div><h2 class=\"modal-title\">Invite member</h2></div><button class=\"icon-btn\" data-action=\"close_modal\">&times;</button></div>")
+        out.push_str("<form class=\"form-stack\" data-form=\"create_invite\">")
+        out.push_str("<div class=\"field-row\">")
+        out.push_str("<label class=\"field\"><span>Role</span><select name=\"role\"><option value=\"member\">Member</option><option value=\"admin\">Admin</option><option value=\"guest\">Guest</option></select></label>")
+        out.push_str("<label class=\"field\"><span>Max uses</span><input type=\"number\" name=\"max_uses\" value=\"1\" min=\"1\" /></label>")
+        out.push_str("</div>")
+        out.push_str("<div class=\"modal-foot\"><button type=\"button\" class=\"btn btn-ghost\" data-action=\"close_modal\">Cancel</button><button type=\"submit\" class=\"btn btn-primary\"$dis>Generate</button></div>")
+        out.push_str("</form>")
+
+    } else if s.modal == "add_model" {
+        out.push_str("<div class=\"modal-head\"><div><div class=\"eyebrow\">MODEL</div><h2 class=\"modal-title\">Add model</h2></div><button class=\"icon-btn\" data-action=\"close_modal\">&times;</button></div>")
+        out.push_str("<form class=\"form-stack\" data-form=\"add_model\" data-arg=\"${esc(s.modal_arg)}\">")
+        out.push_str("<label class=\"field\"><span>Upstream model ID</span><input class=\"mono\" name=\"upstream_model_id\" placeholder=\"qwen2.5:32b\" required /></label>")
+        out.push_str("<label class=\"field\"><span>Public alias (optional)</span><input class=\"mono\" name=\"public_model_id\" placeholder=\"qwen-32b\" /></label>")
+        render_adv_toggle(s.show_form_advanced, mut out)
+        if s.show_form_advanced {
+            out.push_str("<div class=\"adv-panel\"><div class=\"field-row\">")
+            out.push_str("<label class=\"field\"><span>Max concurrency</span><input type=\"number\" name=\"max_concurrency\" value=\"2\" min=\"1\" /></label>")
+            out.push_str("<label class=\"field\"><span>Context window</span><input type=\"number\" name=\"context_length\" value=\"32768\" min=\"1024\" /></label>")
+            out.push_str("</div></div>")
+        }
+        out.push_str("<div class=\"modal-foot\"><button type=\"button\" class=\"btn btn-ghost\" data-action=\"close_modal\">Cancel</button><button type=\"submit\" class=\"btn btn-primary\"$dis>Add</button></div>")
+        out.push_str("</form>")
+
+    } else if s.modal == "create_job" {
+        out.push_str("<div class=\"modal-head\"><div><div class=\"eyebrow\">COMPUTE</div><h2 class=\"modal-title\">New training job</h2></div><button class=\"icon-btn\" data-action=\"close_modal\">&times;</button></div>")
+        out.push_str("<form class=\"form-stack\" data-form=\"create_job\">")
+        out.push_str("<label class=\"field\"><span>Job name</span><input name=\"name\" placeholder=\"outcrop-coder-lora-v1\" required /></label>")
+        out.push_str("<div class=\"field-row\">")
+        out.push_str("<label class=\"field\"><span>Recipe</span><select name=\"job_type\"><option value=\"lora\">LoRA</option><option value=\"qlora\">QLoRA</option><option value=\"full_finetune\">Full finetune</option><option value=\"eval\">Evaluation</option><option value=\"custom\">Custom</option></select></label>")
+        out.push_str("<label class=\"field\"><span>Base model</span><input class=\"mono\" name=\"base_model\" placeholder=\"Qwen/Qwen2.5-Coder-32B\" required /></label>")
+        out.push_str("</div>")
+        render_adv_toggle(s.show_form_advanced, mut out)
+        if s.show_form_advanced {
+            out.push_str("<div class=\"adv-panel\">")
+            out.push_str("<label class=\"field\"><span>Dataset URI</span><input class=\"mono\" name=\"dataset_uri\" placeholder=\"hf://outcrop-labs/dataset\" /></label>")
+            out.push_str("<div class=\"field-row\">")
+            out.push_str("<label class=\"field\"><span>Min GPUs</span><input type=\"number\" name=\"min_gpus\" value=\"1\" min=\"1\" /></label>")
+            out.push_str("<label class=\"field\"><span>Min VRAM (GB)</span><input type=\"number\" name=\"min_vram_gb\" value=\"24\" min=\"4\" /></label>")
+            out.push_str("</div></div>")
+        }
+        out.push_str("<div class=\"modal-foot\"><button type=\"button\" class=\"btn btn-ghost\" data-action=\"close_modal\">Cancel</button><button type=\"submit\" class=\"btn btn-primary\"$dis>Queue job</button></div>")
+        out.push_str("</form>")
+
+    } else if s.modal == "create_pool" {
+        out.push_str("<div class=\"modal-head\"><div><div class=\"eyebrow\">COMPUTE</div><h2 class=\"modal-title\">Create pool</h2></div><button class=\"icon-btn\" data-action=\"close_modal\">&times;</button></div>")
+        out.push_str("<form class=\"form-stack\" data-form=\"create_pool\">")
+        out.push_str("<label class=\"field\"><span>Pool name</span><input name=\"name\" placeholder=\"West Spark Ring\" required /></label>")
+        out.push_str("<label class=\"field\"><span>Description</span><input name=\"description\" placeholder=\"Shared GB10 + 4090 pool\" /></label>")
+        out.push_str("<div class=\"modal-foot\"><button type=\"button\" class=\"btn btn-ghost\" data-action=\"close_modal\">Cancel</button><button type=\"submit\" class=\"btn btn-primary\"$dis>Create</button></div>")
+        out.push_str("</form>")
+
+    } else if s.modal == "create_peer" {
+        out.push_str("<div class=\"modal-head\"><div><div class=\"eyebrow\">FEDERATION</div><h2 class=\"modal-title\">Link collective</h2></div><button class=\"icon-btn\" data-action=\"close_modal\">&times;</button></div>")
+        out.push_str("<form class=\"form-stack\" data-form=\"create_peer\">")
+        out.push_str("<label class=\"field\"><span>Collective name</span><input name=\"name\" placeholder=\"North Forge\" required /></label>")
+        out.push_str("<label class=\"field\"><span>Endpoint URL</span><input class=\"mono\" name=\"endpoint_url\" placeholder=\"https://north.collective.example\" required /></label>")
+        render_adv_toggle(s.show_form_advanced, mut out)
+        if s.show_form_advanced {
+            out.push_str("<div class=\"adv-panel\">")
+            out.push_str("<div class=\"field-row\">")
+            out.push_str("<label class=\"field\"><span>Slug</span><input class=\"mono\" name=\"slug\" placeholder=\"north-forge\" /></label>")
+            out.push_str("<label class=\"field\"><span>Direction</span><select name=\"direction\"><option value=\"mutual\">Mutual</option><option value=\"outbound\">Outbound</option><option value=\"inbound\">Inbound</option></select></label>")
+            out.push_str("</div>")
+            out.push_str("<label class=\"field\"><span>Ed25519 public key (hex)</span><input class=\"mono\" name=\"public_key_hex\" placeholder=\"64-char hex key\" /></label>")
+            out.push_str("<div class=\"field-row\">")
+            out.push_str("<label class=\"field\"><span>Max inbound slots</span><input type=\"number\" name=\"max_inbound_concurrency\" value=\"8\" min=\"0\" /></label>")
+            out.push_str("<label class=\"field\"><span>Max outbound slots</span><input type=\"number\" name=\"max_outbound_concurrency\" value=\"8\" min=\"0\" /></label>")
+            out.push_str("</div></div>")
+        }
+        out.push_str("<div class=\"modal-foot\"><button type=\"button\" class=\"btn btn-ghost\" data-action=\"close_modal\">Cancel</button><button type=\"submit\" class=\"btn btn-primary\"$dis>Link</button></div>")
+        out.push_str("</form>")
+
+    } else if s.modal == "confirm_delete" {
+        let parts = s.modal_arg.split("|")
+        let label = if parts.len() >= 3 { parts[2] } else { "this item" }
+        out.push_str("<div class=\"modal-head\"><div><div class=\"eyebrow\">CONFIRM</div><h2 class=\"modal-title\">Confirm removal</h2></div><button class=\"icon-btn\" data-action=\"close_modal\">&times;</button></div>")
+        out.push_str("<p class=\"modal-copy\">Remove <strong class=\"primary\">${esc(label)}</strong>? This cannot be undone.</p>")
+        out.push_str("<div class=\"modal-foot\"><button type=\"button\" class=\"btn btn-ghost\" data-action=\"close_modal\">Cancel</button><button type=\"button\" class=\"btn btn-primary\" data-action=\"execute_confirmed_delete\"$dis>Remove</button></div>")
+    }
+
+    out.push_str("</div></div>")
+}
+
+priv fn render_nav_item(active: str, idx: str, id: str, label: str, mut out: std.bytes.Bytes) {
+    let cls = if active == id { "nav-item active" } else { "nav-item" }
+    out.push_str("<button class=\"$cls\" data-action=\"nav\" data-arg=\"$id\"><span class=\"nav-idx mono\">$idx</span><span>$label</span></button>")
+}
+
+pub fn render_app(s: UiState) -> str {
+    let out = std.bytes.Bytes.with_capacity(10240)
+    out.push_str("<div class=\"app-root\">")
+
+    match s.me {
+        .None => render_auth_gate(s, mut out),
+        .Some(user) => {
+            out.push_str("<div class=\"shell\">")
+
+            // Left Sidebar
+            out.push_str("<aside class=\"sidebar\">")
+            out.push_str("<div class=\"sidebar-brand\">")
+            out.push_str(brand_mark_svg(34))
+            out.push_str("<div><div class=\"wordmark\">COLLECTIVE</div><div class=\"eyebrow\">OUTCROP LABS</div></div>")
+            out.push_str("</div>")
+
+            out.push_str("<div class=\"nav-group\">")
+            out.push_str("<div class=\"nav-label eyebrow\">WORKSPACE</div>")
+            render_nav_item(s.tab, "01", "overview", "Overview", mut out)
+            render_nav_item(s.tab, "02", "models", "Models", mut out)
+            render_nav_item(s.tab, "03", "playground", "Playground", mut out)
+            render_nav_item(s.tab, "04", "keys", "API Keys", mut out)
+            out.push_str("</div>")
+
+            out.push_str("<div class=\"nav-group\">")
+            out.push_str("<div class=\"nav-label eyebrow\">INFRASTRUCTURE</div>")
+            render_nav_item(s.tab, "05", "nodes", "Nodes & Members", mut out)
+            render_nav_item(s.tab, "06", "compute", "GPU Pool", mut out)
+            render_nav_item(s.tab, "07", "federation", "Federation", mut out)
+            out.push_str("</div>")
+
+            out.push_str("<div class=\"sidebar-foot\">")
+            out.push_str("<div class=\"mode-switch\" title=\"Toggle telemetry density (Shift+A)\">")
+            let std_cls = if !s.advanced_mode { "mode-opt active" } else { "mode-opt" }
+            let adv_cls = if s.advanced_mode { "mode-opt active" } else { "mode-opt" }
+            out.push_str("<button class=\"$std_cls\" data-action=\"set_mode\" data-arg=\"0\">Standard</button>")
+            out.push_str("<button class=\"$adv_cls\" data-action=\"set_mode\" data-arg=\"1\">Advanced</button>")
+            out.push_str("</div>")
+
+            out.push_str("<div class=\"user-row\"><div><div class=\"user-name\">${esc(user.username)}</div><div class=\"mono muted\">${esc(user.role)}</div></div><button class=\"btn btn-ghost btn-xs\" data-action=\"logout\">Sign out</button></div>")
+            out.push_str("<div class=\"motto-plate mono\">SEIZE THE MEANS OF COMPUTE</div>")
+            out.push_str("</div></aside>")
+
+            // Main Stage
+            out.push_str("<main class=\"main\">")
+            let wrap_cls = if s.tab == "playground" { "content content-full" } else { "content" }
+            out.push_str("<div class=\"$wrap_cls\">")
+            if s.tab == "models" {
+                render_models(s, mut out)
+            } else if s.tab == "playground" {
+                render_playground(s, mut out)
+            } else if s.tab == "keys" {
+                render_keys(s, mut out)
+            } else if s.tab == "nodes" {
+                render_nodes(s, mut out)
+            } else if s.tab == "compute" {
+                render_compute(s, mut out)
+            } else if s.tab == "federation" {
+                render_federation(s, mut out)
+            } else {
+                render_overview(s, mut out)
+            }
+            out.push_str("</div></main>")
+
+            out.push_str("</div>")
+            render_drawer(s, mut out)
+            render_modal(s, mut out)
+            render_toast(s, mut out)
+        }
+    }
+
+    out.push_str("</div>")
+    out.to_str() ?? ""
+}

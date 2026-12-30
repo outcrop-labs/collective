@@ -1,0 +1,99 @@
+namespace collective.core
+
+pub const ARGON2_MEM_KIB: u32 = 16384u32
+pub const ARGON2_ITERS: u32 = 2u32
+pub const ARGON2_PARALLEL: u32 = 1u32
+
+pub fn now_epoch_s() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+pub fn now_epoch_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+pub fn hex_encode(bytes: [u8]) -> str {
+    std.enc.hex_str_in(bytes, .Lower)
+}
+
+pub fn hex_decode(hex: str) -> Vec<u8> fails { std.Malformed } {
+    let raw: [u8] = hex
+    if raw.len() % 2 != 0 {
+        fail std.Malformed { at: raw.len() }
+    }
+    let out: Vec<u8> = Vec.with_capacity(raw.len() / 2)
+    let i: u64 = 0
+    while i < raw.len() {
+        let hi = std.enc.hex_nibble(raw[i]) ?? fail std.Malformed { at: i }
+        let lo = std.enc.hex_nibble(raw[i + 1]) ?? fail std.Malformed { at: i + 1 }
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+pub fn random_bytes_checked(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    std.sys.Random.bytes(n)?
+}
+
+pub fn random_hex(n_bytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(n_bytes)?
+    hex_encode(bytes.view_of())
+}
+
+pub fn new_id(prefix: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let suffix = random_hex(8)?
+    "${prefix}_${suffix}"
+}
+
+pub fn hash_token(token: str) -> str {
+    let digest: [u8; 32] = std.crypto.blake2s_256(token)
+    hex_encode(digest)
+}
+
+pub fn generate_api_key() -> (str, str, str) needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = random_hex(24)?
+    let full = "sk-col-$raw"
+    let prefix = full[0..14].clone()
+    let digest = hash_token(full)
+    (full, prefix, digest)
+}
+
+pub fn generate_invite_code() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(6)?
+    let upper = std.enc.hex_str_in(bytes.view_of(), .Upper)
+    "COL-${upper[0..4]}-${upper[4..8]}-${upper[8..12]}"
+}
+
+pub fn generate_ed25519_keypair() -> (str, str) needs { std.sys.Random } fails { std.os.Errno } {
+    let seed_vec = std.sys.Random.bytes(32)?
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        seed[i] = seed_vec[i]
+    }
+    let pub_key: [u8; 32] = std.crypto.ed25519_public(seed)
+    (hex_encode(seed), hex_encode(pub_key))
+}
+
+pub fn hash_password_with_salt(password: str, salt: [u8]) -> str fails { std.crypto.Argon2Error } {
+    let digest = std.crypto.argon2id(password, salt, ARGON2_MEM_KIB, ARGON2_ITERS, ARGON2_PARALLEL, 32)?
+    let salt_hex = hex_encode(salt)
+    let digest_hex = hex_encode(digest.view_of())
+    "argon2id$$${salt_hex}$$${digest_hex}"
+}
+
+pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.Argon2Error } {
+    let salt = std.sys.Random.bytes(16)?
+    hash_password_with_salt(password, salt.view_of())?
+}
+
+pub fn verify_password(password: str, stored: str) -> bool {
+    let parts = stored.split("$")
+    if parts.len() != 3 { return false }
+    if parts[0] != "argon2id" { return false }
+    let salt = (try hex_decode(parts[1])).ok() ?? return false
+    let expected = (try hex_decode(parts[2])).ok() ?? return false
+    let actual = (try std.crypto.argon2id(password, salt.view_of(), ARGON2_MEM_KIB, ARGON2_ITERS, ARGON2_PARALLEL, expected.len())).ok() ?? return false
+    if actual.len() != expected.len() { return false }
+    std.crypto.ct_eq(actual.view_of(), expected.view_of())
+}

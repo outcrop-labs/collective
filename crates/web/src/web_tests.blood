@@ -1,0 +1,50 @@
+namespace collective.web
+
+test "ui renders headerless toolbars, standard vs advanced disclosure, modals, and drawers" {
+    let s = UiState.new()
+    let cmds = apply_event(mut s, UiEvent { kind: "boot", arg: "http://localhost:8787", value: "" })
+    assert cmds.len() == 1
+    assert cmds[0].url == "/api/v1/instance"
+
+    let _ = apply_response(mut s, UiApiResponse {
+        tag: "instance",
+        status: 200,
+        body: r#"{"instance_id":"i1","name":"Outcrop <West>","slug":"outcrop-west","public_url":"http://localhost:8787","ed25519_pub_hex":"deadbeef","org":"Outcrop Labs","version":"0.1.0","setup_required":true}"#,
+    })
+    let auth_html = render_app(s)
+    assert auth_html.contains("Initialize Node")
+    assert auth_html.contains("Outcrop &lt;West&gt;")
+    assert auth_html.contains("SEIZE THE MEANS OF COMPUTE")
+    assert !auth_html.contains("WASM")
+
+    let _ = apply_response(mut s, UiApiResponse {
+        tag: "auth",
+        status: 201,
+        body: r#"{"token":"tok_123","user":{"id":"u1","username":"jon","display_name":"Jon","role":"admin","invited_by":"","disabled":false,"created_at":1000}}"#,
+    })
+    assert s.me is .Some(_)
+
+    // Standard mode hides advanced form fields until toggled
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "open_modal", arg: "create_key" })
+    let key_simple = render_app(s)
+    assert key_simple.contains("Create API key")
+    assert !key_simple.contains("Routing strategy")
+
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "toggle_form_advanced" })
+    let key_adv = render_app(s)
+    assert key_adv.contains("Routing strategy")
+
+    // Close modal and verify all 7 tabs render cleanly with zero redundant <h1> tags
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "close_modal" })
+    let tabs: Vec<str> = ["overview", "models", "playground", "keys", "nodes", "compute", "federation"]
+    for i in 0u64..tabs.len() {
+        let _ = apply_event(mut s, UiEvent { kind: "action", name: "nav", arg: tabs[i].clone() })
+        let html = render_app(s)
+        assert html.contains("COLLECTIVE")
+        assert !html.contains("<h1")
+        assert !html.contains("WASM")
+    }
+
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "set_mode", arg: "1" })
+    assert s.advanced_mode
+}

@@ -1,0 +1,17 @@
+# Build artifacts & Blood store/caches
+.blood/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+collective.db*
+collective.toml
+target/
+bin/
+dist/
+assets/*.wasm
+
+# OS / Editor
+.DS_Store
+*.swp
+*.log

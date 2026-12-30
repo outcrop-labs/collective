@@ -1,0 +1,144 @@
+namespace collective.server
+
+pub struct ParsedOpenAiRequest {
+    pub model: str
+    pub stream: bool
+    pub fallback_models: Vec<str>
+}
+
+pub fn parse_openai_request(body: [u8]) -> ParsedOpenAiRequest fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(body)
+    let model = cur.str_or("model", "")?
+    let stream = cur.bool_or("stream", false)?
+    let fallbacks: Vec<str> = []
+    if cur.opt_field("models")? is .Some(arr_cur) {
+        let iter = arr_cur
+        while iter.next_elem()? is .Some(elem) {
+            if (try elem.as_str()) is .Ok(m) {
+                fallbacks.push(m)
+            }
+        }
+    }
+    ParsedOpenAiRequest {
+        model,
+        stream,
+        fallback_models: fallbacks,
+    }
+}
+
+/// Rewrites the top-level `"model"` JSON string field to `upstream_model`, preserving all other
+/// fields verbatim so tool calls, response_format, temperature, etc. pass through untouched.
+pub fn rewrite_model_field(body: [u8], upstream_model: str) -> str {
+    let cur = std.json.Cursor.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64)
+    out.push_byte('{')
+    let first: bool = true
+    let replaced: bool = false
+    let res: Result<(), std.json.Bad> = try {
+        while cur.next_field()? is .Some(f) {
+            if !first { out.push_byte(',') }
+            first = false
+            if f.key_eq("model") {
+                out.push_str("\"model\":")
+                out.push_str(std.json.encode(upstream_model))
+                replaced = true
+            } else {
+                out.push_byte('"')
+                out.push_bytes(f.key_raw)
+                out.push_str("\":")
+                out.push_bytes(f.value.raw()?)
+            }
+        }
+    }
+    if res is .Err(_) {
+        return std.text.from_utf8_lossy(body)
+    }
+    if !replaced {
+        if !first { out.push_byte(',') }
+        out.push_str("\"model\":")
+        out.push_str(std.json.encode(upstream_model))
+    }
+    out.push_byte('}')
+    out.to_str() ?? std.text.from_utf8_lossy(body)
+}
+
+pub fn extract_usage_tokens(body: [u8]) -> (i64, i64) {
+    let cur = std.json.Cursor.new(body)
+    let res: Result<(i64, i64), std.json.Bad> = try {
+        if cur.opt_field("usage")? is .Some(u) {
+            let pt = u.i64_or("prompt_tokens", 0)?
+            let ct = u.i64_or("completion_tokens", 0)?
+            (pt, ct)
+        } else {
+            (0, 0)
+        }
+    }
+    match res {
+        .Ok(pair) => pair,
+        .Err(_) => (0, 0),
+    }
+}
+
+/// Scans an SSE payload for any `data: {...}` line carrying a `"usage"` object.
+pub fn extract_usage_from_sse(chunk: [u8]) -> (i64, i64) {
+    let text = std.text.from_utf8_lossy(chunk)
+    let lines = text.lines()
+    let pt: i64 = 0
+    let ct: i64 = 0
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("data:") {
+            let payload = line[5..].trim()
+            if payload.starts_with("{") && payload.contains("\"usage\"") {
+                let pair = extract_usage_tokens(payload)
+                if pair.0 > 0 || pair.1 > 0 {
+                    pt = pair.0
+                    ct = pair.1
+                }
+            }
+        }
+    }
+    (pt, ct)
+}
+
+/// Parses discovered model IDs from either OpenAI `/v1/models` (`{"data":[{"id":...}]}`)
+/// or Ollama `/api/tags` (`{"models":[{"name":...}]}`).
+pub fn parse_discovered_models(body: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.json.Cursor.new(body)
+    let _: Result<(), std.json.Bad> = try {
+        if cur.opt_field("data")? is .Some(arr) {
+            let iter = arr
+            while iter.next_elem()? is .Some(item) {
+                if item.opt_str("id")? is .Some(mid) {
+                    if !mid.is_empty() { out.push(mid) }
+                }
+            }
+        }
+    }
+    if out.len() > 0 { return out }
+    let cur2 = std.json.Cursor.new(body)
+    let _: Result<(), std.json.Bad> = try {
+        if cur2.opt_field("models")? is .Some(arr) {
+            let iter = arr
+            while iter.next_elem()? is .Some(item) {
+                if item.opt_str("name")? is .Some(mid) {
+                    if !mid.is_empty() { out.push(mid) }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn build_upstream_url(base_url: str, backend_type: str, openai_path: str) -> str {
+    let trimmed = base_url.trim()
+    let base = if trimmed.ends_with("/") { trimmed[0..trimmed.len() - 1].clone() } else { trimmed }
+    // OpenAI, vLLM, llama.cpp, and modern Ollama all expose /v1/* endpoints.
+    if base.ends_with("/v1") && openai_path.starts_with("/v1/") {
+        let suffix = openai_path[3..]
+        "$base$suffix"
+    } else {
+        "$base$openai_path"
+    }
+}

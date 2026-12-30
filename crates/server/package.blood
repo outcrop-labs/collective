@@ -1,0 +1,11 @@
+Package {
+    name: "collective.server"
+    version: "0.1.0"
+    entry: "collective.server.main"
+    deps: [
+        Dep { name: "collective.core", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

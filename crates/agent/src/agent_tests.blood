@@ -1,0 +1,18 @@
+namespace collective.agent
+
+test "parse nvidia-smi csv output and agent cli flags" {
+    let sample = "0, NVIDIA GB10, 131072, 64000, 42, 57, 570.124\n1, NVIDIA RTX 4090, 24576, 19200, 10, 41, 570.124\n"
+    let gpus = parse_nvidia_smi_csv(sample)
+    assert gpus.len() == 2
+    assert gpus[0].model_name == "NVIDIA GB10"
+    assert gpus[0].vram_total_mb == 131072
+    assert gpus[1].gpu_index == 1
+    assert gpus[1].temp_c == 41
+
+    let args: Vec<str> = ["--hub", "http://127.0.0.1:8080/", "--token", "agt-col-abc", "--backend", "http://127.0.0.1:11434/", "--type", "ollama"]
+    let cfg = parse_agent_args(args.view_of(), "", "", "")
+    assert cfg.hub_url == "http://127.0.0.1:8080"
+    assert cfg.token == "agt-col-abc"
+    assert cfg.backend_url == "http://127.0.0.1:11434"
+    assert cfg.backend_type == "ollama"
+}

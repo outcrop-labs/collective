@@ -1,0 +1,130 @@
+namespace collective.server
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.trim().is_empty() { fallback.clone() } else { v },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn env_u16(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let n = (try std.num.parse_u64(v.trim())).ok() ?? fallback.to_u64()
+            if n > 65535 { fallback } else { n.to_u16() }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn run_server() -> u8 needs { std.sys.Host } {
+    let port: u16 = env_u16("COLLECTIVE_PORT", 8080u16)
+    let db_path = env_or("COLLECTIVE_DB", "./collective.db")
+    let assets_dir = env_or("COLLECTIVE_ASSETS_DIR", "./assets")
+    let inst_name = env_or("COLLECTIVE_NAME", "Outcrop Labs Collective")
+    let inst_slug = env_or("COLLECTIVE_SLUG", "outcrop-labs")
+    let public_url = env_or("COLLECTIVE_PUBLIC_URL", "http://localhost:$port")
+    let admin_user = env_or("COLLECTIVE_ADMIN_USER", "")
+    let admin_pass = env_or("COLLECTIVE_ADMIN_PASS", "")
+    let setup_token = match std.sys.Env.var("COLLECTIVE_SETUP_TOKEN") {
+        .Some(v) => v.trim(),
+        .None => (try collective.core.generate_invite_code()).ok() ?? "COL-BOOT-0000-0000",
+    }
+
+    let launch_cfg = ServerLaunchConfig {
+        db_path: db_path.clone(),
+        assets_dir: assets_dir.clone(),
+        instance_name: inst_name.clone(),
+        instance_slug: inst_slug.clone(),
+        public_url: public_url.clone(),
+        setup_token: setup_token.clone(),
+        admin_user: admin_user.clone(),
+        admin_pass: admin_pass.clone(),
+    }
+
+    let _ = try std.sys.Stdio.write_out("============================================================\n")
+    let _ = try std.sys.Stdio.write_out("  OUTCROP LABS // COLLECTIVE v${collective.core.VERSION}\n")
+    let _ = try std.sys.Stdio.write_out("  SEIZE THE MEANS OF COMPUTE\n")
+    let _ = try std.sys.Stdio.write_out("------------------------------------------------------------\n")
+    let _ = try std.sys.Stdio.write_out("  LISTEN   : http://0.0.0.0:$port\n")
+    let _ = try std.sys.Stdio.write_out("  OPENAI   : $public_url/v1\n")
+    let _ = try std.sys.Stdio.write_out("  DATABASE : $db_path\n")
+    if admin_user.is_empty() {
+        let _ = try std.sys.Stdio.write_out("  FOUNDER SETUP TOKEN (first boot only): $setup_token\n")
+    } else {
+        let _ = try std.sys.Stdio.write_out("  BOOTSTRAP ADMIN: $admin_user\n")
+    }
+    let _ = try std.sys.Stdio.write_out("============================================================\n")
+
+    let res: Result<(), collective.core.StoreError> = try {
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig {
+                allow_http: true,
+                allow_private_ips: true,
+            }),
+            http.Ticker.None,
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.Live(http.PipeConfig {
+                client: http.ClientReactorConfig {
+                    allow_http: true,
+                    allow_private_ips: true,
+                },
+            }),
+            CollectiveExchange(launch_cfg),
+        } {
+            let serve_res: Result<(), std.sys.IoError> = try {
+                let (server, handle) = http.BoundServer.bind(http.ServerConfig {
+                    addr: http.ANY_ADDR,
+                    port,
+                    tick_ms: .Some(25u64),
+                    drain_ms: 5000u64,
+                })?
+                defer http.ServerHandle.release(move handle)
+
+                let sigs_opt: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Int, .Term])
+                match sigs_opt {
+                    .Some(sigs) => {
+                        defer { let _ = try sigs.close() }
+                        try {
+                            server.run_on_signals(sigs)?
+                        } catch {
+                            std.sys.IoError { .. } => fail std.sys.IoError { kind: .Other { code: 0 }, path: "" },
+                            _ => {
+                                std.sys.Stdio.eprintln("collective-server: route conflict")
+                            },
+                        }
+                    },
+                    .None => {
+                        try {
+                            server.run()?
+                        } catch {
+                            std.sys.IoError { .. } => fail std.sys.IoError { kind: .Other { code: 0 }, path: "" },
+                            _ => {
+                                std.sys.Stdio.eprintln("collective-server: route conflict")
+                            },
+                        }
+                    }
+                }
+            }
+            if serve_res is .Err(e) {
+                std.sys.Stdio.eprintln("collective-server: serve error: $e")
+                return 1u8
+            }
+        }
+    }
+    match res {
+        .Ok(_) => 0u8,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("collective-server: startup error")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_server()
+    }
+}

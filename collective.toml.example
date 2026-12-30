@@ -1,0 +1,24 @@
+# Outcrop Labs // Collective — Server Configuration
+# Copy to collective.toml or configure via COLLECTIVE_* environment variables.
+
+[instance]
+name = "Outcrop Labs Collective"
+slug = "outcrop-labs"
+public_url = "http://localhost:8080"
+
+[server]
+host = "0.0.0.0"
+port = 8080
+db_path = "./collective.db"
+
+[security]
+# Optional initial founder credentials (if DB has zero users).
+# If unset, the server prints a one-time founder setup token on stdout.
+# admin_user = "founder"
+# admin_pass = "change-me"
+session_ttl_hours = 168
+
+[routing]
+default_strategy = "balanced"
+max_fallbacks = 3
+upstream_timeout_ms = 120000

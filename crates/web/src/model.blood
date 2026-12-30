@@ -1,0 +1,366 @@
+namespace collective.web
+
+// Pure JSON DTOs matching collective.server's REST API so the WASM bundle stays compact.
+
+@derive(std.Json)
+pub struct InstanceInfo {
+    pub instance_id: str = ""
+    pub name: str = "Outcrop Labs Collective"
+    pub slug: str = "outcrop-labs"
+    pub public_url: str = ""
+    pub ed25519_pub_hex: str = ""
+    pub org: str = "Outcrop Labs"
+    pub version: str = "0.1.0"
+    pub setup_required: bool = false
+}
+
+@derive(std.Json)
+pub struct User {
+    pub id: str = ""
+    pub username: str = ""
+    pub display_name: str = ""
+    pub role: str = "member"
+    pub invited_by: str = ""
+    pub disabled: bool = false
+    pub created_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct Invite {
+    pub code: str = ""
+    pub role: str = "member"
+    pub created_by: str = ""
+    pub max_uses: i64 = 1
+    pub uses: i64 = 0
+    pub expires_at: i64 = 0
+    pub revoked: bool = false
+    pub created_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct AuthResponse {
+    pub token: str = ""
+    pub user: User = User {}
+}
+
+@derive(std.Json)
+pub struct NodeGpu {
+    pub id: str = ""
+    pub node_id: str = ""
+    pub gpu_index: i64 = 0
+    pub model_name: str = ""
+    pub vram_total_mb: i64 = 0
+    pub vram_free_mb: i64 = 0
+    pub utilization_pct: i64 = 0
+    pub temp_c: i64 = 0
+    pub driver_version: str = ""
+    pub available_for_training: bool = true
+    pub updated_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct NodeModel {
+    pub id: str = ""
+    pub node_id: str = ""
+    pub upstream_model_id: str = ""
+    pub public_model_id: str = ""
+    pub max_concurrency: i64 = 2
+    pub context_length: i64 = 32768
+    pub supports_streaming: bool = true
+    pub supports_tools: bool = true
+    pub enabled: bool = true
+    pub active_slots: i64 = 0
+}
+
+@derive(std.Json)
+pub struct Node {
+    pub id: str = ""
+    pub owner_user_id: str = ""
+    pub owner_username: str = ""
+    pub name: str = ""
+    pub connection_mode: str = "direct"
+    pub endpoint_url: str = ""
+    pub backend_type: str = "openai"
+    pub has_upstream_key: bool = false
+    pub max_concurrency: i64 = 4
+    pub priority: i64 = 100
+    pub weight: i64 = 100
+    pub visibility: str = "collective"
+    pub status: str = "offline"
+    pub last_heartbeat_at: i64 = 0
+    pub avg_latency_ms: i64 = 0
+    pub enabled: bool = true
+    pub created_at: i64 = 0
+    pub active_slots: i64 = 0
+    pub models: Vec<NodeModel> = []
+    pub gpus: Vec<NodeGpu> = []
+}
+
+@derive(std.Json)
+pub struct NodeCreated {
+    pub node: Node = Node {}
+    pub agent_token: str = ""
+}
+
+@derive(std.Json)
+pub struct CatalogModel {
+    pub id: str = ""
+    pub total_concurrency: i64 = 0
+    pub active_slots: i64 = 0
+    pub online_nodes: i64 = 0
+    pub avg_latency_ms: i64 = 0
+    pub max_context_length: i64 = 32768
+    pub providers: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct ApiKey {
+    pub id: str = ""
+    pub user_id: str = ""
+    pub owner_username: str = ""
+    pub name: str = ""
+    pub key_prefix: str = ""
+    pub allowed_models: Vec<str> = []
+    pub routing_strategy: str = "balanced"
+    pub fallback_models: Vec<str> = []
+    pub rpm_limit: i64 = 60
+    pub tpm_limit: i64 = 200000
+    pub monthly_token_limit: i64 = 0
+    pub tokens_used_month: i64 = 0
+    pub max_concurrency: i64 = 4
+    pub expires_at: i64 = 0
+    pub revoked: bool = false
+    pub last_used_at: i64 = 0
+    pub created_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct ApiKeyCreated {
+    pub api_key: ApiKey = ApiKey {}
+    pub secret_key: str = ""
+}
+
+@derive(std.Json)
+pub struct UsageLog {
+    pub id: str = ""
+    pub api_key_id: str = ""
+    pub user_id: str = ""
+    pub node_id: str = ""
+    pub node_name: str = ""
+    pub requested_model: str = ""
+    pub served_model: str = ""
+    pub prompt_tokens: i64 = 0
+    pub completion_tokens: i64 = 0
+    pub latency_ms: i64 = 0
+    pub ttft_ms: i64 = 0
+    pub status_code: i64 = 200
+    pub streamed: bool = false
+    pub error_code: str = ""
+    pub created_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct ComputePool {
+    pub id: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub owner_user_id: str = ""
+    pub visibility: str = "collective"
+    pub created_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct TrainingJob {
+    pub id: str = ""
+    pub pool_id: str = ""
+    pub submitted_by: str = ""
+    pub submitted_username: str = ""
+    pub name: str = ""
+    pub job_type: str = "lora"
+    pub base_model: str = ""
+    pub dataset_uri: str = ""
+    pub config_json: str = "{}"
+    pub min_gpus: i64 = 1
+    pub min_vram_gb: i64 = 24
+    pub status: str = "queued"
+    pub assigned_nodes: Vec<str> = []
+    pub created_at: i64 = 0
+    pub started_at: i64 = 0
+    pub finished_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct FederationPeer {
+    pub id: str = ""
+    pub name: str = ""
+    pub slug: str = ""
+    pub endpoint_url: str = ""
+    pub public_key_hex: str = ""
+    pub direction: str = "mutual"
+    pub status: str = "pending"
+    pub share_inference: bool = true
+    pub share_compute: bool = true
+    pub max_inbound_concurrency: i64 = 8
+    pub max_outbound_concurrency: i64 = 8
+    pub last_sync_at: i64 = 0
+    pub created_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct ClusterOverview {
+    pub instance: InstanceInfo = InstanceInfo {}
+    pub total_users: i64 = 0
+    pub total_nodes: i64 = 0
+    pub online_nodes: i64 = 0
+    pub tunnel_nodes: i64 = 0
+    pub total_models: i64 = 0
+    pub active_slots: i64 = 0
+    pub total_slots: i64 = 0
+    pub total_gpus: i64 = 0
+    pub total_vram_mb: i64 = 0
+    pub free_vram_mb: i64 = 0
+    pub total_requests: i64 = 0
+    pub total_tokens: i64 = 0
+    pub active_training_jobs: i64 = 0
+    pub active_federation_peers: i64 = 0
+    pub recent_logs: Vec<UsageLog> = []
+}
+
+@derive(std.Json)
+pub struct ChatMessage {
+    pub role: str = "user"
+    pub content: str = ""
+    pub node_name: str = ""
+    pub latency_ms: i64 = 0
+}
+
+// --- Browser <-> WASM Bridge Envelopes ---
+
+@derive(std.Json)
+pub struct UiCommand {
+    /// "fetch" | "stream_chat" | "save_token" | "clear_token" | "save_pref" | "copy" | "toast_timer"
+    pub kind: str
+    pub tag: str = ""
+    pub method: str = "GET"
+    pub url: str = ""
+    pub body: str = ""
+    pub text: str = ""
+}
+
+@derive(std.Json)
+pub struct UiFrame {
+    pub html: str
+    pub cmds: Vec<UiCommand>
+}
+
+@derive(std.Json)
+pub struct UiEvent {
+    /// "boot" | "action" | "input" | "change" | "submit" | "stream_chunk" | "stream_done" | "stream_error"
+    pub kind: str
+    pub name: str = ""
+    pub arg: str = ""
+    pub value: str = ""
+    pub fields: Map<str, str> = Map.new()
+}
+
+@derive(std.Json)
+pub struct UiApiResponse {
+    pub tag: str
+    pub status: i64
+    pub body: str
+}
+
+pub struct UiState {
+    pub origin: str
+    pub token: str
+    pub tab: str
+    pub nodes_subtab: str
+    pub auth_mode: str
+    pub advanced_mode: bool
+    pub busy: bool
+    pub toast_msg: str
+    pub toast_kind: str
+    pub toast_seq: i64
+
+    /// Active modal dialog: "" | "add_node" | "create_key" | "create_invite" | "add_model" | "create_job" | "create_pool" | "create_peer" | "confirm_delete"
+    pub modal: str
+    pub modal_arg: str
+    pub show_form_advanced: bool
+
+    /// Active right slide-over drawer selection
+    pub selected_node_id: str
+    pub selected_model_id: str
+
+    pub instance: InstanceInfo
+    pub me: Option<User>
+    pub overview: ClusterOverview
+    pub catalog: Vec<CatalogModel>
+    pub nodes: Vec<Node>
+    pub keys: Vec<ApiKey>
+    pub users: Vec<User>
+    pub invites: Vec<Invite>
+    pub gpus: Vec<NodeGpu>
+    pub pools: Vec<ComputePool>
+    pub jobs: Vec<TrainingJob>
+    pub peers: Vec<FederationPeer>
+
+    pub model_filter: str
+    pub new_node_mode: str
+    pub revealed_secret_key: str
+    pub revealed_agent_token: str
+    pub revealed_agent_node_name: str
+
+    pub pg_model: str
+    pub pg_system: str
+    pub pg_stream: bool
+    pub pg_show_params: bool
+    pub pg_messages: Vec<ChatMessage>
+    pub pg_streaming: bool
+    pub pg_last_node: str
+    pub pg_last_latency_ms: i64
+}
+
+pub fn UiState.new() -> UiState {
+    UiState {
+        origin: "http://localhost:8787",
+        token: "",
+        tab: "overview",
+        nodes_subtab: "nodes",
+        auth_mode: "login",
+        advanced_mode: false,
+        busy: false,
+        toast_msg: "",
+        toast_kind: "ok",
+        toast_seq: 0,
+        modal: "",
+        modal_arg: "",
+        show_form_advanced: false,
+        selected_node_id: "",
+        selected_model_id: "",
+        instance: InstanceInfo {},
+        me: .None,
+        overview: ClusterOverview {},
+        catalog: [],
+        nodes: [],
+        keys: [],
+        users: [],
+        invites: [],
+        gpus: [],
+        pools: [],
+        jobs: [],
+        peers: [],
+        model_filter: "",
+        new_node_mode: "tunnel",
+        revealed_secret_key: "",
+        revealed_agent_token: "",
+        revealed_agent_node_name: "",
+        pg_model: "",
+        pg_system: "",
+        pg_stream: true,
+        pg_show_params: false,
+        pg_messages: [],
+        pg_streaming: false,
+        pg_last_node: "",
+        pg_last_latency_ms: 0,
+    }
+}

@@ -1,0 +1,312 @@
+namespace collective.agent
+
+pub struct AgentConfig {
+    pub hub_url: str
+    pub token: str
+    pub backend_url: str
+    pub backend_type: str
+    pub hostname: str
+    pub poll_ms: u64
+    pub heartbeat_every_s: i64
+}
+
+pub fn parse_agent_args(args: [str], env_hub: str, env_tok: str, env_backend: str) -> AgentConfig {
+    let hub = env_hub.clone()
+    let tok = env_tok.clone()
+    let backend = if env_backend.is_empty() { "http://127.0.0.1:11434" } else { env_backend.clone() }
+    let btype = "openai"
+    let host = "collective-rig"
+    let poll_ms: u64 = 150u64
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--hub" && i + 1 < args.len() {
+            hub = args[i + 1].clone()
+            i += 2
+        } else if a == "--token" && i + 1 < args.len() {
+            tok = args[i + 1].clone()
+            i += 2
+        } else if a == "--backend" && i + 1 < args.len() {
+            backend = args[i + 1].clone()
+            i += 2
+        } else if a == "--type" && i + 1 < args.len() {
+            btype = args[i + 1].clone()
+            i += 2
+        } else if a == "--hostname" && i + 1 < args.len() {
+            host = args[i + 1].clone()
+            i += 2
+        } else if a == "--poll-ms" && i + 1 < args.len() {
+            poll_ms = (try std.num.parse_u64(args[i + 1].trim())).ok() ?? 150u64
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    AgentConfig {
+        hub_url: trim_trailing_slash(hub),
+        token: tok,
+        backend_url: trim_trailing_slash(backend),
+        backend_type: btype,
+        hostname: host,
+        poll_ms,
+        heartbeat_every_s: 15,
+    }
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with("/") { t[0..t.len() - 1].clone() } else { t }
+}
+
+/// Parses CSV lines from:
+/// `nvidia-smi --query-gpu=index,name,memory.total,memory.free,utilization.gpu,temperature.gpu,driver_version --format=csv,noheader,nounits`
+pub fn parse_nvidia_smi_csv(text: str) -> Vec<collective.core.AgentGpuReport> {
+    let out: Vec<collective.core.AgentGpuReport> = []
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let cols = line.split(",")
+        if cols.len() < 7 { continue }
+        let idx = (try std.num.parse_i64(cols[0].trim())).ok() ?? i.to_i64()
+        let name = cols[1].trim()
+        let vram_tot = (try std.num.parse_i64(cols[2].trim())).ok() ?? 0
+        let vram_free = (try std.num.parse_i64(cols[3].trim())).ok() ?? 0
+        let util = (try std.num.parse_i64(cols[4].trim())).ok() ?? 0
+        let temp = (try std.num.parse_i64(cols[5].trim())).ok() ?? 0
+        let drv = cols[6].trim()
+        out.push(collective.core.AgentGpuReport {
+            gpu_index: idx,
+            model_name: name,
+            vram_total_mb: vram_tot,
+            vram_free_mb: vram_free,
+            utilization_pct: util,
+            temp_c: temp,
+            driver_version: drv,
+            available_for_training: true,
+        })
+    }
+    out
+}
+
+priv fn probe_local_gpus() -> Vec<collective.core.AgentGpuReport> needs { std.sys.Process } {
+    let cmd = std.sys.command("nvidia-smi")
+    cmd.args.push("--query-gpu=index,name,memory.total,memory.free,utilization.gpu,temperature.gpu,driver_version")
+    cmd.args.push("--format=csv,noheader,nounits")
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match out_opt {
+        .Some(res) => parse_nvidia_smi_csv(res.stdout),
+        .None => [],
+    }
+}
+
+priv fn parse_models_json(body: [u8]) -> Vec<collective.core.AgentModelReport> {
+    let out: Vec<collective.core.AgentModelReport> = []
+    let cur = std.json.Cursor.new(body)
+    let _: Result<(), std.json.Bad> = try {
+        if cur.opt_field("data")? is .Some(arr) {
+            let iter = arr
+            while iter.next_elem()? is .Some(item) {
+                if item.opt_str("id")? is .Some(mid) {
+                    if !mid.is_empty() {
+                        out.push(collective.core.AgentModelReport {
+                            upstream_model_id: mid.clone(),
+                            public_model_id: mid,
+                            context_length: 32768,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    if !out.is_empty() { return out }
+    let cur2 = std.json.Cursor.new(body)
+    let _: Result<(), std.json.Bad> = try {
+        if cur2.opt_field("models")? is .Some(arr) {
+            let iter = arr
+            while iter.next_elem()? is .Some(item) {
+                if item.opt_str("name")? is .Some(mid) {
+                    if !mid.is_empty() {
+                        out.push(collective.core.AgentModelReport {
+                            upstream_model_id: mid.clone(),
+                            public_model_id: mid,
+                            context_length: 32768,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn probe_local_models(cfg: AgentConfig) -> Vec<collective.core.AgentModelReport> needs { http.Client } {
+    let path = if cfg.backend_type == "ollama" { "/api/tags" } else { "/v1/models" }
+    let req = http.ClientRequest.get("${cfg.backend_url}$path")
+        .with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 5000, total_ms: 8000, idle_ms: 3000 })
+    if (try http.Client.execute(req)) is .Ok(resp) {
+        let found = parse_models_json(resp.body.view_of())
+        if !found.is_empty() { return found }
+    }
+    // Fallback probe /v1/models if ollama /api/tags failed or vice versa
+    let alt = if path == "/api/tags" { "/v1/models" } else { "/api/tags" }
+    let req2 = http.ClientRequest.get("${cfg.backend_url}$alt")
+        .with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 5000, total_ms: 8000, idle_ms: 3000 })
+    if (try http.Client.execute(req2)) is .Ok(resp2) {
+        return parse_models_json(resp2.body.view_of())
+    }
+    []
+}
+
+priv fn extract_tokens_from_reply(body: [u8]) -> (i64, i64) {
+    let cur = std.json.Cursor.new(body)
+    let res: Result<(i64, i64), std.json.Bad> = try {
+        if cur.opt_field("usage")? is .Some(u) {
+            (u.i64_or("prompt_tokens", 0)?, u.i64_or("completion_tokens", 0)?)
+        } else {
+            (0, 0)
+        }
+    }
+    match res {
+        .Ok(p) => p,
+        .Err(_) => (0, 0),
+    }
+}
+
+priv fn send_heartbeat(cfg: AgentConfig) -> bool needs { http.Client, std.sys.Process, std.sys.Stdio } {
+    let models = probe_local_models(cfg)
+    let gpus = probe_local_gpus()
+    let hb_req = collective.core.TunnelHeartbeatRequest {
+        hostname: cfg.hostname.clone(),
+        backend_type: cfg.backend_type.clone(),
+        models,
+        gpus,
+    }
+    let req_base = http.ClientRequest.post("${cfg.hub_url}/tunnel/v1/heartbeat")
+        .with_json(hb_req)
+        .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 10000, total_ms: 15000, idle_ms: 5000 })
+    let req_copy = req_base.clone()
+    let req = (try req_base.with_bearer(cfg.token)).ok() ?? req_copy
+    match (try http.Client.execute(req)) {
+        .Ok(resp) => {
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                return true
+            }
+            std.sys.Stdio.eprintln("collective-agent: heartbeat rejected (HTTP ${resp.status})")
+            false
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("collective-agent: heartbeat error: ${e.describe()}")
+            false
+        }
+    }
+}
+
+priv fn execute_tunnel_job(cfg: AgentConfig, job: collective.core.TunnelJob) needs { http.Client, std.sys.Stdio } {
+    let target_url = "${cfg.backend_url}${job.path}"
+    let local_req = http.ClientRequest.post(target_url)
+        .with_json_body(job.body.clone())
+        .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 120_000, total_ms: 180_000, idle_ms: 60_000 })
+        .with_max_response_bytes(16 * 1024 * 1024)
+
+    let reply_payload = match (try http.Client.execute(local_req)) {
+        .Ok(resp) => {
+            let ct = resp.headers.get("Content-Type") ?? "application/json"
+            let body_txt = std.text.from_utf8_lossy(resp.body.view_of())
+            let toks = extract_tokens_from_reply(resp.body.view_of())
+            collective.core.TunnelChunkRequest {
+                status: resp.status.to_i64(),
+                content_type: ct,
+                data: body_txt,
+                done: true,
+                error: "",
+                prompt_tokens: toks.0,
+                completion_tokens: toks.1,
+            }
+        },
+        .Err(e) => collective.core.TunnelChunkRequest {
+            status: 502,
+            content_type: "application/json",
+            data: "",
+            done: true,
+            error: e.describe(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        },
+    }
+
+    let push_base = http.ClientRequest.post("${cfg.hub_url}/tunnel/v1/jobs/${job.job_id}/chunk")
+        .with_json(reply_payload)
+        .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 15000, total_ms: 30000, idle_ms: 10000 })
+    let push_copy = push_base.clone()
+    let push_req = (try push_base.with_bearer(cfg.token)).ok() ?? push_copy
+    if (try http.Client.execute(push_req)) is .Err(e) {
+        std.sys.Stdio.eprintln("collective-agent: failed to deliver chunk for ${job.job_id}: ${e.describe()}")
+    }
+}
+
+priv fn run_agent() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let env_hub = std.sys.Env.var("COLLECTIVE_HUB") ?? ""
+    let env_tok = std.sys.Env.var("COLLECTIVE_AGENT_TOKEN") ?? ""
+    let env_backend = std.sys.Env.var("COLLECTIVE_BACKEND") ?? ""
+    let cfg = parse_agent_args(args.view_of(), env_hub, env_tok, env_backend)
+
+    if cfg.hub_url.is_empty() || cfg.token.is_empty() {
+        std.sys.Stdio.eprintln("Usage: collective-agent --hub <URL> --token <agt-col-...> [--backend http://127.0.0.1:11434] [--type openai|ollama|vllm|llamacpp]")
+        return 2u8
+    }
+
+    let _ = try std.sys.Stdio.write_out("============================================================\n")
+    let _ = try std.sys.Stdio.write_out("  OUTCROP LABS // COLLECTIVE AGENT v${collective.core.VERSION}\n")
+    let _ = try std.sys.Stdio.write_out("  HUB     : ${cfg.hub_url}\n")
+    let _ = try std.sys.Stdio.write_out("  BACKEND : ${cfg.backend_url} (${cfg.backend_type})\n")
+    let _ = try std.sys.Stdio.write_out("============================================================\n")
+
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig {
+            allow_http: true,
+            allow_private_ips: true,
+        }),
+    } {
+        let last_hb: i64 = 0
+        loop (running: bool = true) {
+            if !running { break }
+            let now_s = collective.core.now_epoch_s()
+            if now_s - last_hb >= cfg.heartbeat_every_s {
+                if send_heartbeat(cfg) {
+                    last_hb = now_s
+                }
+            }
+
+            let poll_base = http.ClientRequest.get("${cfg.hub_url}/tunnel/v1/next")
+                .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 10000, total_ms: 15000, idle_ms: 5000 })
+            let poll_copy = poll_base.clone()
+            let poll_req = (try poll_base.with_bearer(cfg.token)).ok() ?? poll_copy
+
+            match (try http.Client.execute(poll_req)) {
+                .Ok(resp) => {
+                    if resp.status == 200u16 {
+                        if (try std.json.decode_bytes<collective.core.TunnelJob>(resp.body)) is .Ok(job) {
+                            execute_tunnel_job(cfg, job)
+                            continue(true)
+                        }
+                    }
+                },
+                .Err(_) => (),
+            }
+            std.sys.Clock.sleep(std.time.millis(cfg.poll_ms.to_i64()))
+            continue(true)
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_agent()
+    }
+}

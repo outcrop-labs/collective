@@ -1,0 +1,175 @@
+namespace collective.server
+
+test "json helpers rewrite model and extract usage" {
+    let body = r#"{"model":"nemochonk-422b","stream":true,"messages":[{"role":"user","content":"hi"}],"models":["qwen-32b"]}"#
+    let parsed = parse_openai_request(body)?
+    assert parsed.model == "nemochonk-422b"
+    assert parsed.stream
+    assert parsed.fallback_models.len() == 1
+    assert parsed.fallback_models[0] == "qwen-32b"
+
+    let rewritten = rewrite_model_field(body, "nemochonk-flash-422b")
+    let parsed2 = parse_openai_request(rewritten)?
+    assert parsed2.model == "nemochonk-flash-422b"
+    assert parsed2.stream
+
+    let resp_json = r#"{"id":"chatcmpl-1","usage":{"prompt_tokens":14,"completion_tokens":28}}"#
+    let tok = extract_usage_tokens(resp_json)
+    assert tok.0 == 14
+    assert tok.1 == 28
+
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":11}}\n\ndata: [DONE]\n\n"
+    let stok = extract_usage_from_sse(sse)
+    assert stok.0 == 9
+    assert stok.1 == 11
+
+    let oai_models = parse_discovered_models(r#"{"data":[{"id":"qwen-32b"},{"id":"llama-70b"}]}"#)
+    assert oai_models.len() == 2
+    assert oai_models[0] == "qwen-32b"
+
+    let ollama_models = parse_discovered_models(r#"{"models":[{"name":"deepseek-r1:32b"}]}"#)
+    assert ollama_models.len() == 1
+    assert ollama_models[0] == "deepseek-r1:32b"
+}
+
+test "end-to-end exchange: setup, invite, node, api key, openai chat with failover and tunnel" {
+    provide {
+        std.sys.Host,
+        http.Client.Stub(.empty()),
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        CollectiveExchange(ServerLaunchConfig {
+            db_path: ":memory:",
+            setup_token: "COL-BOOT-TEST",
+        }),
+    } {
+        let srv = http.TestServer.new()?
+
+        // 1. Instance info says setup_required = true
+        let r0 = srv.get("/api/v1/instance")
+        assert r0.status == 200
+        let info = r0.json<collective.core.InstanceInfo>()?
+        assert info.setup_required
+        assert info.org == "Outcrop Labs"
+
+        // 2. Founder setup
+        let r1 = srv.post_json("/api/v1/auth/setup", collective.core.SetupRequest {
+            setup_token: "COL-BOOT-TEST",
+            username: "jon",
+            display_name: "Jon",
+            password: "supersecretpassword",
+            instance_name: "Outcrop West Collective",
+        })
+        assert r1.status == 201
+        let auth = r1.json<collective.core.AuthResponse>()?
+
+        // 3. Create friend invite and register comrade
+        let r_inv = srv.call(http.TestReq.post("/api/v1/invites").bearer(auth.token).json(collective.core.CreateInviteRequest { role: "member", max_uses: 2 }))
+        assert r_inv.status == 201
+        let inv = r_inv.json<collective.core.Invite>()?
+
+        let r_reg = srv.post_json("/api/v1/auth/register", collective.core.RegisterRequest {
+            invite_code: inv.code,
+            username: "comrade_alex",
+            display_name: "Alex",
+            password: "friendpassword",
+        })
+        assert r_reg.status == 201
+        let friend_auth = r_reg.json<collective.core.AuthResponse>()?
+
+        // 4. Friend registers two direct nodes (first returns 500 to test failover, second succeeds)
+        let r_n1 = srv.call(http.TestReq.post("/api/v1/nodes").bearer(friend_auth.token).json(collective.core.CreateNodeRequest {
+            name: "bad-rig",
+            connection_mode: "direct",
+            endpoint_url: "http://bad.local:8000/bad",
+            backend_type: "vllm",
+            max_concurrency: 2,
+            priority: 200,
+        }))
+        assert r_n1.status == 201
+        let n1 = r_n1.json<collective.core.NodeCreated>()?
+
+        let r_n2 = srv.call(http.TestReq.post("/api/v1/nodes").bearer(friend_auth.token).json(collective.core.CreateNodeRequest {
+            name: "spark-good",
+            connection_mode: "direct",
+            endpoint_url: "http://good.local:8000/good",
+            backend_type: "vllm",
+            max_concurrency: 4,
+            priority: 100,
+        }))
+        assert r_n2.status == 201
+        let n2 = r_n2.json<collective.core.NodeCreated>()?
+
+        let _ = srv.call(http.TestReq.post("/api/v1/nodes/${n1.node.id}/models").bearer(friend_auth.token).json(collective.core.UpsertModelRequest {
+            upstream_model_id: "qwen-bad",
+            public_model_id: "qwen-32b",
+            max_concurrency: 2,
+        }))
+        let _ = srv.call(http.TestReq.post("/api/v1/nodes/${n2.node.id}/models").bearer(friend_auth.token).json(collective.core.UpsertModelRequest {
+            upstream_model_id: "qwen-good",
+            public_model_id: "qwen-32b",
+            max_concurrency: 4,
+        }))
+
+        // 5. Create OpenRouter-style API key with priority strategy
+        let r_key = srv.call(http.TestReq.post("/api/v1/keys").bearer(auth.token).json(collective.core.CreateApiKeyRequest {
+            name: "cli-test",
+            routing_strategy: "priority",
+            rpm_limit: 20,
+        }))
+        assert r_key.status == 201
+        let created_key = r_key.json<collective.core.ApiKeyCreated>()?
+
+        // 6. GET /v1/models lists qwen-32b
+        let r_mods = srv.call(http.TestReq.get("/v1/models").bearer(created_key.secret_key))
+        assert r_mods.status == 200
+        let mlist = r_mods.json<collective.core.OpenAiModelList>()?
+        assert mlist.data.len() == 1
+        assert mlist.data[0].id == "qwen-32b"
+
+        // 7. POST /v1/chat/completions fails over from bad-rig (500) to spark-good (200)
+        http.ClientStubCtrl.on_post("/bad/v1/chat/completions", 500, r#"{"error":"boom"}"#)
+        http.ClientStubCtrl.on_post("/good/v1/chat/completions", 200, r#"{"id":"cmpl-ok","choices":[{"message":{"role":"assistant","content":"solidarity"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#)
+
+        let r_chat = srv.call(http.TestReq.post("/v1/chat/completions").bearer(created_key.secret_key).body_json(r#"{"model":"qwen-32b","messages":[{"role":"user","content":"hello"}]}"#))
+        assert r_chat.status == 200
+        assert (r_chat.header("X-Collective-Node") ?? "") == "spark-good"
+
+        // 8. Usage ledger recorded both attempts and key token usage updated
+        let r_ov = srv.call(http.TestReq.get("/api/v1/overview").bearer(auth.token))
+        assert r_ov.status == 200
+        let ov = r_ov.json<collective.core.ClusterOverview>()?
+        assert ov.total_tokens == 15
+        assert ov.total_requests == 2
+
+        // 9. Tunnel node heartbeat registers models + GPU inventory
+        let r_tn = srv.call(http.TestReq.post("/api/v1/nodes").bearer(friend_auth.token).json(collective.core.CreateNodeRequest {
+            name: "home-4090-tunnel",
+            connection_mode: "tunnel",
+            backend_type: "ollama",
+            max_concurrency: 2,
+        }))
+        assert r_tn.status == 201
+        let tn = r_tn.json<collective.core.NodeCreated>()?
+        assert tn.agent_token.starts_with("agt-col-")
+
+        let r_hb = srv.call(http.TestReq.post("/tunnel/v1/heartbeat").bearer(tn.agent_token).json(collective.core.TunnelHeartbeatRequest {
+            hostname: "rig-4090",
+            backend_type: "ollama",
+            models: [collective.core.AgentModelReport { upstream_model_id: "deepseek-r1:32b" }],
+            gpus: [collective.core.AgentGpuReport {
+                gpu_index: 0,
+                model_name: "RTX 4090",
+                vram_total_mb: 24576,
+                vram_free_mb: 18000,
+                utilization_pct: 12,
+                temp_c: 44,
+            }],
+        }))
+        assert r_hb.status == 200
+
+        let r_next = srv.call(http.TestReq.get("/tunnel/v1/next").bearer(tn.agent_token))
+        assert r_next.status == 204
+    }
+}
