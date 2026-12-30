@@ -1646,3 +1646,1066 @@ test "v0.2.1 WorkerPool + BoundServer concurrent tunnel pre-first-byte failover 
         }
     }
 }
+
+priv fn make_signed_test_req(
+    method: str,
+    path: str,
+    body_str: str,
+    slug: str,
+    pub_hex: str,
+    seed_hex: str,
+    ts: i64,
+    nonce: str,
+    hops: str,
+) -> http.TestReq {
+    let canonical = collective.core.federation_canonical_payload(method, path, ts, nonce, slug, body_str)
+    let sig = match collective.core.ed25519_sign_hex(seed_hex, canonical) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+    let base = if method == "POST" {
+        http.TestReq.post(path).body_json(body_str)
+    } else {
+        http.TestReq.get(path)
+    }
+    base
+        .header(collective.core.FED_HDR_SLUG, slug)
+        .header(collective.core.FED_HDR_PUB, pub_hex)
+        .header(collective.core.FED_HDR_TIMESTAMP, "$ts")
+        .header(collective.core.FED_HDR_NONCE, nonce)
+        .header(collective.core.FED_HDR_SIGNATURE, sig)
+        .header(collective.core.FED_HDR_HOPS, hops)
+}
+
+test "v0.2.2 federation wire protocol unit security: env overrides, SSRF update, replay, tamper, skew, hops, key mismatch, and sync failure reporting" {
+    provide { std.sys.Host } {
+        // 1. Env overrides for COLLECTIVE_FEDERATION_SYNC_SECONDS (including 0) and COLLECTIVE_FEDERATION_STALE_SECONDS
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("COLLECTIVE_FEDERATION_SYNC_SECONDS", "0")
+            std.sys.Env.Test.set("COLLECTIVE_FEDERATION_STALE_SECONDS", "120")
+            let cfg0 = collective.core.FileConfig {}
+            apply_env_overrides(mut cfg0)
+            assert cfg0.federation_sync_interval_s == 0
+            assert cfg0.federation_stale_seconds == 120
+
+            std.sys.Env.Test.set("COLLECTIVE_FEDERATION_SYNC_SECONDS", "45")
+            std.sys.Env.Test.set("COLLECTIVE_FEDERATION_STALE_SECONDS", "0")
+            let cfg1 = collective.core.FileConfig {}
+            apply_env_overrides(mut cfg1)
+            assert cfg1.federation_sync_interval_s == 45
+            assert cfg1.federation_stale_seconds == 0
+        }
+
+        let state = open_runtime_state(ServerLaunchConfig {
+            db_path: ":memory:",
+            instance_name: "Hub Beta",
+            instance_slug: "hub-beta",
+            public_url: "https://beta.collective.example",
+            listen_port: 8080u16,
+            allow_private_nodes: false,
+            federation_sync_interval_s: 0,
+            federation_stale_seconds: 300,
+        })?
+        defer close_runtime_state(move state)
+
+        provide {
+            http.Client.Stub(.empty()),
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+            CollectiveExchangeWithState(state),
+        } {
+            let srv = http.TestServer.new()?
+
+            // 2. GET /federation/v1/identity + Cache-Control: no-store + CORS Expose-Headers
+            let r_id = srv.get("/federation/v1/identity")
+            assert r_id.status == 200
+            assert (r_id.header("Cache-Control") ?? "") == "no-store"
+            assert (r_id.header("Access-Control-Expose-Headers") ?? "").contains(collective.core.FED_HDR_PEER)
+            let id_dto = r_id.json<collective.core.FederationIdentityResponse>()?
+            assert id_dto.slug == "hub-beta"
+            assert id_dto.protocol_version == "1"
+            assert collective.core.is_valid_ed25519_hex(id_dto.public_key_hex)
+
+            // Setup admin + non-admin member
+            let admin = srv.post_json("/api/v1/auth/setup", collective.core.SetupRequest {
+                username: "admin",
+                password: "admin-password-1",
+            }).json<collective.core.AuthResponse>()?
+
+            let _ = srv.call(http.TestReq.post("/api/v1/users").bearer(admin.token).json(collective.core.AdminCreateUserRequest {
+                username: "member",
+                password: "member-password-1",
+                role: "member",
+            }))
+            let member = srv.post_json("/api/v1/auth/login", collective.core.LoginRequest {
+                username: "member",
+                password: "member-password-1",
+            }).json<collective.core.AuthResponse>()?
+
+            // 3. R_FED_PEERS_UPDATE validates body.endpoint_url against SSRF & self-loopback
+            let peer_out = srv.call(http.TestReq.post("/api/v1/federation/peers").bearer(admin.token).json(collective.core.CreateFederationPeerRequest {
+                name: "Gamma Hub",
+                slug: "gamma-hub",
+                endpoint_url: "https://gamma.collective.example",
+            })).json<collective.core.FederationPeer>()?
+            assert srv.call(http.TestReq.patch("/api/v1/federation/peers/${peer_out.id}").bearer(admin.token).body_json(r#"{"endpoint_url":"http://169.254.169.254/latest"}"#)).status == 400
+            assert srv.call(http.TestReq.patch("/api/v1/federation/peers/${peer_out.id}").bearer(admin.token).body_json(r#"{"endpoint_url":"http://127.0.0.1:8080"}"#)).status == 400
+            assert srv.call(http.TestReq.patch("/api/v1/federation/peers/${peer_out.id}").bearer(admin.token).body_json(r#"{"endpoint_url":"https://gamma2.collective.example"}"#)).status == 200
+
+            // 4. Sync RBAC (403), missing peer (404), and graceful 200 FederationSyncResult on HTTP 500 / bad ACK / key mismatch
+            assert srv.call(http.TestReq.post("/api/v1/federation/peers/${peer_out.id}/sync").bearer(member.token)).status == 403
+            assert srv.call(http.TestReq.post("/api/v1/federation/peers/peer_missing/sync").bearer(admin.token)).status == 404
+
+            http.ClientStubCtrl.on_post("/federation/v1/handshake", 500, r#"{"error":"boom"}"#)
+            let r_sync_500 = srv.call(http.TestReq.post("/api/v1/federation/peers/${peer_out.id}/sync").bearer(admin.token))
+            assert r_sync_500.status == 200
+            let sync_500 = r_sync_500.json<collective.core.FederationSyncResult>()?
+            assert !sync_500.handshake_verified
+            assert sync_500.models_synced == 0
+            assert !sync_500.error.is_empty()
+            assert sync_500.peer.last_error == sync_500.error
+
+            // Pin a key on peer_out and verify remote key mismatch returns 200 error WITHOUT overwriting pinned key
+            let kp_pinned = collective.core.generate_ed25519_keypair()?
+            let kp_rogue = collective.core.generate_ed25519_keypair()?
+            assert srv.call(http.TestReq.patch("/api/v1/federation/peers/${peer_out.id}").bearer(admin.token).json(collective.core.UpdateFederationPeerRequest {
+                public_key_hex: kp_pinned.1.clone(),
+                status: "active",
+            })).status == 200
+
+            let now_s = collective.core.now_epoch_s()
+            let fake_hs_resp = collective.core.FederationHandshakeResponse {
+                instance_id: "inst_rogue",
+                name: "Gamma Rogue",
+                slug: "gamma-hub",
+                public_url: "https://gamma2.collective.example",
+                public_key_hex: kp_rogue.1.clone(),
+                status: "active",
+                accepted: true,
+                share_inference: true,
+                share_compute: false,
+                max_inbound_concurrency: 4,
+                max_outbound_concurrency: 4,
+                timestamp_s: now_s,
+                response_signature_hex: std.text.repeat("a", 128u64),
+            }
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/federation/v1/handshake", 200, std.json.encode(fake_hs_resp))
+            let sync_mismatch = srv.call(http.TestReq.post("/api/v1/federation/peers/${peer_out.id}/sync").bearer(admin.token)).json<collective.core.FederationSyncResult>()?
+            assert !sync_mismatch.handshake_verified
+            assert sync_mismatch.error.contains("mismatch")
+            assert sync_mismatch.peer.public_key_hex == kp_pinned.1
+
+            // 5. Inbound handshake validation: skew, replay, key mismatch (409), suspended (403)
+            let kp_alpha = collective.core.generate_ed25519_keypair()?
+            let hs_alpha = collective.core.FederationHandshakeRequest {
+                instance_id: "inst_alpha",
+                name: "Hub Alpha",
+                slug: "hub-alpha",
+                public_url: "https://alpha.collective.example",
+                public_key_hex: kp_alpha.1.clone(),
+            }
+            let hs_alpha_json = std.json.encode(hs_alpha)
+
+            // Expired timestamp (> 300s skew) -> 401
+            assert srv.call(make_signed_test_req(
+                "POST", "/federation/v1/handshake", hs_alpha_json,
+                "hub-alpha", kp_alpha.1, kp_alpha.0, now_s - 600, "n_skew", "1",
+            )).status == 401
+
+            // Valid TOFU inbound handshake -> 202 pending with valid signed ACK
+            let r_hs_ok = srv.call(make_signed_test_req(
+                "POST", "/federation/v1/handshake", hs_alpha_json,
+                "hub-alpha", kp_alpha.1, kp_alpha.0, now_s, "n_hs_1", "1",
+            ))
+            assert r_hs_ok.status == 202
+            let hs_ack = r_hs_ok.json<collective.core.FederationHandshakeResponse>()?
+            assert !hs_ack.accepted && hs_ack.status == "pending"
+            let expected_ack = collective.core.federation_handshake_ack_payload("n_hs_1", id_dto.slug, id_dto.public_key_hex, hs_ack.timestamp_s)
+            assert collective.core.ed25519_verify_hex(id_dto.public_key_hex, expected_ack, hs_ack.response_signature_hex)
+
+            // Replay exact same signed handshake -> 401
+            assert srv.call(make_signed_test_req(
+                "POST", "/federation/v1/handshake", hs_alpha_json,
+                "hub-alpha", kp_alpha.1, kp_alpha.0, now_s, "n_hs_1", "1",
+            )).status == 401
+
+            // Key mismatch handshake for same slug "hub-alpha" -> 409 Conflict
+            let hs_rogue = collective.core.FederationHandshakeRequest {
+                instance_id: "inst_rogue2",
+                name: "Rogue Alpha",
+                slug: "hub-alpha",
+                public_url: "https://rogue.collective.example",
+                public_key_hex: kp_rogue.1.clone(),
+            }
+            assert srv.call(make_signed_test_req(
+                "POST", "/federation/v1/handshake", std.json.encode(hs_rogue),
+                "hub-alpha", kp_rogue.1, kp_rogue.0, now_s, "n_hs_rogue", "1",
+            )).status == 409
+
+            // Pending peer cannot fetch /federation/v1/catalog -> 403
+            assert srv.call(make_signed_test_req(
+                "GET", "/federation/v1/catalog", "",
+                "hub-alpha", kp_alpha.1, kp_alpha.0, now_s, "n_cat_pending", "1",
+            )).status == 403
+
+            // Find hub-alpha peer id, test suspended -> 403 on handshake, then activate -> 200 on catalog
+            let peers_list = srv.call(http.TestReq.get("/api/v1/federation/peers").bearer(admin.token)).json<Vec<collective.core.FederationPeer>>()?
+            let alpha_peer_id: str = ""
+            for i in 0u64..peers_list.len() {
+                if peers_list[i].slug == "hub-alpha" {
+                    alpha_peer_id = peers_list[i].id.clone()
+                }
+            }
+            assert !alpha_peer_id.is_empty()
+
+            assert srv.call(http.TestReq.patch("/api/v1/federation/peers/$alpha_peer_id").bearer(admin.token).body_json(r#"{"status":"suspended"}"#)).status == 200
+            assert srv.call(make_signed_test_req(
+                "POST", "/federation/v1/handshake", hs_alpha_json,
+                "hub-alpha", kp_alpha.1, kp_alpha.0, now_s, "n_hs_susp", "1",
+            )).status == 403
+
+            assert srv.call(http.TestReq.patch("/api/v1/federation/peers/$alpha_peer_id").bearer(admin.token).body_json(r#"{"status":"active"}"#)).status == 200
+            assert srv.call(make_signed_test_req(
+                "GET", "/federation/v1/catalog", "",
+                "hub-alpha", kp_alpha.1, kp_alpha.0, now_s, "n_cat_ok", "1",
+            )).status == 200
+
+            // Replay of exact same GET /federation/v1/catalog -> 401
+            assert srv.call(make_signed_test_req(
+                "GET", "/federation/v1/catalog", "",
+                "hub-alpha", kp_alpha.1, kp_alpha.0, now_s, "n_cat_ok", "1",
+            )).status == 401
+
+            // Tampered body on POST /federation/v1/chat/completions -> 401
+            let signed_body = r#"{"model":"qwen-32b","messages":[{"role":"user","content":"hi"}]}"#
+            let tampered_body = r#"{"model":"qwen-32b","messages":[{"role":"user","content":"pwned"}]}"#
+            let good_canonical = collective.core.federation_canonical_payload(
+                "POST", "/federation/v1/chat/completions", now_s, "n_tamper", "hub-alpha", signed_body,
+            )
+            let good_sig = match collective.core.ed25519_sign_hex(kp_alpha.0, good_canonical) {
+                .Ok(s) => s,
+                .Err(_) => "",
+            }
+            let r_tampered = srv.call(
+                http.TestReq.post("/federation/v1/chat/completions")
+                    .body_json(tampered_body)
+                    .header(collective.core.FED_HDR_SLUG, "hub-alpha")
+                    .header(collective.core.FED_HDR_PUB, kp_alpha.1)
+                    .header(collective.core.FED_HDR_TIMESTAMP, "$now_s")
+                    .header(collective.core.FED_HDR_NONCE, "n_tamper")
+                    .header(collective.core.FED_HDR_SIGNATURE, good_sig)
+                    .header(collective.core.FED_HDR_HOPS, "1"),
+            )
+            assert r_tampered.status == 401
+
+            // Wrong key signature -> 401
+            assert srv.call(make_signed_test_req(
+                "POST", "/federation/v1/chat/completions", signed_body,
+                "hub-alpha", kp_alpha.1, kp_rogue.0, now_s, "n_wrong_key", "1",
+            )).status == 401
+
+            // X-Collective-Fed-Hops: 2 -> 400 federation_hop_limit
+            assert srv.call(make_signed_test_req(
+                "POST", "/federation/v1/chat/completions", signed_body,
+                "hub-alpha", kp_alpha.1, kp_alpha.0, now_s, "n_hops_2", "2",
+            )).status == 400
+        }
+    }
+}
+
+priv layer MockFedOpenAiExchange: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/v1/chat/completions", 1u32)?
+        b.add(http.Method.Post, "/v1/completions", 2u32)?
+        b.add(http.Method.Post, "/v1/embeddings", 3u32)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let raw = req.body_bytes()
+        let parsed = match (try parse_openai_request(raw)) {
+            .Ok(p) => p,
+            .Err(_) => return .Reply(http.Response.error_json(400, "bad_json", "invalid json")),
+        }
+
+        if meta.route_id == 3u32 {
+            let emb_json = "{\"object\":\"list\",\"model\":${std.json.encode(parsed.model)},\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[0.25,0.75]}],\"usage\":{\"prompt_tokens\":5,\"total_tokens\":5}}"
+            return .Reply(http.Response.text(200u16, move emb_json).with_content_type("application/json"))
+        }
+
+        if parsed.stream {
+            let sse = "data: {\"id\":\"chatcmpl-fed-sse\",\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(parsed.model)},\"choices\":[{\"index\":0,\"delta\":{\"content\":\"solidarity \"}}]}\n\ndata: {\"id\":\"chatcmpl-fed-sse\",\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(parsed.model)},\"choices\":[{\"index\":0,\"delta\":{\"content\":\"forever\"}}]}\n\ndata: {\"id\":\"chatcmpl-fed-sse\",\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(parsed.model)},\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n\ndata: [DONE]\n\n"
+            return .Reply(http.Response.text(200u16, move sse).with_content_type("text/event-stream; charset=utf-8"))
+        }
+
+        let json_body = "{\"id\":\"chatcmpl-fed-json\",\"object\":\"chat.completion\",\"model\":${std.json.encode(parsed.model)},\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hello from hub-b\"}}],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":9}}"
+        .Reply(http.Response.text(200u16, move json_body).with_content_type("application/json"))
+    }
+}
+
+priv struct TwoHubPorts {
+    port_a: u16
+    port_b: u16
+    port_mock: u16
+}
+
+priv fn run_two_hub_live_federation_scenario(
+    ports: TwoHubPorts,
+    state_a: Shared<Mutex<RuntimeState>>,
+    state_b: Shared<Mutex<RuntimeState>>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    let base_a = "http://127.0.0.1:${ports.port_a}"
+    let base_b = "http://127.0.0.1:${ports.port_b}"
+    let base_mock = "http://127.0.0.1:${ports.port_mock}"
+
+    let res: Result<bool, http.ClientError> = try {
+        // 1. GET /federation/v1/identity on both Hub A and Hub B
+        let r_id_a = http.Client.execute(http.ClientRequest.get("$base_a/federation/v1/identity"))?
+        let r_id_b = http.Client.execute(http.ClientRequest.get("$base_b/federation/v1/identity"))?
+        if r_id_a.status != 200u16 || r_id_b.status != 200u16 { return false }
+        let id_a = match (try std.json.decode_bytes<collective.core.FederationIdentityResponse>(r_id_a.bytes())) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        let id_b = match (try std.json.decode_bytes<collective.core.FederationIdentityResponse>(r_id_b.bytes())) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if id_a.protocol_version != "1" || id_b.protocol_version != "1" { return false }
+        if !collective.core.is_valid_ed25519_hex(id_a.public_key_hex) { return false }
+        if !collective.core.is_valid_ed25519_hex(id_b.public_key_hex) { return false }
+        if id_a.slug != "hub-a" || id_b.slug != "hub-b" { return false }
+
+        // Setup admins on Hub A and Hub B
+        let r_adm_a = http.Client.execute(
+            http.ClientRequest.post("$base_a/api/v1/auth/setup")
+                .with_json(collective.core.SetupRequest { username: "admin_a", password: "admin-a-password-1" }),
+        )?
+        let adm_a = match (try std.json.decode_bytes<collective.core.AuthResponse>(r_adm_a.bytes())) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+
+        let r_adm_b = http.Client.execute(
+            http.ClientRequest.post("$base_b/api/v1/auth/setup")
+                .with_json(collective.core.SetupRequest { username: "admin_b", password: "admin-b-password-1" }),
+        )?
+        let adm_b = match (try std.json.decode_bytes<collective.core.AuthResponse>(r_adm_b.bytes())) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+
+        // Configure Hub B nodes:
+        // - shared node ("collective" visibility) serving "qwen-shared-72b" + "bge-shared-embed"
+        // - private node ("private" visibility) serving "secret-private-70b" (MUST NEVER leak!)
+        // - manual federated node ("federated" mode) serving "transitive-3hop-model" (MUST NEVER re-advertise!)
+        let r_nb_shared = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base_b/api/v1/nodes")
+                .with_json(collective.core.CreateNodeRequest {
+                    name: "b-shared-rig",
+                    connection_mode: "direct",
+                    endpoint_url: base_mock.clone(),
+                    backend_type: "vllm",
+                    visibility: "collective",
+                    max_concurrency: 4,
+                    priority: 100,
+                }),
+            adm_b.token,
+        ))?
+        let nb_shared = match (try std.json.decode_bytes<collective.core.NodeCreated>(r_nb_shared.bytes())) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        let _ = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base_b/api/v1/nodes/${nb_shared.node.id}/models")
+                .with_json(collective.core.UpsertModelRequest {
+                    upstream_model_id: "up-qwen-72b",
+                    public_model_id: "qwen-shared-72b",
+                    max_concurrency: 4,
+                    context_length: 65536,
+                    supports_vision: true,
+                    supports_reasoning: true,
+                }),
+            adm_b.token,
+        ))?
+        let _ = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base_b/api/v1/nodes/${nb_shared.node.id}/models")
+                .with_json(collective.core.UpsertModelRequest {
+                    upstream_model_id: "up-bge-m3",
+                    public_model_id: "bge-shared-embed",
+                    max_concurrency: 4,
+                    context_length: 8192,
+                    supports_streaming: false,
+                    supports_tools: false,
+                    supports_completions: false,
+                    supports_embeddings: true,
+                }),
+            adm_b.token,
+        ))?
+
+        let r_nb_priv = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base_b/api/v1/nodes")
+                .with_json(collective.core.CreateNodeRequest {
+                    name: "b-private-rig",
+                    connection_mode: "direct",
+                    endpoint_url: base_mock.clone(),
+                    backend_type: "vllm",
+                    visibility: "private",
+                    max_concurrency: 4,
+                }),
+            adm_b.token,
+        ))?
+        let nb_priv = match (try std.json.decode_bytes<collective.core.NodeCreated>(r_nb_priv.bytes())) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        let _ = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base_b/api/v1/nodes/${nb_priv.node.id}/models")
+                .with_json(collective.core.UpsertModelRequest {
+                    upstream_model_id: "up-secret-70b",
+                    public_model_id: "secret-private-70b",
+                    max_concurrency: 4,
+                }),
+            adm_b.token,
+        ))?
+
+        let r_nb_fed = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base_b/api/v1/nodes")
+                .with_json(collective.core.CreateNodeRequest {
+                    name: "b-downstream-fed",
+                    connection_mode: "federated",
+                    endpoint_url: base_mock,
+                    visibility: "federated",
+                }),
+            adm_b.token,
+        ))?
+        let nb_fed = match (try std.json.decode_bytes<collective.core.NodeCreated>(r_nb_fed.bytes())) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        let _ = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base_b/api/v1/nodes/${nb_fed.node.id}/models")
+                .with_json(collective.core.UpsertModelRequest {
+                    upstream_model_id: "transitive-3hop-model",
+                    public_model_id: "transitive-3hop-model",
+                }),
+            adm_b.token,
+        ))?
+
+        // 2. TOFU handshake: Hub A registers Hub B with empty pubkey, then syncs -> Hub B creates pending peer (202), Hub A pins Hub B's pubkey!
+        let r_create_pb = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base_a/api/v1/federation/peers")
+                .with_json(collective.core.CreateFederationPeerRequest {
+                    name: "Hub B Collective",
+                    slug: "hub-b",
+                    endpoint_url: "$base_b/",
+                    public_key_hex: "",
+                    direction: "mutual",
+                    share_inference: true,
+                    max_inbound_concurrency: 4,
+                    max_outbound_concurrency: 4,
+                }),
+            adm_a.token,
+        ))?
+        if r_create_pb.status != 201u16 { return false }
+        let pb_on_a = match (try std.json.decode_bytes<collective.core.FederationPeer>(r_create_pb.bytes())) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if pb_on_a.status != "pending" || !pb_on_a.public_key_hex.is_empty() { return false }
+
+        let r_sync1 = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base_a/api/v1/federation/peers/${pb_on_a.id}/sync"),
+            adm_a.token,
+        ))?
+        if r_sync1.status != 200u16 { return false }
+        let sync1 = match (try std.json.decode_bytes<collective.core.FederationSyncResult>(r_sync1.bytes())) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if !sync1.handshake_verified || sync1.remote_status != "pending" || sync1.models_synced != 0 || !sync1.error.is_empty() {
+            return false
+        }
+        if sync1.peer.public_key_hex != id_b.public_key_hex { return false }
+
+        // Verify Hub B recorded Hub A as pending with Hub A's pubkey
+        let r_b_peers = http.Client.execute(attach_bearer(
+            http.ClientRequest.get("$base_b/api/v1/federation/peers"),
+            adm_b.token,
+        ))?
+        let b_peers = match (try std.json.decode_bytes<Vec<collective.core.FederationPeer>>(r_b_peers.bytes())) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if b_peers.len() != 1u64 { return false }
+        let pa_on_b = b_peers[0].clone()
+        if pa_on_b.slug != "hub-a" || pa_on_b.status != "pending" || pa_on_b.public_key_hex != id_a.public_key_hex {
+            return false
+        }
+
+        // 3. Key mismatch handshake against Hub B for "hub-a" -> 409 Conflict
+        let rogue_kp = match (try collective.core.generate_ed25519_keypair()) {
+            .Ok(pair) => pair,
+            .Err(_) => return false,
+        }
+        let rogue_info = collective.core.InstanceInfo {
+            instance_id: "inst_rogue",
+            name: "Rogue Hub A",
+            slug: "hub-a",
+            public_url: base_a.clone(),
+            ed25519_pub_hex: rogue_kp.1.clone(),
+            org: "Outcrop Labs",
+            version: collective.core.VERSION,
+            setup_required: false,
+        }
+        let rogue_hs_body = std.json.encode(collective.core.FederationHandshakeRequest {
+            instance_id: "inst_rogue",
+            name: "Rogue Hub A",
+            slug: "hub-a",
+            public_url: base_a.clone(),
+            public_key_hex: rogue_kp.1.clone(),
+        })
+        let now_live = collective.core.now_epoch_s()
+        let rogue_hs_req = match build_signed_federation_request(
+            "POST", base_b, "/federation/v1/handshake", rogue_hs_body,
+            rogue_info.clone(), rogue_kp.0, now_live, "live_rogue_hs_1",
+            http.ClientTimeout.default(), 1024 * 1024u64,
+        ) {
+            .Ok(r) => move r,
+            .Err(_) => return false,
+        }
+        if http.Client.execute(rogue_hs_req)?.status != 409u16 { return false }
+
+        // 4. Hub B activates Hub A & Hub A activates Hub B -> Hub A syncs again -> pulls shared models, excludes private & 3-hop models!
+        let r_act_b = http.Client.execute(attach_bearer(
+            http.ClientRequest.patch("$base_b/api/v1/federation/peers/${pa_on_b.id}")
+                .with_json(collective.core.UpdateFederationPeerRequest { status: "active" }),
+            adm_b.token,
+        ))?
+        let r_act_a = http.Client.execute(attach_bearer(
+            http.ClientRequest.patch("$base_a/api/v1/federation/peers/${pb_on_a.id}")
+                .with_json(collective.core.UpdateFederationPeerRequest { status: "active" }),
+            adm_a.token,
+        ))?
+        if r_act_b.status != 200u16 || r_act_a.status != 200u16 { return false }
+
+        let r_sync2 = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base_a/api/v1/federation/peers/${pb_on_a.id}/sync"),
+            adm_a.token,
+        ))?
+        if r_sync2.status != 200u16 { return false }
+        let sync2 = match (try std.json.decode_bytes<collective.core.FederationSyncResult>(r_sync2.bytes())) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if !sync2.handshake_verified || sync2.remote_status != "active" || sync2.models_synced != 2 || !sync2.error.is_empty() {
+            return false
+        }
+        for i in 0u64..sync2.peer.models.len() {
+            let alias = sync2.peer.models[i].local_alias
+            if alias == "secret-private-70b" || alias == "transitive-3hop-model" {
+                return false
+            }
+        }
+
+        // Also exercise background sync helper directly against live Hub B
+        sync_active_federation_peers(state_a)
+
+        // Live replay, tampered body, and wrong key against active Hub B -> all rejected 401
+        let (info_a_db, seed_a_db) = Shared.with_mutex(state_a) { mut st =>
+            (try collective.core.get_instance_signing_key(mut st.db)).ok() ?? (rogue_info.clone(), "")
+        }
+        let replay_req1 = match build_signed_federation_request(
+            "GET", base_b, "/federation/v1/catalog", "",
+            info_a_db.clone(), seed_a_db, now_live, "live_replay_nonce_1",
+            http.ClientTimeout.default(), 1024 * 1024u64,
+        ) {
+            .Ok(r) => move r,
+            .Err(_) => return false,
+        }
+        let replay_req2 = match build_signed_federation_request(
+            "GET", base_b, "/federation/v1/catalog", "",
+            info_a_db.clone(), seed_a_db, now_live, "live_replay_nonce_1",
+            http.ClientTimeout.default(), 1024 * 1024u64,
+        ) {
+            .Ok(r) => move r,
+            .Err(_) => return false,
+        }
+        if http.Client.execute(replay_req1)?.status != 200u16 { return false }
+        if http.Client.execute(replay_req2)?.status != 401u16 { return false }
+
+        let wrong_key_req = match build_signed_federation_request(
+            "GET", base_b, "/federation/v1/catalog", "",
+            info_a_db.clone(), rogue_kp.0, now_live, "live_wrong_key_nonce",
+            http.ClientTimeout.default(), 1024 * 1024u64,
+        ) {
+            .Ok(r) => move r,
+            .Err(_) => return false,
+        }
+        if http.Client.execute(wrong_key_req)?.status != 401u16 { return false }
+
+        let orig_body = r#"{"model":"qwen-shared-72b","messages":[{"role":"user","content":"hi"}]}"#
+        let evil_body = r#"{"model":"qwen-shared-72b","messages":[{"role":"user","content":"tampered"}]}"#
+        let tamper_base = match build_signed_federation_request(
+            "POST", base_b, "/federation/v1/chat/completions", orig_body,
+            info_a_db.clone(), seed_a_db, now_live, "live_tamper_nonce",
+            http.ClientTimeout.default(), 1024 * 1024u64,
+        ) {
+            .Ok(r) => move r,
+            .Err(_) => return false,
+        }
+        let tamper_req = tamper_base.with_json_body(evil_body)
+        if http.Client.execute(tamper_req)?.status != 401u16 { return false }
+
+        // 5. Hub A GET /api/v1/catalog and GET /v1/models include Hub B's shared models!
+        let r_cat_a = http.Client.execute(attach_bearer(
+            http.ClientRequest.get("$base_a/api/v1/catalog"),
+            adm_a.token,
+        ))?
+        if r_cat_a.status != 200u16 { return false }
+        let cat_a = match (try std.json.decode_bytes<Vec<collective.core.CatalogModel>>(r_cat_a.bytes())) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        let found_cat_qwen = for i in 0u64..cat_a.len() {
+            if cat_a[i].id == "qwen-shared-72b" && cat_a[i].providers.len() == 1u64 && cat_a[i].providers[0] == "fed:hub-b" {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found_cat_qwen { return false }
+
+        // Mint two API keys on Hub A: one allowing federated routing, one with allow_federated: false
+        let r_k_fed = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base_a/api/v1/keys")
+                .with_json(collective.core.CreateApiKeyRequest {
+                    name: "fed-enabled-key",
+                    allow_federated: true,
+                }),
+            adm_a.token,
+        ))?
+        let k_fed = match (try std.json.decode_bytes<collective.core.ApiKeyCreated>(r_k_fed.bytes())) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+
+        let r_k_nofed = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base_a/api/v1/keys")
+                .with_json(collective.core.CreateApiKeyRequest {
+                    name: "local-only-key",
+                    allow_federated: false,
+                }),
+            adm_a.token,
+        ))?
+        let k_nofed = match (try std.json.decode_bytes<collective.core.ApiKeyCreated>(r_k_nofed.bytes())) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+
+        let r_mods_fed = http.Client.execute(attach_bearer(
+            http.ClientRequest.get("$base_a/v1/models"),
+            k_fed.secret_key,
+        ))?
+        let mods_fed = match (try std.json.decode_bytes<collective.core.OpenAiModelList>(r_mods_fed.bytes())) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if mods_fed.data.len() != 2u64 { return false }
+
+        let r_mods_nofed = http.Client.execute(attach_bearer(
+            http.ClientRequest.get("$base_a/v1/models"),
+            k_nofed.secret_key,
+        ))?
+        let mods_nofed = match (try std.json.decode_bytes<collective.core.OpenAiModelList>(r_mods_nofed.bytes())) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if mods_nofed.data.len() != 0u64 { return false }
+
+        // 6a. Non-streaming POST /v1/chat/completions on Hub A -> signed POST /federation/v1/chat/completions on Hub B -> 200 + usage + X-Collective-Node: fed:hub-b
+        let r_chat_json = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base_a/v1/chat/completions")
+                .with_json_body(r#"{"model":"qwen-shared-72b","stream":false,"messages":[{"role":"user","content":"hello"}]}"#),
+            k_fed.secret_key,
+        ))?
+        if r_chat_json.status != 200u16 { return false }
+        if (r_chat_json.header("X-Collective-Node") ?? "") != "fed:hub-b" { return false }
+        if (r_chat_json.header(collective.core.FED_HDR_PEER) ?? "") != "hub-b" { return false }
+        let chat_json_txt = std.text.from_utf8_lossy(r_chat_json.bytes())
+        if !chat_json_txt.contains("hello from hub-b") || !chat_json_txt.contains("up-qwen-72b") { return false }
+
+        // Non-streaming POST /v1/embeddings on Hub A -> signed POST /federation/v1/embeddings on Hub B -> 200
+        let r_emb = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base_a/v1/embeddings")
+                .with_json_body(r#"{"model":"bge-shared-embed","input":"embed me"}"#),
+            k_fed.secret_key,
+        ))?
+        if r_emb.status != 200u16 || (r_emb.header("X-Collective-Node") ?? "") != "fed:hub-b" { return false }
+
+        // 6b. Streaming (stream: true) POST /v1/chat/completions on Hub A via PipeLane.Live -> Hub B via PipeLane.Live -> Mock OpenAI SSE
+        let stream_req = attach_bearer(
+            http.ClientRequest.post("$base_a/v1/chat/completions")
+                .with_json_body(r#"{"model":"qwen-shared-72b","stream":true,"messages":[{"role":"user","content":"stream please"}]}"#)
+                .with_timeout(http.ClientTimeout.streaming()),
+            k_fed.secret_key,
+        )
+        let opened = http.Client.open(stream_req)?
+        let (st_sse, hdrs_sse, body_sse) = http.OpenedResponse.into_parts(move opened)
+        let sse_buf = std.bytes.Bytes.new()
+        {
+            defer http.Client.close_body_quiet(move body_sse)
+            loop {
+                let chunk = http.Client.read_body(mut body_sse, 4096u64)?
+                if !chunk.data.is_empty() {
+                    sse_buf.push_bytes(chunk.data.view_of())
+                }
+                if chunk.done { break }
+            }
+        }
+        if st_sse != 200u16 { return false }
+        if (hdrs_sse.get("X-Collective-Node") ?? "") != "fed:hub-b" { return false }
+        if (hdrs_sse.get(collective.core.FED_HDR_PEER) ?? "") != "hub-b" { return false }
+        let sse_text = sse_buf.to_str() ?? ""
+        if !sse_text.contains("solidarity ") || !sse_text.contains("forever") || !sse_text.contains("data: [DONE]") {
+            return false
+        }
+
+        // Wait briefly for on_close to flush streaming usage log on Hub A, then verify total tokens = (13+9) + (5+0) + (11+7) = 45!
+        let found_sse_usage: bool = false
+        for _ in 0u64..40u64 {
+            let r_logs = http.Client.execute(attach_bearer(
+                http.ClientRequest.get("$base_a/api/v1/usage"),
+                adm_a.token,
+            ))?
+            if (try std.json.decode_bytes<Vec<collective.core.UsageLog>>(r_logs.bytes())) is .Ok(logs) {
+                for li in 0u64..logs.len() {
+                    if logs[li].streamed && logs[li].prompt_tokens == 11 && logs[li].completion_tokens == 7 {
+                        found_sse_usage = true
+                        break
+                    }
+                }
+            }
+            if found_sse_usage { break }
+            std.time.sleep(std.time.millis(10))
+        }
+        if !found_sse_usage { return false }
+
+        // 7. Hub A API key with allow_federated: false cannot use Hub B's model (503)
+        let r_blocked_fed = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base_a/v1/chat/completions")
+                .with_json_body(r#"{"model":"qwen-shared-72b","messages":[{"role":"user","content":"no fed"}]}"#),
+            k_nofed.secret_key,
+        ))?
+        if r_blocked_fed.status != 503u16 && r_blocked_fed.status != 403u16 { return false }
+
+        // Private model on Hub B is strictly invisible / 404 even to authenticated federated requests
+        let priv_probe_req = match build_signed_federation_request(
+            "POST", base_b, "/federation/v1/chat/completions",
+            r#"{"model":"secret-private-70b","messages":[{"role":"user","content":"peek"}]}"#,
+            info_a_db.clone(), seed_a_db, collective.core.now_epoch_s(), "live_priv_probe_1",
+            http.ClientTimeout.default(), 1024 * 1024u64,
+        ) {
+            .Ok(r) => move r,
+            .Err(_) => return false,
+        }
+        if http.Client.execute(priv_probe_req)?.status != 404u16 { return false }
+
+        // 8a. Hub B rejects X-Collective-Fed-Hops: 2 with 400
+        let hops2_base = match build_signed_federation_request(
+            "POST", base_b, "/federation/v1/chat/completions", orig_body,
+            info_a_db.clone(), seed_a_db, collective.core.now_epoch_s(), "live_hops2_nonce",
+            http.ClientTimeout.default(), 1024 * 1024u64,
+        ) {
+            .Ok(r) => move r,
+            .Err(_) => return false,
+        }
+        let hops2_req = match (try hops2_base.with_header(collective.core.FED_HDR_HOPS, "2")) {
+            .Ok(r) => move r,
+            .Err(_) => return false,
+        }
+        if http.Client.execute(hops2_req)?.status != 400u16 { return false }
+
+        // 8b. Hub B enforces max_inbound_concurrency (429 when inbound slots saturated, 200 once released)
+        let r_cap1 = http.Client.execute(attach_bearer(
+            http.ClientRequest.patch("$base_b/api/v1/federation/peers/${pa_on_b.id}")
+                .with_json(collective.core.UpdateFederationPeerRequest { max_inbound_concurrency: 1 }),
+            adm_b.token,
+        ))?
+        if r_cap1.status != 200u16 { return false }
+
+        let fed_slot_key = "fed_in:${pa_on_b.id}"
+        Shared.with_mutex(state_b) { mut st =>
+            let _ = st.slots.try_acquire("hold_node", 10, "hold_model", 10, fed_slot_key, 1)
+        }
+        let conc_req_blocked = match build_signed_federation_request(
+            "POST", base_b, "/federation/v1/chat/completions", orig_body,
+            info_a_db.clone(), seed_a_db, collective.core.now_epoch_s(), "live_conc_blocked",
+            http.ClientTimeout.default(), 1024 * 1024u64,
+        ) {
+            .Ok(r) => move r,
+            .Err(_) => return false,
+        }
+        let st_conc_blocked = http.Client.execute(conc_req_blocked)?.status
+        Shared.with_mutex(state_b) { mut st =>
+            st.slots.release("hold_node", "hold_model", fed_slot_key)
+        }
+        if st_conc_blocked != 429u16 { return false }
+
+        let conc_req_ok = match build_signed_federation_request(
+            "POST", base_b, "/federation/v1/chat/completions", orig_body,
+            info_a_db, seed_a_db, collective.core.now_epoch_s(), "live_conc_ok",
+            http.ClientTimeout.default(), 1024 * 1024u64,
+        ) {
+            .Ok(r) => move r,
+            .Err(_) => return false,
+        }
+        if http.Client.execute(conc_req_ok)?.status != 200u16 { return false }
+
+        true
+    }
+    res.ok() ?? false
+}
+
+test "v0.2.2 live two-hub federation integration: TOFU handshake, catalog sync, private isolation, signed JSON & SSE streaming, allow_federated ACL, hop limit, and inbound concurrency" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+        http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        http.SseHub.None,
+    } {
+        let max_w = http.WorkerPool.max_workers()
+        if max_w < 2u64 { return }
+        let workers_per_hub = if max_w >= 4u64 { 2u64 } else { 1u64 }
+
+        let state_a = open_runtime_state(ServerLaunchConfig {
+            db_path: ":memory:",
+            instance_name: "Collective Hub A",
+            instance_slug: "hub-a",
+            allow_private_nodes: true,
+            upstream_timeout_ms: 10_000,
+            federation_sync_interval_s: 0,
+            federation_stale_seconds: 300,
+        })?
+        defer close_runtime_state(move state_a)
+
+        let state_b = open_runtime_state(ServerLaunchConfig {
+            db_path: ":memory:",
+            instance_name: "Collective Hub B",
+            instance_slug: "hub-b",
+            allow_private_nodes: true,
+            upstream_timeout_ms: 10_000,
+            federation_sync_interval_s: 0,
+            federation_stale_seconds: 300,
+        })?
+        defer close_runtime_state(move state_b)
+
+        let pool_a = http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 16u64, retry_after_secs: .Some(1u64) },
+            workers: workers_per_hub,
+            max_response_bytes: 4 * 1024 * 1024u64,
+        })?
+        defer pool_a.release()
+
+        let pool_b = http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 16u64, retry_after_secs: .Some(1u64) },
+            workers: workers_per_hub,
+            max_response_bytes: 4 * 1024 * 1024u64,
+        })?
+        defer pool_b.release()
+
+        let mock_port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        defer mock_port_ch.close_drain(|move _: u16| {})
+        let mock_h_ch: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new<http.ServerHandle>(1u64)
+        defer mock_h_ch.close_drain(|move h: http.ServerHandle| { h.release() })
+
+        let hub_b_port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        defer hub_b_port_ch.close_drain(|move _: u16| {})
+        let hub_b_h_ch: std.sync.Channel<http.ServerHandle> = std.sync.Channel.new<http.ServerHandle>(1u64)
+        defer hub_b_h_ch.close_drain(|move h: http.ServerHandle| { h.release() })
+
+        scope {
+            let t_pool_a = fork {
+                provide { CollectiveWorkerHandler(state_a) } {
+                    pool_a.run()
+                }
+            }
+            defer pool_a.close()
+
+            let t_pool_b = fork {
+                provide { CollectiveWorkerHandler(state_b) } {
+                    pool_b.run()
+                }
+            }
+            defer pool_b.close()
+
+            let t_mock = fork {
+                let r: Option<()> = try {
+                    let (m_srv, m_h) = http.BoundServer.bind(http.ServerConfig {
+                        addr: http.LOOPBACK,
+                        port: 0u16,
+                        drain_ms: 200u64,
+                    })?
+                    defer m_h.release()
+                    let m_port = m_srv.port()
+                    let _ = mock_port_ch.try_send(m_port)
+                    match mock_h_ch.try_send(m_h.share()) {
+                        .Ok(_) => (),
+                        .Err(e) => match move e {
+                            .Full { item } | .Closed { item } => item.release(),
+                        },
+                    }
+                    provide {
+                        MockFedOpenAiExchange,
+                        http.Ticker.None,
+                        http.WorkerLane.None,
+                        http.PipeLane.None,
+                    } {
+                        m_srv.run()?
+                    }
+                }
+                r is .Some(())
+            }
+
+            let t_hub_b = fork {
+                let r: Option<()> = try {
+                    provide {
+                        CollectiveWorkerHandler(state_b),
+                        http.WorkerLane.FromPool(pool_b),
+                        http.PipeLane.Live(http.PipeConfig {
+                            client: http.ClientReactorConfig { allow_http: true, allow_private_ips: true },
+                            max_in_flight: 16u64,
+                        }),
+                        CollectiveTicker(state_b),
+                        CollectiveExchangeWithState(state_b),
+                    } {
+                        let (b_srv, b_h) = http.BoundServer.bind(http.ServerConfig {
+                            addr: http.LOOPBACK,
+                            port: 0u16,
+                            tick_ms: .Some(25u64),
+                            drain_ms: 200u64,
+                        })?
+                        defer b_h.release()
+                        let b_port = b_srv.port()
+                        Shared.with_mutex(state_b) { mut st =>
+                            st.listen_port = b_port
+                            let _ = try collective.core.update_instance(mut st.db, collective.core.UpdateInstanceRequest {
+                                public_url: "http://127.0.0.1:$b_port",
+                            })
+                        }
+                        let _ = hub_b_port_ch.try_send(b_port)
+                        match hub_b_h_ch.try_send(b_h.share()) {
+                            .Ok(_) => (),
+                            .Err(e) => match move e {
+                                .Full { item } | .Closed { item } => item.release(),
+                            },
+                        }
+                        b_srv.run()?
+                    }
+                }
+                r is .Some(())
+            }
+
+            let live_ok: bool = {
+                let inner: Result<bool, std.sys.IoError> = try {
+                    provide {
+                        CollectiveWorkerHandler(state_a),
+                        http.WorkerLane.FromPool(pool_a),
+                        http.PipeLane.Live(http.PipeConfig {
+                            client: http.ClientReactorConfig { allow_http: true, allow_private_ips: true },
+                            max_in_flight: 16u64,
+                        }),
+                        CollectiveTicker(state_a),
+                        CollectiveExchangeWithState(state_a),
+                    } {
+                        let (a_srv, a_h) = http.BoundServer.bind(http.ServerConfig {
+                            addr: http.LOOPBACK,
+                            port: 0u16,
+                            tick_ms: .Some(25u64),
+                            drain_ms: 200u64,
+                        })?
+                        defer a_h.release()
+                        let a_port = a_srv.port()
+                        Shared.with_mutex(state_a) { mut st =>
+                            st.listen_port = a_port
+                            let _ = try collective.core.update_instance(mut st.db, collective.core.UpdateInstanceRequest {
+                                public_url: "http://127.0.0.1:$a_port",
+                            })
+                        }
+                        let a_h_cli = a_h.share()
+                        defer a_h_cli.release()
+
+                        let (_, scenario_ok) = scope {
+                            let t_cli = fork {
+                                let m_port_opt = (try mock_port_ch.recv()).ok()
+                                let m_h_opt = (try mock_h_ch.recv()).ok()
+                                let b_port_opt = (try hub_b_port_ch.recv()).ok()
+                                let b_h_opt = (try hub_b_h_ch.recv()).ok()
+
+                                let ok = match (move m_h_opt, move b_h_opt) {
+                                    (.Some(m_h_cli), .Some(b_h_cli)) => {
+                                        defer {
+                                            m_h_cli.shutdown()
+                                            m_h_cli.release()
+                                        }
+                                        defer {
+                                            b_h_cli.shutdown()
+                                            b_h_cli.release()
+                                        }
+                                        let m_port = m_port_opt ?? 0u16
+                                        let b_port = b_port_opt ?? 0u16
+                                        if m_port > 0u16 && b_port > 0u16 {
+                                            run_two_hub_live_federation_scenario(
+                                                TwoHubPorts { port_a: a_port, port_b: b_port, port_mock: m_port },
+                                                state_a,
+                                                state_b,
+                                            )
+                                        } else {
+                                            false
+                                        }
+                                    },
+                                    (.Some(m_h_cli), .None) => {
+                                        m_h_cli.shutdown()
+                                        m_h_cli.release()
+                                        false
+                                    },
+                                    (.None, .Some(b_h_cli)) => {
+                                        b_h_cli.shutdown()
+                                        b_h_cli.release()
+                                        false
+                                    },
+                                    (.None, .None) => false,
+                                }
+                                a_h_cli.shutdown()
+                                ok
+                            }
+
+                            let a_ran: bool = {
+                                let r: Option<()> = try a_srv.run()
+                                r is .Some(())
+                            }
+                            let c_ok = std.tasks.Task.join_ok<bool>(move t_cli)
+                            (a_ran, c_ok)
+                        }
+                        scenario_ok
+                    }
+                }
+                inner.ok() ?? false
+            }
+
+            let _ = std.tasks.Task.join_ok<bool>(move t_hub_b)
+            let _ = std.tasks.Task.join_ok<bool>(move t_mock)
+            Shared.with_mutex(state_a) { mut st => { st.shutdown = true } }
+            Shared.with_mutex(state_b) { mut st => { st.shutdown = true } }
+            pool_a.close()
+            pool_b.close()
+            std.tasks.Task.join_ok<()>(move t_pool_a)
+            std.tasks.Task.join_ok<()>(move t_pool_b)
+
+            assert live_ok
+        }
+    }
+}

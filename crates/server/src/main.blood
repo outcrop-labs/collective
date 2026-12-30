@@ -143,6 +143,20 @@ pub fn apply_env_overrides(mut cfg: collective.core.FileConfig) needs { std.sys.
             }
         }
     }
+    if env_non_empty("COLLECTIVE_FEDERATION_SYNC_SECONDS") is .Some(v) {
+        if parse_env_i64(v) is .Some(secs) {
+            if secs >= 0 {
+                cfg.federation_sync_interval_s = secs
+            }
+        }
+    }
+    if env_non_empty("COLLECTIVE_FEDERATION_STALE_SECONDS") is .Some(v) {
+        if parse_env_i64(v) is .Some(secs) {
+            if secs >= 0 {
+                cfg.federation_stale_seconds = secs
+            }
+        }
+    }
 }
 
 priv fn load_file_config(toml_path: str) -> collective.core.FileConfig needs { std.sys.Fs } {
@@ -157,6 +171,33 @@ priv fn load_file_config(toml_path: str) -> collective.core.FileConfig needs { s
     match text_opt {
         .Some(text) => collective.core.parse_collective_toml(text),
         .None => collective.core.FileConfig {},
+    }
+}
+
+priv fn run_federation_sync_loop(
+    state: Shared<Mutex<RuntimeState>>,
+    interval_s: i64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, http.Client } {
+    if interval_s <= 0 {
+        return
+    }
+    let interval_ms = interval_s * 1000
+    let last_run_ms = collective.core.now_epoch_ms()
+    loop {
+        let stopping = Shared.with_mutex(state) { st => st.shutdown }
+        if stopping || std.tasks.scope_cancelled() {
+            return
+        }
+        let _ = try std.tasks.sleep(std.time.millis(500))
+        let stopping_after = Shared.with_mutex(state) { st => st.shutdown }
+        if stopping_after || std.tasks.scope_cancelled() {
+            return
+        }
+        let now_ms = collective.core.now_epoch_ms()
+        if (now_ms - last_run_ms) >= interval_ms {
+            sync_active_federation_peers(state)
+            last_run_ms = collective.core.now_epoch_ms()
+        }
     }
 }
 
@@ -213,6 +254,8 @@ priv fn run_server() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
         allow_private_nodes,
         default_strategy: cfg.default_strategy.clone(),
         stale_node_seconds: cfg.stale_node_seconds,
+        federation_sync_interval_s: cfg.federation_sync_interval_s,
+        federation_stale_seconds: cfg.federation_stale_seconds,
     }
 
     let state = match (try open_runtime_state(launch_cfg)) {
@@ -269,6 +312,17 @@ priv fn run_server() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
         scope {
             let t_pool = fork { pool.run() }
             defer pool.close()
+            let sync_interval_s = cfg.federation_sync_interval_s
+            let t_fed_sync: Option<std.tasks.Task<(), std.tasks.NoError>> = if sync_interval_s > 0 {
+                .Some(fork { run_federation_sync_loop(state, sync_interval_s) })
+            } else {
+                .None
+            }
+            defer {
+                Shared.with_mutex(state) { mut st =>
+                    st.shutdown = true
+                }
+            }
 
             let exit_code: u8 = provide {
                 http.WorkerLane.FromPool(pool),
@@ -325,7 +379,14 @@ priv fn run_server() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
                 }
             }
 
+            Shared.with_mutex(state) { mut st =>
+                st.shutdown = true
+            }
             pool.close()
+            match move t_fed_sync {
+                .Some(tf) => std.tasks.Task.join_ok<()>(move tf),
+                .None => (),
+            }
             std.tasks.Task.join_ok<()>(move t_pool)
             exit_code
         }

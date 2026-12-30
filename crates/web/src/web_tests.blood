@@ -9,7 +9,7 @@ test "ui renders headerless toolbars, standard vs advanced disclosure, modals, a
     let _ = apply_response(mut s, UiApiResponse {
         tag: "instance",
         status: 200,
-        body: r#"{"instance_id":"i1","name":"Outcrop <West>","slug":"outcrop-west","public_url":"http://localhost:8787","ed25519_pub_hex":"deadbeef","org":"Outcrop Labs","version":"0.2.1","setup_required":true}"#,
+        body: r#"{"instance_id":"i1","name":"Outcrop <West>","slug":"outcrop-west","public_url":"http://localhost:8787","ed25519_pub_hex":"deadbeef","org":"Outcrop Labs","version":"0.3.0-alpha","setup_required":true}"#,
     })
     let auth_html = render_app(s)
     assert auth_html.contains("Initialize node")
@@ -244,7 +244,7 @@ test "settings show one personal section at a time even for administrators" {
             assert html.contains("Shift+A")
         } else {
             assert html.contains("About Collective")
-            assert html.contains("v0.2.1")
+            assert html.contains("v0.3.0-alpha")
             assert html.contains("class=\"about-credit muted\"")
             assert html.contains("MIT + NO CLAUDE (MITNC-1.0)")
             assert html.contains("SEIZE THE MEANS OF COMPUTE")
@@ -816,4 +816,126 @@ test "Navigation clears one-time values including on an Admin section change" {
     s.revealed_invite_code = "invite"
     let _ = apply_event(mut s, UiEvent { kind: "action", name: "admin_subtab", arg: "users" })
     assert s.revealed_invite_code.is_empty()
+}
+
+test "Federation shows hub identity, peer trust, model capabilities and permission-scoped actions" {
+    let s = UiState.new()
+    s.me = .Some(User { role: "admin" })
+    s.tab = "federation"
+    s.instance = InstanceInfo {
+        slug: "local-relay", public_url: "https://relay.example/",
+        ed25519_pub_hex: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+    }
+    let _ = apply_response(mut s, UiApiResponse {
+        tag: "peers", status: 200,
+        body: r#"[
+          {"id":"peer_a","name":"North | Forge","slug":"north","endpoint_url":"https://north.example","public_key_hex":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","status":"active","last_sync_at":3600,"max_inbound_concurrency":3,"models":[
+            {"local_alias":"north/<vision>","context_length":1048576,"available_slots":2,"supports_vision":true,"supports_reasoning":true},
+            {"local_alias":"north/embed","context_length":460800,"supports_embeddings":true,"supports_tools":false}
+          ]},
+          {"id":"peer_b","name":"East","direction":"inbound"},
+          {"id":"peer_c","name":"West","status":"suspended","direction":"outbound","last_error":"Peer <offline>"}
+        ]"#,
+    })
+    assert s.peers.len() == 3 && s.peers[1].models.is_empty() && s.peers[1].last_error.is_empty()
+    let html = render_app(s)
+    assert html.contains("COLLECTIVE") && !html.contains("Outcrop Labs")
+    assert !html.contains("Telemetry") && !html.contains("telemetry")
+    assert html.contains("local-relay") && html.contains("Link collective")
+    assert html.contains("data-arg=\"https://relay.example/federation/v1/identity\"")
+    assert html.contains("Copy Ed25519 public key") && html.contains(s.instance.ed25519_pub_hex)
+    assert html.contains("https://north.example") && html.contains("ed25519:0123456789abcdef")
+    assert html.contains("Unpinned · TOFU on sync") && html.contains("Never synced")
+    assert html.contains("Last sync 1970-01-01 01:00Z") && html.contains("Peer &lt;offline&gt;")
+    assert html.contains("mutual") && html.contains("inbound") && html.contains("outbound") && html.contains("3 / 8")
+    assert html.contains("2 models") && html.contains("north/&lt;vision&gt;")
+    assert html.contains("1M ctx") && html.contains("460K ctx") && html.contains("2 slots")
+    assert html.contains(">tools<") && html.contains(">reasoning<") && html.contains(">vision<") && html.contains(">embed<")
+    assert html.contains("led-ok") && html.contains("led-warn") && html.contains("led-err")
+    assert html.contains("Pause North") && html.contains("peer_a|suspended")
+    assert html.contains("Approve East") && html.contains("peer_b|active")
+    assert html.contains("Resume West") && html.contains("peer_c|active")
+    assert html.contains("data-action=\"sync_peer\" data-arg=\"peer_a\"")
+    assert html.contains("data-action=\"edit_peer\" data-arg=\"peer_b\"")
+    assert html.contains("delete_peer|peer_a|North | Forge")
+    s.advanced_mode = true
+    assert render_app(s).contains("ed25519:abcdef0123456789")
+    s.me = .Some(User { role: "member" })
+    let restricted = render_app(s)
+    assert restricted.contains("North | Forge") && !restricted.contains("Link collective")
+    assert !restricted.contains("sync_peer") && !restricted.contains("edit_peer")
+    assert !restricted.contains("set_peer_status") && !restricted.contains("delete_peer")
+}
+
+test "Federation sync updates the matching peer, refreshes models and clears busy state on failures" {
+    let s = UiState.new()
+    s.me = .Some(User { role: "admin" })
+    s.tab = "federation"
+    s.peers = [FederationPeer { id: "peer_a" }, FederationPeer { id: "peer/b" }]
+    let sync = UiEvent { kind: "action", name: "sync_peer", arg: "peer/b" }
+    let post = apply_event(mut s, sync)
+    assert post.len() == 1 && post[0].tag == "peer_synced" && post[0].method == "POST"
+    assert post[0].url == "/api/v1/federation/peers/peer%2Fb/sync"
+    assert s.syncing_peer_id == "peer/b" && render_app(s).contains("disabled aria-busy=\"true\"")
+    assert apply_event(mut s, sync).is_empty()
+    let refreshed = apply_response(mut s, UiApiResponse {
+        tag: "peer_synced", status: 200,
+        body: r#"{"peer":{"id":"peer/b","status":"active","models":[{"local_alias":"west/chat"}]},"handshake_verified":true,"models_synced":1,"remote_status":"active"}"#,
+    })
+    assert s.syncing_peer_id.is_empty() && s.toast_kind == "ok"
+    assert s.toast_msg.contains("Handshake verified") && s.toast_msg.contains("1 model synced")
+    assert s.peers[0].id == "peer_a" && s.peers[1].status == "active"
+    assert s.peers[1].models[0].context_length == 32768 && s.peers[1].models[0].supports_tools
+    assert refreshed[0].tag == "catalog" && refreshed[0].url == "/api/v1/catalog"
+    let _ = apply_event(mut s, sync)
+    let failed = apply_response(mut s, UiApiResponse {
+        tag: "peer_synced", status: 200,
+        body: r#"{"peer":{"id":"peer/b","last_error":"Key mismatch"},"error":"Key mismatch"}"#,
+    })
+    assert failed.len() == 1 && failed[0].kind == "toast_timer"
+    assert s.peers[1].last_error == "Key mismatch" && s.toast_msg == "Key mismatch"
+    assert s.syncing_peer_id.is_empty() && s.toast_kind == "err"
+    let _ = apply_event(mut s, sync)
+    let _ = apply_response(mut s, UiApiResponse { tag: "peer_synced", status: 502, body: r#"{"error":"No response"}"# })
+    assert s.syncing_peer_id.is_empty() && s.toast_kind == "err" && s.toast_msg == "No response"
+    let _ = apply_event(mut s, sync)
+    let _ = apply_response(mut s, UiApiResponse { tag: "peer_synced", status: 200, body: "invalid" })
+    assert s.syncing_peer_id.is_empty() && s.toast_kind == "err"
+}
+
+test "Federation edit uses existing settings and patches the selected peer" {
+    let s = UiState.new()
+    s.me = .Some(User { role: "admin" })
+    s.tab = "federation"
+    s.peers = [FederationPeer {
+        id: "peer/a", name: "North <Forge>", endpoint_url: "https://north.example",
+        direction: "inbound", share_compute: false, max_inbound_concurrency: 12,
+    }]
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "edit_peer", arg: "peer/a" })
+    assert s.modal == "edit_peer" && s.editing_peer_id == "peer/a"
+    let form = render_app(s)
+    assert form.contains("data-form=\"update_peer\"") && form.contains("value=\"https://north.example\"")
+    assert form.contains("value=\"inbound\" selected") && form.contains("value=\"12\"")
+    assert form.contains("name=\"share_inference\" value=\"1\" checked")
+    assert !form.contains("name=\"share_compute\" value=\"1\" checked")
+    let fields: Map<str, str> = Map.new()
+    fields.insert("endpoint_url", "https://new.example")
+    fields.insert("public_key_hex", "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+    fields.insert("direction", "outbound")
+    fields.insert("share_inference", "0")
+    fields.insert("share_compute", "1")
+    fields.insert("max_inbound_concurrency", "0")
+    fields.insert("max_outbound_concurrency", "4")
+    let patch = apply_event(mut s, UiEvent { kind: "submit", name: "update_peer", fields })
+    assert patch[0].method == "PATCH" && patch[0].url == "/api/v1/federation/peers/peer%2Fa"
+    let body = patch[0].body
+    assert body.contains("\"endpoint_url\":\"https://new.example\"") && body.contains("\"public_key_hex\":\"abcdef")
+    assert body.contains("\"direction\":\"outbound\"") && !body.contains("\"status\"")
+    assert body.contains("\"share_compute\":true") && body.contains("\"share_inference\":false")
+    assert body.contains("\"max_inbound_concurrency\":0") && body.contains("\"max_outbound_concurrency\":4")
+    let saved = apply_response(mut s, UiApiResponse { tag: patch[0].tag.clone(), status: 200, body: "{}" })
+    assert s.modal.is_empty() && s.editing_peer_id.is_empty()
+    assert saved[1].tag == "peers" && saved[1].url == "/api/v1/federation/peers"
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "open_modal", arg: "create_peer" })
+    assert render_app(s).contains("first verified handshake (TOFU)")
 }

@@ -349,6 +349,17 @@ priv struct PeerPayload {
 }
 
 @derive(std.Json)
+priv struct PeerUpdatePayload {
+    pub endpoint_url: str
+    pub public_key_hex: str
+    pub direction: str
+    pub share_inference: bool
+    pub share_compute: bool
+    pub max_inbound_concurrency: i64
+    pub max_outbound_concurrency: i64
+}
+
+@derive(std.Json)
 priv struct PeerStatusPayload {
     pub status: str
 }
@@ -596,6 +607,7 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
                 s.show_form_advanced = false
             }
         } else if ev.name == "close_modal" {
+            s.editing_peer_id = ""
             s.modal = ""
             s.modal_arg = ""
             s.show_form_advanced = false
@@ -690,6 +702,18 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
             cmds.push(fetch_cmd("user_sessions_revoked", "POST", "/api/v1/users/${path_segment(ev.arg)}/revoke-sessions"))
         } else if ev.name == "cancel_job" {
             cmds.push(fetch_cmd("mut_ok", "PATCH", "/api/v1/compute/jobs/${path_segment(ev.arg)}", std.json.encode(JobStatusPayload { status: "cancelled" })))
+        } else if ev.name == "sync_peer" {
+            // Responses share a single tag. Keep one sync in flight at a time.
+            if me_has_perm(s, "federation:manage") && s.syncing_peer_id.is_empty() && !ev.arg.is_empty() {
+                s.syncing_peer_id = ev.arg.clone()
+                cmds.push(fetch_cmd("peer_synced", "POST", "/api/v1/federation/peers/${path_segment(ev.arg)}/sync"))
+            }
+        } else if ev.name == "edit_peer" {
+            if me_has_perm(s, "federation:manage") && !ev.arg.is_empty() {
+                s.editing_peer_id = ev.arg.clone()
+                s.modal = "edit_peer"
+                s.modal_arg = ""
+            }
         } else if ev.name == "set_peer_status" {
             let parts = ev.arg.split("|")
             if parts.len() == 2 {
@@ -953,6 +977,19 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
                 max_outbound_concurrency: field_i64(ev.fields, "max_outbound_concurrency", 8),
             })
             cmds.push(fetch_cmd("mut_ok", "POST", "/api/v1/federation/peers", body))
+        } else if ev.name == "update_peer" {
+            if s.editing_peer_id.is_empty() || !me_has_perm(s, "federation:manage") { return cmds }
+            s.busy = true
+            let body = std.json.encode(PeerUpdatePayload {
+                endpoint_url: field_str(ev.fields, "endpoint_url").trim(),
+                public_key_hex: field_str(ev.fields, "public_key_hex").trim(),
+                direction: field_str(ev.fields, "direction"),
+                share_inference: field_bool(ev.fields, "share_inference", false),
+                share_compute: field_bool(ev.fields, "share_compute", false),
+                max_inbound_concurrency: field_i64(ev.fields, "max_inbound_concurrency", 8),
+                max_outbound_concurrency: field_i64(ev.fields, "max_outbound_concurrency", 8),
+            })
+            cmds.push(fetch_cmd("peer_updated", "PATCH", "/api/v1/federation/peers/${path_segment(s.editing_peer_id)}", body))
         } else if ev.name == "playground_send" {
             if s.pg_streaming {
                 return cmds
@@ -1001,6 +1038,7 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
 priv fn extract_err_msg(body: str, status: i64) -> str {
     let cur = std.json.Cursor.new(body)
     if (try cur.opt_str("message")) is .Ok(.Some(m)) { return m }
+    if (try cur.opt_str("error")) is .Ok(.Some(m)) && !m.is_empty() { return m }
     if (try cur.opt_field("error")) is .Ok(.Some(ec)) {
         if (try ec.opt_str("message")) is .Ok(.Some(m)) { return m }
     }
@@ -1009,7 +1047,11 @@ priv fn extract_err_msg(body: str, status: i64) -> str {
 
 pub fn apply_response(mut s: UiState, resp: UiApiResponse) -> Vec<UiCommand> {
     let cmds: Vec<UiCommand> = []
-    s.busy = false
+    if resp.tag == "peer_synced" {
+        s.syncing_peer_id = ""
+    } else {
+        s.busy = false
+    }
 
     if resp.status == 401 && resp.tag != "auth" {
         let err = std.json.Cursor.new(resp.body)
@@ -1091,6 +1133,35 @@ pub fn apply_response(mut s: UiState, resp: UiApiResponse) -> Vec<UiCommand> {
         if (try std.json.decode<Vec<TrainingJob>>(resp.body)) is .Ok(js) { s.jobs = js }
     } else if resp.tag == "peers" {
         if (try std.json.decode<Vec<FederationPeer>>(resp.body)) is .Ok(ps) { s.peers = ps }
+    } else if resp.tag == "peer_synced" {
+        if (try std.json.decode<FederationSyncResult>(resp.body)) is .Ok(result) {
+            for i in 0u64..s.peers.len() {
+                if s.peers[i].id == result.peer.id {
+                    s.peers[i] = result.peer.clone()
+                    break
+                }
+            }
+            if result.models_synced > 0 {
+                cmds.push(fetch_cmd("catalog", "GET", "/api/v1/catalog"))
+            }
+            if !result.error.is_empty() {
+                set_toast(mut s, mut cmds, "err", result.error)
+            } else if result.peer.id.is_empty() || !result.handshake_verified {
+                set_toast(mut s, mut cmds, "err", "Could not verify peer handshake")
+            } else {
+                let count = if result.models_synced == 1 { "1 model" } else { "${result.models_synced} models" }
+                set_toast(mut s, mut cmds, "ok", "Handshake verified · $count synced")
+            }
+        } else {
+            set_toast(mut s, mut cmds, "err", "Invalid peer sync response")
+        }
+    } else if resp.tag == "peer_updated" {
+        if s.modal == "edit_peer" {
+            s.modal = ""
+            s.editing_peer_id = ""
+        }
+        set_toast(mut s, mut cmds, "ok", "Peer settings saved")
+        cmds.push(fetch_cmd("peers", "GET", "/api/v1/federation/peers"))
     } else if resp.tag == "node_created" {
         if (try std.json.decode<NodeCreated>(resp.body)) is .Ok(nc) {
             s.modal = ""

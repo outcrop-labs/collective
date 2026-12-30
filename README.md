@@ -29,7 +29,7 @@
   - **Outbound Tunnel Agent**: Friends behind NAT run `collective-agent` with incremental SSE chunk streaming (preserving upstream HTTP status, `Content-Type`, and `stream_options.include_usage` token accounting), `--backend-key` / `COLLECTIVE_BACKEND_KEY` auth, multiple local backends in one process (repeatable `--backend` or comma-separated `COLLECTIVE_BACKEND` with automatic `/v1` normalization), and multi-vendor GPU discovery (`nvidia-smi` with UUID deduplication, float temperature, and `[N/A]` tolerance, plus AMD ROCm via `amd-smi` / `rocm-smi`).
 - **OpenAI-Compatible Data Plane (`/v1`) & Playground**: `GET /v1/models`, `POST /v1/chat/completions` (JSON + live SSE `stream: true`), `POST /v1/completions`, `POST /v1/embeddings` with endpoint capability routing, automatic failover, live slot enforcement, `X-Collective-Node` attribution, and token usage ledger. The built-in Playground renders model reasoning traces (`reasoning_content`) and provides a **Stop** button alongside `max_tokens`, `temperature`, and `reasoning_effort` controls.
 - **GPU Pool & Training Queue (Pillar 2 Foundation)**: Live fleet VRAM / utilization / thermal stats, compute pools, and training/finetuning job queue (`lora`, `qlora`, `full_finetune`, `eval`, `custom`).
-- **Collective-to-Collective Federation (Pillar 3 Foundation)**: Auto-generated Ed25519 instance identity keypair and allied collective peering registry with reciprocal inference/compute concurrency quotas.
+- **Collective-to-Collective Federation (Pillar 3)**: Auto-generated Ed25519 instance identity keypair with live signed `/federation/v1/*` peering (TOFU key-pinned handshakes, background & on-demand catalog sync), priority-50 virtual routing, and 1-hop cross-hub streaming inference under reciprocal concurrency quotas.
 
 ## Build & Run
 
@@ -100,6 +100,8 @@ Copy `collective.toml.example` to `collective.toml` (or point `COLLECTIVE_CONFIG
 | `COLLECTIVE_MAX_FALLBACKS` | `[routing].max_fallbacks` | `3` | Maximum failover attempts across candidate nodes/models |
 | `COLLECTIVE_UPSTREAM_TIMEOUT_MS` | `[routing].upstream_timeout_ms` | `120000` | Upstream inference request timeout (milliseconds) |
 | `COLLECTIVE_STALE_NODE_SECONDS` | `[routing].stale_node_seconds` | `60` | Seconds without a heartbeat before a tunnel node is marked offline |
+| `COLLECTIVE_FEDERATION_SYNC_SECONDS` | `[federation].sync_interval_seconds` | `30` | Background catalog sync interval in seconds for active federated peers |
+| `COLLECTIVE_FEDERATION_STALE_SECONDS` | `[federation].stale_seconds` | `300` | Seconds before a federated peer's cached catalog is treated as stale and excluded from routing |
 
 ### SQLite Snapshot Backups
 

@@ -17,6 +17,8 @@ pub struct ServerLaunchConfig {
     pub allow_private_nodes: bool = true
     pub default_strategy: str = "balanced"
     pub stale_node_seconds: i64 = 60
+    pub federation_sync_interval_s: i64 = 30
+    pub federation_stale_seconds: i64 = 300
 }
 
 pub struct RuntimeState {
@@ -37,6 +39,10 @@ pub struct RuntimeState {
     pub default_strategy: str
     pub stale_node_seconds: i64
     pub last_reap_ms: i64
+    pub federation_sync_interval_s: i64 = 30
+    pub federation_stale_seconds: i64 = 300
+    pub fed_nonces: collective.core.FederationNonceCache
+    pub shutdown: bool = false
 }
 
 pub fn close_runtime_state(move s: Shared<Mutex<RuntimeState>>) needs { std.sys.Fs } {
@@ -94,6 +100,10 @@ pub fn open_runtime_state(cfg: ServerLaunchConfig) -> Shared<Mutex<RuntimeState>
         default_strategy: def_strat,
         stale_node_seconds: if cfg.stale_node_seconds >= 0 { cfg.stale_node_seconds } else { 60 },
         last_reap_ms: 0,
+        federation_sync_interval_s: if cfg.federation_sync_interval_s >= 0 { cfg.federation_sync_interval_s } else { 30 },
+        federation_stale_seconds: if cfg.federation_stale_seconds >= 0 { cfg.federation_stale_seconds } else { 300 },
+        fed_nonces: collective.core.FederationNonceCache.new(),
+        shutdown: false,
     }
     Shared.new_mutex(move st)
 }
@@ -110,6 +120,7 @@ pub fn run_maintenance_tick(state: Shared<Mutex<RuntimeState>>, force: bool = fa
         let max_idle_ms = if st.upstream_timeout_ms > 0 { st.upstream_timeout_ms + 10_000 } else { 130_000 }
         st.broker.reap_stale(wall_ms, max_idle_ms)
         let _ = try collective.core.prune_expired_sessions(mut st.db, wall_s)
+        st.fed_nonces.prune(wall_s)
 
         // Reap any orphaned in-flight streaming records far past upstream_timeout_ms
         let flight_cutoff_ms = max_idle_ms + 30_000
@@ -187,6 +198,7 @@ priv const R_FED_PEERS_LIST: u32 = 70u32
 priv const R_FED_PEERS_CREATE: u32 = 71u32
 priv const R_FED_PEERS_UPDATE: u32 = 72u32
 priv const R_FED_PEERS_DELETE: u32 = 73u32
+priv const R_FED_PEERS_SYNC: u32 = 74u32
 
 priv const R_OAI_MODELS: u32 = 80u32
 priv const R_OAI_CHAT: u32 = 81u32
@@ -201,6 +213,13 @@ priv const R_UI_INDEX: u32 = 100u32
 priv const R_UI_ASSET: u32 = 101u32
 
 priv const R_ADMIN_BACKUP: u32 = 110u32
+
+priv const R_FED_WIRE_IDENTITY: u32 = 120u32
+priv const R_FED_WIRE_HANDSHAKE: u32 = 121u32
+priv const R_FED_WIRE_CATALOG: u32 = 122u32
+priv const R_FED_WIRE_CHAT: u32 = 123u32
+priv const R_FED_WIRE_COMPLETIONS: u32 = 124u32
+priv const R_FED_WIRE_EMBEDDINGS: u32 = 125u32
 
 priv fn if_none_match_matches(header_val: str, weak_etag: str, raw_hex: str) -> bool {
     let h = header_val.trim()
@@ -594,10 +613,25 @@ priv fn handle_openai_proxy(
         .Some(k) => k.allowed_nodes.clone(),
         .None => [],
     }
-    let allow_federated: bool = match key_opt {
+    let allow_federated_key: bool = match key_opt {
         .Some(k) => k.allow_federated,
         .None => true,
     }
+    let hops_hdr = (req.header(collective.core.FED_HDR_HOPS) ?? "").trim()
+    let inbound_hop: bool = if !hops_hdr.is_empty() {
+        match (try std.num.parse_i64(hops_hdr)).ok() {
+            .Some(hv) => {
+                if hv > 1 || hv <= 0 {
+                    return .Reply(oai_error(400, "invalid_request_error", "federation_hop_limit", "Federation hop limit exceeded"))
+                }
+                true
+            },
+            .None => return .Reply(oai_error(400, "invalid_request_error", "federation_hop_limit", "Invalid federation hop header")),
+        }
+    } else {
+        false
+    }
+    let allow_federated: bool = allow_federated_key && !inbound_hop
     let cap_max_tokens: i64 = if openai_path == "/v1/embeddings" {
         0
     } else {
@@ -628,7 +662,12 @@ priv fn handle_openai_proxy(
 
     // Select ordered candidates under lock
     let (candidates, no_cand_reason, max_fb, timeout_ms) = Shared.with_mutex(state) { mut st =>
-        let views = (try collective.core.list_nodes_with_secrets(mut st.db)).ok() ?? []
+        let views = (try collective.core.list_all_routable_node_views(
+            mut st.db,
+            now_s,
+            st.stale_node_seconds,
+            st.federation_stale_seconds,
+        )).ok() ?? []
         let cands = collective.core.select_candidates_v2(
             views.view_of(),
             st.slots,
@@ -676,6 +715,265 @@ priv fn handle_openai_proxy(
         return .Reply(oai_error(503, "server_error", "no_available_node", "No online eligible node can serve '${parsed.model}' on '$openai_path'"))
     }
 
+    execute_proxy_candidates(
+        state,
+        meta,
+        body_bytes,
+        parsed,
+        ProxyExecContext {
+            openai_path: openai_path.clone(),
+            on_worker,
+            inject_stream_usage,
+            cap_max_tokens,
+            key_opt,
+            key_id,
+            key_max_conc,
+            usage_user_id: caller_user_id,
+            record_user_quota: true,
+            fed_peer_header_slug: "",
+            now_ms,
+            max_fb,
+            timeout_ms,
+        },
+        candidates,
+    )
+}
+
+priv struct ProxyExecContext {
+    openai_path: str
+    on_worker: bool
+    inject_stream_usage: bool
+    cap_max_tokens: i64
+    key_opt: Option<collective.core.ApiKey>
+    key_id: str
+    key_max_conc: i64
+    usage_user_id: str
+    record_user_quota: bool
+    fed_peer_header_slug: str
+    now_ms: i64
+    max_fb: u64
+    timeout_ms: i64
+}
+
+priv fn federation_wire_path(openai_path: str) -> str {
+    if openai_path == "/v1/completions" {
+        "/federation/v1/completions"
+    } else if openai_path == "/v1/embeddings" {
+        "/federation/v1/embeddings"
+    } else {
+        "/federation/v1/chat/completions"
+    }
+}
+
+priv fn maybe_attach_fed_peer(move resp: http.Response, slug: str) -> http.Response {
+    if slug.is_empty() { return resp }
+    resp.with_header(collective.core.FED_HDR_PEER, slug)
+}
+
+priv fn build_candidate_client_request(
+    state: Shared<Mutex<RuntimeState>>,
+    cand: collective.core.RouteCandidate,
+    openai_path: str,
+    rewritten_body: str,
+    timeout: http.ClientTimeout,
+    max_resp_bytes: u64,
+) -> Result<http.ClientRequest, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if cand.backend_type == "collective_federation" {
+        let key_res: Result<(collective.core.InstanceInfo, str, u16, bool), str> = Shared.with_mutex(state) { mut st =>
+            match (try collective.core.get_instance_signing_key(mut st.db)) {
+                .Ok((info, seed)) => .Ok((info, seed, st.listen_port, st.allow_private_nodes)),
+                .Err(_) => .Err("failed to read local instance signing key"),
+            }
+        }
+        let (local_info, seed_hex, listen_port, allow_private_nodes) = match key_res {
+            .Ok(tup) => tup,
+            .Err(e) => return .Err(e),
+        }
+        if validate_upstream_endpoint_url(cand.endpoint_url, listen_port, allow_private_nodes) is .Err(msg) {
+            return .Err(msg)
+        }
+        let req_nonce = match (try collective.core.random_hex(16)) {
+            .Ok(n) => n,
+            .Err(_) => return .Err("CSPRNG failure generating federation request nonce"),
+        }
+        let now_s = collective.core.now_epoch_s()
+        let fed_path = federation_wire_path(openai_path)
+        return build_signed_federation_request(
+            "POST",
+            cand.endpoint_url,
+            fed_path,
+            rewritten_body,
+            local_info,
+            seed_hex,
+            now_s,
+            req_nonce,
+            timeout,
+            max_resp_bytes,
+        )
+    }
+
+    let upstream_url = build_upstream_url(cand.endpoint_url, cand.backend_type, openai_path)
+    let req0 = http.ClientRequest.post(upstream_url)
+        .with_json_body(rewritten_body)
+        .with_timeout(timeout)
+    let req_lim = if max_resp_bytes > 0u64 {
+        req0.with_max_response_bytes(max_resp_bytes)
+    } else {
+        req0
+    }
+    .Ok(attach_bearer(move req_lim, cand.upstream_api_key))
+}
+
+priv fn handle_federated_openai_proxy(
+    state: Shared<Mutex<RuntimeState>>,
+    meta: http.RequestMeta,
+    req: http.Request,
+    fed_path: str,
+    openai_path: str,
+    on_worker: bool,
+) -> http.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    let body_bytes = req.body_bytes()
+    let peer = match verify_federation_request(state, req, "POST", fed_path, body_bytes, true) {
+        .Ok(p) => p,
+        .Err(r) => return .Reply(r),
+    }
+
+    let parsed = match (try parse_openai_request(body_bytes)) {
+        .Ok(p) => p,
+        .Err(bad) => return .Reply(oai_error(400, "invalid_request_error", "invalid_json", bad.format())),
+    }
+    if parsed.model.trim().is_empty() {
+        return .Reply(oai_error(400, "invalid_request_error", "missing_model", "Field 'model' is required"))
+    }
+    let inject_stream_usage: bool = parsed.stream && openai_path != "/v1/embeddings"
+    if prepare_openai_upstream_body(body_bytes, parsed.model, inject_stream_usage, 0) is .Err(bad_msg) {
+        return .Reply(oai_error(400, "invalid_request_error", "invalid_json", bad_msg))
+    }
+
+    let now_s = collective.core.now_epoch_s()
+    let now_ms = collective.core.now_epoch_ms()
+    let now_ns = std.sys.Clock.now()
+    let nonce = meta.request_id ^ now_ns
+    let key_id = "fed_in:${peer.id}"
+
+    let (local_slug, candidates, no_cand_reason, max_fb, timeout_ms) = Shared.with_mutex(state) { mut st =>
+        let slug = match (try collective.core.get_instance_info(mut st.db)) {
+            .Ok(inst) => inst.slug,
+            .Err(_) => "",
+        }
+        let raw_views = (try collective.core.list_nodes_with_secrets(mut st.db)).ok() ?? []
+        let local_views: Vec<collective.core.NodeSecretView> = []
+        for i in 0u64..raw_views.len() {
+            let nv = raw_views[i].clone()
+            if collective.core.is_federated_node(nv.node) || nv.node.backend_type == "collective_federation" {
+                continue
+            }
+            if nv.node.visibility == "private" {
+                continue
+            }
+            local_views.push(nv)
+        }
+        let cands = collective.core.select_candidates_v2(
+            local_views.view_of(),
+            st.slots,
+            parsed.model,
+            parsed.fallback_models.view_of(),
+            [],
+            "",
+            st.default_strategy,
+            [],
+            [],
+            false,
+            openai_path,
+            now_s,
+            st.stale_node_seconds,
+            nonce,
+        )
+        let reason = if cands.is_empty() {
+            collective.core.classify_no_candidate(
+                local_views.view_of(),
+                st.slots,
+                parsed.model,
+                parsed.fallback_models.view_of(),
+                [],
+                "",
+                [],
+                [],
+                false,
+                openai_path,
+                now_s,
+                st.stale_node_seconds,
+            )
+        } else {
+            ""
+        }
+        (slug, cands, reason, st.max_fallbacks, st.upstream_timeout_ms)
+    }
+
+    if peer.max_inbound_concurrency <= 0 {
+        let r = oai_error(429, "rate_limit_error", "concurrency_limit", "Inbound federation concurrency limit reached")
+            .with_header("Retry-After", "1")
+        return .Reply(maybe_attach_fed_peer(move r, local_slug))
+    }
+
+    if candidates.is_empty() {
+        if no_cand_reason == "model_not_found" {
+            let r = oai_error(404, "invalid_request_error", "model_not_found", "Model '${parsed.model}' was not found")
+            return .Reply(maybe_attach_fed_peer(move r, local_slug))
+        }
+        if no_cand_reason == "concurrency_limit" {
+            let r = oai_error(429, "rate_limit_error", "concurrency_limit", "All online local nodes serving '${parsed.model}' are at max concurrency")
+                .with_header("Retry-After", "1")
+            return .Reply(maybe_attach_fed_peer(move r, local_slug))
+        }
+        let r = oai_error(503, "server_error", "no_available_node", "No online eligible local node can serve '${parsed.model}' on '$openai_path'")
+        return .Reply(maybe_attach_fed_peer(move r, local_slug))
+    }
+
+    execute_proxy_candidates(
+        state,
+        meta,
+        body_bytes,
+        parsed,
+        ProxyExecContext {
+            openai_path: openai_path.clone(),
+            on_worker,
+            inject_stream_usage,
+            cap_max_tokens: 0,
+            key_opt: .None,
+            key_id,
+            key_max_conc: peer.max_inbound_concurrency,
+            usage_user_id: "federation",
+            record_user_quota: false,
+            fed_peer_header_slug: local_slug,
+            now_ms,
+            max_fb,
+            timeout_ms,
+        },
+        candidates,
+    )
+}
+
+priv fn execute_proxy_candidates(
+    state: Shared<Mutex<RuntimeState>>,
+    meta: http.RequestMeta,
+    body_bytes: [u8],
+    parsed: ParsedOpenAiRequest,
+    ctx: ProxyExecContext,
+    candidates: Vec<collective.core.RouteCandidate>,
+) -> http.Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    let openai_path = ctx.openai_path
+    let on_worker = ctx.on_worker
+    let inject_stream_usage = ctx.inject_stream_usage
+    let cap_max_tokens = ctx.cap_max_tokens
+    let key_opt = ctx.key_opt
+    let key_id = ctx.key_id
+    let key_max_conc = ctx.key_max_conc
+    let caller_user_id = ctx.usage_user_id
+    let now_ms = ctx.now_ms
+    let max_fb = ctx.max_fb
+    let timeout_ms = ctx.timeout_ms
+
     let attempts = if candidates.len() < max_fb { candidates.len() } else { max_fb }
     let last_err_msg: str = ""
     let last_status: u16 = 502u16
@@ -685,7 +983,7 @@ priv fn handle_openai_proxy(
         let cand = candidates[idx].clone()
         let rewritten_body = match prepare_openai_upstream_body(body_bytes, cand.upstream_model_id, inject_stream_usage, cap_max_tokens) {
             .Ok(b) => b,
-            .Err(bad_msg) => return .Reply(oai_error(400, "invalid_request_error", "invalid_json", bad_msg)),
+            .Err(bad_msg) => return .Reply(maybe_attach_fed_peer(oai_error(400, "invalid_request_error", "invalid_json", bad_msg), ctx.fed_peer_header_slug)),
         }
 
         if cand.connection_mode == "tunnel" {
@@ -911,7 +1209,7 @@ priv fn handle_openai_proxy(
                                 let _ = try collective.core.record_api_key_usage(mut st.db, k.id, total_tok, done_s)
                                 st.limiters.record_tokens(k.id, k.tpm_limit, total_tok, done_ns)
                             }
-                            if !caller_user_id.is_empty() && total_tok > 0 {
+                            if ctx.record_user_quota && !caller_user_id.is_empty() && total_tok > 0 {
                                 let _ = try collective.core.record_user_usage(mut st.db, caller_user_id, total_tok, done_s)
                             }
                         }
@@ -1015,16 +1313,46 @@ priv fn handle_openai_proxy(
         if parsed.stream {
             let attempt_start = collective.core.now_epoch_ms()
             let got_slot = Shared.with_mutex(state) { mut st =>
-                if !st.slots.try_acquire(
+                st.slots.try_acquire(
                     cand.node_id,
                     cand.node_max_concurrency,
                     cand.node_model_id,
                     cand.model_max_concurrency,
                     key_id,
                     key_max_conc,
-                ) {
-                    return false
-                }
+                )
+            }
+            if !got_slot {
+                saw_slot_full = true
+                continue
+            }
+
+            let stream_timeout = http.ClientTimeout {
+                connect_ms: 10_000,
+                headers_ms: timeout_ms.to_u64(),
+                total_ms: timeout_ms.to_u64(),
+                idle_ms: 60_000,
+            }
+            let up_req = match build_candidate_client_request(
+                state,
+                cand.clone(),
+                openai_path,
+                rewritten_body,
+                stream_timeout,
+                0u64,
+            ) {
+                .Ok(r) => move r,
+                .Err(e) => {
+                    Shared.with_mutex(state) { mut st =>
+                        st.slots.release(cand.node_id, cand.node_model_id, key_id)
+                    }
+                    last_status = 502u16
+                    last_err_msg = "node '${cand.node_name}' request prep failed: $e"
+                    continue
+                },
+            }
+
+            Shared.with_mutex(state) { mut st =>
                 st.flights.insert(meta.request_id, FlightRecord {
                     request_id: meta.request_id,
                     api_key_id: key_id.clone(),
@@ -1046,29 +1374,11 @@ priv fn handle_openai_proxy(
                     sse_carry: "",
                     response_status: 200u16,
                 })
-                true
             }
-            if !got_slot {
-                saw_slot_full = true
-                continue
-            }
-
-            let upstream_url = build_upstream_url(cand.endpoint_url, cand.backend_type, openai_path)
-            let up_req = attach_bearer(
-                move http.ClientRequest.post(upstream_url)
-                    .with_json_body(rewritten_body)
-                    .with_timeout(http.ClientTimeout {
-                        connect_ms: 10_000,
-                        headers_ms: timeout_ms.to_u64(),
-                        total_ms: timeout_ms.to_u64(),
-                        idle_ms: 60_000,
-                    }),
-                cand.upstream_api_key,
-            )
-            return .Pipe { upstream: up_req, flight: http.FlightId.new(meta.request_id) }
+            return .Pipe { upstream: move up_req, flight: http.FlightId.new(meta.request_id) }
         }
 
-        // Non-streaming direct node
+        // Non-streaming direct / federated node
         let got_slot = Shared.with_mutex(state) { mut st =>
             st.slots.try_acquire(
                 cand.node_id,
@@ -1085,19 +1395,30 @@ priv fn handle_openai_proxy(
         }
 
         let attempt_start = collective.core.now_epoch_ms()
-        let upstream_url = build_upstream_url(cand.endpoint_url, cand.backend_type, openai_path)
-        let up_req = attach_bearer(
-            move http.ClientRequest.post(upstream_url)
-                .with_json_body(rewritten_body)
-                .with_timeout(http.ClientTimeout {
-                    connect_ms: 10_000,
-                    headers_ms: timeout_ms.to_u64(),
-                    total_ms: timeout_ms.to_u64(),
-                    idle_ms: 60_000,
-                })
-                .with_max_response_bytes(16 * 1024 * 1024),
-            cand.upstream_api_key,
-        )
+        let non_stream_timeout = http.ClientTimeout {
+            connect_ms: 10_000,
+            headers_ms: timeout_ms.to_u64(),
+            total_ms: timeout_ms.to_u64(),
+            idle_ms: 60_000,
+        }
+        let up_req = match build_candidate_client_request(
+            state,
+            cand.clone(),
+            openai_path,
+            rewritten_body,
+            non_stream_timeout,
+            16 * 1024 * 1024u64,
+        ) {
+            .Ok(r) => move r,
+            .Err(e) => {
+                Shared.with_mutex(state) { mut st =>
+                    st.slots.release(cand.node_id, cand.node_model_id, key_id)
+                }
+                last_status = 502u16
+                last_err_msg = "node '${cand.node_name}' request prep failed: $e"
+                continue
+            },
+        }
 
         let exec_res = try http.Client.execute(up_req)
         let elapsed = collective.core.now_epoch_ms() - attempt_start
@@ -1121,7 +1442,7 @@ priv fn handle_openai_proxy(
                             let _ = try collective.core.record_api_key_usage(mut st.db, k.id, total_tok, done_s)
                             st.limiters.record_tokens(k.id, k.tpm_limit, total_tok, done_ns)
                         }
-                        if !caller_user_id.is_empty() && total_tok > 0 {
+                        if ctx.record_user_quota && !caller_user_id.is_empty() && total_tok > 0 {
                             let _ = try collective.core.record_user_usage(mut st.db, caller_user_id, total_tok, done_s)
                         }
                     }
@@ -1152,13 +1473,23 @@ priv fn handle_openai_proxy(
                 }
 
                 let ct = resp.headers.get("Content-Type") ?? "application/json"
-                let out_resp = http.Response.bytes(status, move body_vec)
+                let upstream_fed_peer = if cand.backend_type == "collective_federation" {
+                    resp.headers.get(collective.core.FED_HDR_PEER) ?? ""
+                } else {
+                    ""
+                }
+                let effective_fed_peer = if !ctx.fed_peer_header_slug.is_empty() {
+                    ctx.fed_peer_header_slug.clone()
+                } else {
+                    upstream_fed_peer
+                }
+                let base_resp = http.Response.bytes(status, move body_vec)
                     .with_content_type(ct)
                     .with_header("X-Collective-Node", cand.node_name)
                     .with_header("X-Collective-Model", cand.public_model_id)
                     .with_header("X-Collective-Latency-Ms", "$elapsed")
                     .with_header("X-Collective-Request-Id", "${meta.request_id}")
-                return .Reply(out_resp)
+                return .Reply(maybe_attach_fed_peer(move base_resp, effective_fed_peer))
             },
             .Err(cerr) => {
                 let err_desc = cerr.describe()
@@ -1191,10 +1522,11 @@ priv fn handle_openai_proxy(
     }
 
     if saw_slot_full && last_err_msg.is_empty() {
-        return .Reply(oai_error(429, "rate_limit_error", "concurrency_limit", "Concurrency limit reached").with_header("Retry-After", "1"))
+        let r = oai_error(429, "rate_limit_error", "concurrency_limit", "Concurrency limit reached").with_header("Retry-After", "1")
+        return .Reply(maybe_attach_fed_peer(move r, ctx.fed_peer_header_slug))
     }
     let final_msg = if last_err_msg.is_empty() { "upstream failure" } else { last_err_msg }
-    .Reply(oai_error(last_status, "server_error", "all_nodes_failed", final_msg))
+    .Reply(maybe_attach_fed_peer(oai_error(last_status, "server_error", "all_nodes_failed", final_msg), ctx.fed_peer_header_slug))
 }
 
 priv fn handle_discover_node(
@@ -1347,6 +1679,14 @@ priv fn register_collective_routes(mut b: http.RouterBuilder) needs { http.Worke
     b.add(.Post, "/api/v1/federation/peers", R_FED_PEERS_CREATE)?
     b.add(.Patch, "/api/v1/federation/peers/{id}", R_FED_PEERS_UPDATE)?
     b.add(.Delete, "/api/v1/federation/peers/{id}", R_FED_PEERS_DELETE)?
+    b.add_with_plan(.Post, "/api/v1/federation/peers/{id}/sync", R_FED_PEERS_SYNC, heavy_route_plan())?
+
+    b.add(.Get, "/federation/v1/identity", R_FED_WIRE_IDENTITY)?
+    b.add(.Post, "/federation/v1/handshake", R_FED_WIRE_HANDSHAKE)?
+    b.add(.Get, "/federation/v1/catalog", R_FED_WIRE_CATALOG)?
+    b.add_with_plan(.Post, "/federation/v1/chat/completions", R_FED_WIRE_CHAT, heavy_route_plan())?
+    b.add_with_plan(.Post, "/federation/v1/completions", R_FED_WIRE_COMPLETIONS, heavy_route_plan())?
+    b.add_with_plan(.Post, "/federation/v1/embeddings", R_FED_WIRE_EMBEDDINGS, heavy_route_plan())?
 
     b.add(.Get, "/v1/models", R_OAI_MODELS)?
     b.add_with_plan(.Post, "/v1/chat/completions", R_OAI_CHAT, heavy_route_plan())?
@@ -1361,12 +1701,18 @@ priv fn register_collective_routes(mut b: http.RouterBuilder) needs { http.Worke
     b.add(.Get, "/assets/{file}", R_UI_ASSET)?
 }
 
-priv fn collective_on_send(state: Shared<Mutex<RuntimeState>>, meta: http.RequestMeta, mut head: http.ResponseHead) {
+priv fn collective_on_send(state: Shared<Mutex<RuntimeState>>, meta: http.RequestMeta, mut head: http.ResponseHead) needs { std.sys.Fs } {
     let _ = try head.headers.set("Access-Control-Allow-Origin", "*")
-    let _ = try head.headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+    let _ = try head.headers.set(
+        "Access-Control-Allow-Headers",
+        "Authorization, Content-Type, X-Collective-Fed-Slug, X-Collective-Fed-Pub, X-Collective-Fed-Timestamp, X-Collective-Fed-Nonce, X-Collective-Fed-Signature, X-Collective-Fed-Hops",
+    )
     let _ = try head.headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
     let _ = try head.headers.set("Access-Control-Max-Age", "86400")
-    let _ = try head.headers.set("Access-Control-Expose-Headers", "X-Collective-Node, X-Collective-Model, X-Collective-Latency-Ms, X-Collective-Request-Id")
+    let _ = try head.headers.set(
+        "Access-Control-Expose-Headers",
+        "X-Collective-Node, X-Collective-Model, X-Collective-Latency-Ms, X-Collective-Request-Id, ${collective.core.FED_HDR_PEER}",
+    )
     let _ = try head.headers.set("X-Content-Type-Options", "nosniff")
     let _ = try head.headers.set("X-Frame-Options", "DENY")
     let _ = try head.headers.set("Referrer-Policy", "same-origin")
@@ -1377,7 +1723,18 @@ priv fn collective_on_send(state: Shared<Mutex<RuntimeState>>, meta: http.Reques
         }
     }
 
+    let is_fed_inference = meta.route_id == R_FED_WIRE_CHAT
+        || meta.route_id == R_FED_WIRE_COMPLETIONS
+        || meta.route_id == R_FED_WIRE_EMBEDDINGS
+
     Shared.with_mutex(state) { mut st =>
+        if is_fed_inference && !head.headers.contains(collective.core.FED_HDR_PEER) {
+            if (try collective.core.get_instance_info(mut st.db)) is .Ok(inst) {
+                if !inst.slug.is_empty() {
+                    let _ = try head.headers.set(collective.core.FED_HDR_PEER, inst.slug)
+                }
+            }
+        }
         if st.flights.remove(meta.request_id) is .Some(fl) {
             fl.response_status = head.status
             fl.status_code = head.status.to_i64()
@@ -1480,7 +1837,7 @@ priv fn collective_on_close(
                 let _ = try collective.core.update_node_latency(mut st.db, fl.node_id, ttft)
             }
             let total_tok = fl.prompt_tokens + fl.completion_tokens
-            if fl.api_key_id != "playground" && (total_tok > 0 || ok_2xx) {
+            if fl.api_key_id != "playground" && !fl.api_key_id.starts_with("fed_in:") && (total_tok > 0 || ok_2xx) {
                 let _ = try collective.core.record_api_key_usage(mut st.db, fl.api_key_id, total_tok, now_s)
                 if total_tok > 0 {
                     if (try collective.core.get_api_key_by_id_at(mut st.db, fl.api_key_id, now_s)).ok() is .Some(.Some(k)) {
@@ -1488,7 +1845,7 @@ priv fn collective_on_close(
                     }
                 }
             }
-            if !fl.user_id.is_empty() && total_tok > 0 {
+            if !fl.user_id.is_empty() && fl.user_id != "federation" && total_tok > 0 {
                 let _ = try collective.core.record_user_usage(mut st.db, fl.user_id, total_tok, now_s)
             }
             if log_opt is .Some(log_id) {
@@ -1522,14 +1879,14 @@ priv fn collective_handle(
     if req.method() is .Options {
         let p = std.text.from_utf8_lossy(req.path())
         let resp = http.Response.no_content()
-        if p.starts_with("/api/v1/") || p == "/api/v1" || p.starts_with("/v1/") || p == "/v1" || p.starts_with("/tunnel/v1/") || p == "/tunnel/v1" {
+        if p.starts_with("/api/v1/") || p == "/api/v1" || p.starts_with("/v1/") || p == "/v1" || p.starts_with("/tunnel/v1/") || p == "/tunnel/v1" || p.starts_with("/federation/v1/") || p == "/federation/v1" {
             return .Reply(resp.with_header("Cache-Control", "no-store"))
         }
         return .Reply(resp)
     }
     if http.unmatched_response(req) is .Some(answer) {
         let p = std.text.from_utf8_lossy(req.path())
-        if p.starts_with("/api/v1/") || p == "/api/v1" || p.starts_with("/v1/") || p == "/v1" || p.starts_with("/tunnel/v1/") || p == "/tunnel/v1" {
+        if p.starts_with("/api/v1/") || p == "/api/v1" || p.starts_with("/v1/") || p == "/v1" || p.starts_with("/tunnel/v1/") || p == "/tunnel/v1" || p.starts_with("/federation/v1/") || p == "/federation/v1" {
             return .Reply(answer.with_header("Cache-Control", "no-store"))
         }
         return .Reply(answer)
@@ -1886,6 +2243,10 @@ priv fn collective_handle(
                             continue
                         }
                         active_nodes.push(nodes[i].clone())
+                    }
+                    let fed_views = collective.core.list_federated_peer_node_views(mut st.db, now_s, st.federation_stale_seconds)?
+                    for j in 0u64..fed_views.len() {
+                        active_nodes.push(fed_views[j].node.clone())
                     }
                     collective.core.build_catalog(active_nodes.view_of(), st.slots, user.id, now_s, st.stale_node_seconds)
                 }
@@ -2872,22 +3233,14 @@ priv fn collective_handle(
             let now = collective.core.now_epoch_s()
             let res: Result<(), collective.core.StoreError> = try {
                 Shared.with_mutex(state) { mut st =>
-                    let peers = collective.core.list_federation_peers(mut st.db)?
-                    let matched: Option<collective.core.FederationPeer> = .None
-                    for i in 0u64..peers.len() {
-                        if peers[i].id == pid {
-                            matched = .Some(peers[i].clone())
-                            break
-                        }
-                    }
-                    if matched is .Some(peer) {
-                        if !peer.endpoint_url.trim().is_empty() {
-                            if validate_upstream_endpoint_url(peer.endpoint_url, st.listen_port, st.allow_private_nodes) is .Err(msg) {
-                                fail collective.core.StoreError.BadInput { detail: msg }
-                            }
-                        }
-                    } else {
+                    let existing = collective.core.get_federation_peer(mut st.db, pid)?
+                    if existing is .None {
                         fail collective.core.StoreError.NotFound { entity: "federation_peer" }
+                    }
+                    if !body.endpoint_url.trim().is_empty() {
+                        if validate_upstream_endpoint_url(body.endpoint_url, st.listen_port, st.allow_private_nodes) is .Err(msg) {
+                            fail collective.core.StoreError.BadInput { detail: msg }
+                        }
                     }
                     collective.core.update_federation_peer(mut st.db, pid, body)?
                     write_audit(mut st.db, user.id, "peer.update", pid, "{\"status\":${std.json.encode(body.status)}}", now)
@@ -2917,6 +3270,33 @@ priv fn collective_handle(
                 .Err(e) => .Reply(store_err_response(e)),
             }
         },
+
+        R_FED_PEERS_SYNC => {
+            let user = match auth_session(state, req) { .Ok(u) => u, .Err(r) => return .Reply(r) }
+            if !collective.core.user_has_perm(user, collective.core.PERM_FEDERATION_MANAGE) {
+                return .Reply(http.Response.error_json(403, "forbidden", "missing required permission: federation:manage"))
+            }
+            let pid = req.param(0) ?? return .Reply(http.Response.error_json(400, "bad_input", "missing peer id"))
+            match sync_federation_peer_by_id(state, pid) {
+                .Ok(sync_res) => {
+                    let now = collective.core.now_epoch_s()
+                    let detail = "{\"remote_status\":${std.json.encode(sync_res.remote_status)},\"models_synced\":${sync_res.models_synced},\"error\":${std.json.encode(sync_res.error)}}"
+                    Shared.with_mutex(state) { mut st =>
+                        write_audit(mut st.db, user.id, "peer.sync", pid, detail, now)
+                    }
+                    .Reply(http.Response.json(200, sync_res))
+                },
+                .Err(err_resp) => .Reply(err_resp),
+            }
+        },
+
+        // --- Federation Wire Protocol (/federation/v1/*) ---
+        R_FED_WIRE_IDENTITY => .Reply(handle_federation_identity(state)),
+        R_FED_WIRE_HANDSHAKE => .Reply(handle_federation_handshake(state, req)),
+        R_FED_WIRE_CATALOG => .Reply(handle_federation_catalog(state, req)),
+        R_FED_WIRE_CHAT => handle_federated_openai_proxy(state, meta, req, "/federation/v1/chat/completions", "/v1/chat/completions", on_worker),
+        R_FED_WIRE_COMPLETIONS => handle_federated_openai_proxy(state, meta, req, "/federation/v1/completions", "/v1/completions", on_worker),
+        R_FED_WIRE_EMBEDDINGS => handle_federated_openai_proxy(state, meta, req, "/federation/v1/embeddings", "/v1/embeddings", on_worker),
 
         // --- OpenAI-Compatible Data Plane ---
         R_OAI_MODELS => {
@@ -2968,6 +3348,7 @@ priv fn collective_handle(
                     .Err(_) => "collective",
                 }
                 let all_nodes = (try collective.core.list_nodes(mut st.db)).ok() ?? []
+                let fed_views = (try collective.core.list_federated_peer_node_views(mut st.db, now, st.federation_stale_seconds)).ok() ?? []
                 let filtered_nodes: Vec<collective.core.Node> = []
                 for i in 0u64..all_nodes.len() {
                     let n = all_nodes[i]
@@ -2975,6 +3356,12 @@ priv fn collective_handle(
                     if !allow_federated && collective.core.is_federated_node(n) { continue }
                     if !collective.core.key_allows_node(allowed_nodes.view_of(), n.id, n.name) { continue }
                     filtered_nodes.push(n.clone())
+                }
+                for j in 0u64..fed_views.len() {
+                    let fn_node = fed_views[j].node
+                    if !allow_federated && collective.core.is_federated_node(fn_node) { continue }
+                    if !collective.core.key_allows_node(allowed_nodes.view_of(), fn_node.id, fn_node.name) { continue }
+                    filtered_nodes.push(fn_node.clone())
                 }
                 let cat = collective.core.build_catalog(filtered_nodes.view_of(), st.slots, caller_uid, now, st.stale_node_seconds)
                 let data: Vec<collective.core.OpenAiModel> = []

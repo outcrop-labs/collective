@@ -26,6 +26,10 @@ pub struct FileConfig {
     pub max_fallbacks: u64 = 3u64
     pub upstream_timeout_ms: i64 = 120_000
     pub stale_node_seconds: i64 = 60
+
+    // [federation]
+    pub federation_sync_interval_s: i64 = 30
+    pub federation_stale_seconds: i64 = 300
 }
 
 pub fn FileConfig.default() -> FileConfig {
@@ -291,6 +295,36 @@ priv fn apply_toml_kv(mut cfg: FileConfig, section: str, key: str, val: str) {
             if parse_toml_i64(val) is .Some(secs) {
                 if secs >= 0 {
                     cfg.stale_node_seconds = secs
+                }
+            }
+        }
+    }
+
+    if sec == "federation" {
+        if k == "sync_interval_seconds" || k == "sync_interval_s" {
+            if parse_toml_i64(val) is .Some(secs) {
+                if secs > 0 {
+                    cfg.federation_sync_interval_s = secs
+                }
+            }
+        } else if k == "stale_seconds" {
+            if parse_toml_i64(val) is .Some(secs) {
+                if secs >= 0 {
+                    cfg.federation_stale_seconds = secs
+                }
+            }
+        }
+    } else if sec.is_empty() {
+        if k == "federation_sync_interval_s" || k == "federation_sync_interval_seconds" {
+            if parse_toml_i64(val) is .Some(secs) {
+                if secs > 0 {
+                    cfg.federation_sync_interval_s = secs
+                }
+            }
+        } else if k == "federation_stale_seconds" {
+            if parse_toml_i64(val) is .Some(secs) {
+                if secs >= 0 {
+                    cfg.federation_stale_seconds = secs
                 }
             }
         }

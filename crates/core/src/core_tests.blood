@@ -90,11 +90,12 @@ test "sqlite schema, invites, nodes, keys, gpu pool and federation CRUD" {
         }, 1045)?
         assert job.status == "queued"
 
+        let peer_kp = generate_ed25519_keypair()?
         let peer = create_federation_peer(mut db, "peer_1", CreateFederationPeerRequest {
             name: "North Forge Collective",
             slug: "north-forge",
             endpoint_url: "https://north.collective.example",
-            public_key_hex: "abcd",
+            public_key_hex: peer_kp.1,
         }, 1050)?
         assert peer.status == "active"
 
@@ -456,12 +457,40 @@ test "idempotent sqlite migration from legacy schema and bucketed usage tracking
                     last_used_at INTEGER NOT NULL DEFAULT 0,
                     created_at INTEGER NOT NULL
                 );
+                CREATE TABLE federation_peers (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    slug TEXT NOT NULL UNIQUE,
+                    endpoint_url TEXT NOT NULL,
+                    public_key_hex TEXT NOT NULL DEFAULT '',
+                    direction TEXT NOT NULL DEFAULT 'mutual',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    share_inference INTEGER NOT NULL DEFAULT 1,
+                    share_compute INTEGER NOT NULL DEFAULT 1,
+                    max_inbound_concurrency INTEGER NOT NULL DEFAULT 8,
+                    max_outbound_concurrency INTEGER NOT NULL DEFAULT 8,
+                    last_sync_at INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE federation_models (
+                    peer_id TEXT NOT NULL,
+                    remote_model_id TEXT NOT NULL,
+                    local_alias TEXT NOT NULL,
+                    available_slots INTEGER NOT NULL DEFAULT 0,
+                    avg_latency_ms INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (peer_id, remote_model_id)
+                );
                 INSERT INTO users (id, username, display_name, role, password_hash, invited_by, disabled, created_at)
                 VALUES ('u_legacy', 'legacy_admin', 'Legacy Admin', 'admin', 'hash', '', 0, 100);
                 INSERT INTO invites (code, role, created_by, max_uses, uses, expires_at, revoked, created_at)
                 VALUES ('COL-LEG-0001', 'member', 'legacy_admin', 5, 0, 0, 0, 100);
                 INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, tokens_used_month, created_at)
                 VALUES ('k_legacy', 'u_legacy', 'old-key', 'sk-col-old', 'hash_old', 250, 100);
+                INSERT INTO federation_peers (id, name, slug, endpoint_url, status, created_at)
+                VALUES ('p_legacy', 'Legacy Peer', 'legacy-peer', 'https://legacy.peer', 'pending', 100);
+                INSERT INTO federation_models (peer_id, remote_model_id, local_alias, available_slots, avg_latency_ms, updated_at)
+                VALUES ('p_legacy', 'legacy-70b', 'legacy-70b', 2, 40, 100);
             """)?
         }
 
@@ -518,6 +547,18 @@ test "idempotent sqlite migration from legacy schema and bucketed usage tracking
         assert summary.total_keys == 1
         assert summary.audit_logs.len() == 1
         assert summary.audit_logs[0].actor_username == "legacy_admin"
+
+        // Legacy federation_peers and federation_models migrated with defaults
+        let leg_peer = get_federation_peer(mut db, "p_legacy")? ?? fail StoreError.NotFound { entity: "federation_peer" }
+        assert leg_peer.last_error == ""
+        assert leg_peer.models.len() == 1
+        assert leg_peer.models[0].context_length == 32768
+        assert leg_peer.models[0].supports_streaming
+        assert leg_peer.models[0].supports_tools
+        assert leg_peer.models[0].supports_completions
+        assert !leg_peer.models[0].supports_embeddings
+        assert !leg_peer.models[0].supports_vision
+        assert !leg_peer.models[0].supports_reasoning
     }
 }
 
@@ -1300,4 +1341,457 @@ test "router v2: stale tunnels, alias blocklist bypass, endpoint capabilities, c
     assert ip_rl.len() <= 2u64
     ip_rl.clear()
     assert ip_rl.len() == 0u64
+}
+
+test "federation Ed25519 crypto, canonical payloads, SHA-256 hex, and FederationNonceCache" {
+    provide { std.sys.Host } {
+        assert FED_HDR_SLUG == "X-Collective-Fed-Slug"
+        assert FED_HDR_PUB == "X-Collective-Fed-Pub"
+        assert FED_HDR_TIMESTAMP == "X-Collective-Fed-Timestamp"
+        assert FED_HDR_NONCE == "X-Collective-Fed-Nonce"
+        assert FED_HDR_SIGNATURE == "X-Collective-Fed-Signature"
+        assert FED_HDR_HOPS == "X-Collective-Fed-Hops"
+        assert FED_HDR_PEER == "X-Collective-Fed-Peer"
+        assert FED_MAX_SKEW_S == 300
+
+        // Known SHA-256 vectors: "" and "abc"
+        assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        // is_valid_ed25519_hex checks exact 64 hex chars
+        let kp_a = generate_ed25519_keypair()?
+        let kp_b = generate_ed25519_keypair()?
+        assert is_valid_ed25519_hex(kp_a.0)
+        assert is_valid_ed25519_hex(kp_a.1)
+        assert !is_valid_ed25519_hex("")
+        assert !is_valid_ed25519_hex("abcd")
+        assert !is_valid_ed25519_hex("${kp_a.1}00")
+        assert !is_valid_ed25519_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+
+        // Canonical request payload and handshake ACK payload formatting
+        let body = r#"{"model":"qwen-32b"}"#
+        let canon = federation_canonical_payload("POST", "/federation/v1/chat/completions", 1700000123, "nonce-001", "north-forge", body)
+        assert canon == "COLLECTIVE-FED-V1\nPOST\n/federation/v1/chat/completions\n1700000123\nnonce-001\nnorth-forge\n${sha256_hex(body)}"
+
+        let ack = federation_handshake_ack_payload("nonce-001", "south-hub", kp_b.1, 1700000125)
+        assert ack == "COLLECTIVE-FED-V1-ACK\nnonce-001\nsouth-hub\n${kp_b.1}\n1700000125"
+
+        // Valid signature & verification
+        let sig_res = ed25519_sign_hex(kp_a.0, canon)
+        let sig_hex = match sig_res {
+            .Ok(s) => s,
+            .Err(msg) => {
+                let _ = msg
+                assert false
+                ""
+            },
+        }
+        assert sig_hex.len() == 128u64
+        assert ed25519_verify_hex(kp_a.1, canon, sig_hex)
+
+        // Tampered payload rejected
+        let tampered = federation_canonical_payload("POST", "/federation/v1/chat/completions", 1700000124, "nonce-001", "north-forge", body)
+        assert !ed25519_verify_hex(kp_a.1, tampered, sig_hex)
+
+        // Wrong public key rejected
+        assert !ed25519_verify_hex(kp_b.1, canon, sig_hex)
+
+        // Malformed seed / pubkey / signature hex & lengths rejected
+        assert ed25519_sign_hex("short", canon) is .Err(_)
+        assert ed25519_sign_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", canon) is .Err(_)
+        assert !ed25519_verify_hex("short", canon, sig_hex)
+        assert !ed25519_verify_hex(kp_a.1, canon, "abcd")
+        assert !ed25519_verify_hex(kp_a.1, canon, "${sig_hex}00")
+        assert !ed25519_verify_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", canon, sig_hex)
+
+        // FederationNonceCache: fresh accept, replay reject, cross-peer accept, expiry prune, max_entries cap
+        let cache = FederationNonceCache.new(100, 3u64)
+        assert !cache.check_and_insert("", "n1", 1000)
+        assert !cache.check_and_insert("peer-a", "", 1000)
+        assert !cache.check_and_insert("   ", "n1", 1000)
+
+        assert cache.check_and_insert("peer-a", "n1", 1000)
+        assert !cache.check_and_insert("peer-a", "n1", 1000)
+        assert !cache.check_and_insert("peer-a", "n1", 1099)
+
+        // Cross-peer same nonce accepted
+        assert cache.check_and_insert("peer-b", "n1", 1010)
+        assert cache.check_and_insert("peer-a", "n2", 1020)
+        assert cache.entries.len() == 3u64
+
+        // At max_entries (3) with no expired entries -> fail closed (false), cache cannot be flooded
+        assert !cache.check_and_insert("peer-c", "n3", 1050)
+        assert cache.entries.len() == 3u64
+
+        // After peer-a:n1 expires at 1100, check_and_insert prunes expired entry and accepts new nonce
+        assert cache.check_and_insert("peer-c", "n3", 1100)
+        assert cache.entries.len() == 3u64
+
+        // Explicit prune at 1199 clears entries expired by 1199 (keeps peer-c:n3 expiring at 1200)
+        cache.prune(1199)
+        assert cache.entries.len() == 1u64
+        // peer-a:n1 is accepted again after expiry
+        assert cache.check_and_insert("peer-a", "n1", 1200)
+    }
+}
+
+test "federation DB: signing key, handshake TOFU & mismatch, sync pinning, models, and virtual node routing" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        // 1. ensure_instance_config + get_instance_signing_key returns matching seed & pubkey
+        let info = ensure_instance_config(mut db, "West Hub", "west-hub", "https://west.collective.org")?
+        let (sk_info, seed_hex) = get_instance_signing_key(mut db)?
+        assert sk_info == info
+        assert is_valid_ed25519_hex(seed_hex)
+        assert is_valid_ed25519_hex(info.ed25519_pub_hex)
+        let msg = "instance-identity-proof"
+        let sig = match ed25519_sign_hex(seed_hex, msg) {
+            .Ok(s) => s,
+            .Err(_) => {
+                assert false
+                ""
+            },
+        }
+        assert ed25519_verify_hex(info.ed25519_pub_hex, msg, sig)
+
+        // 2. create_federation_peer & update_federation_peer validation
+        let kp_east = generate_ed25519_keypair()?
+        let kp_rogue = generate_ed25519_keypair()?
+
+        assert (try create_federation_peer(mut db, "p_bad1", CreateFederationPeerRequest {
+            name: "Bad", slug: "bad1", endpoint_url: "https://bad.org", direction: "sideways",
+        }, 1000)) is .Err(StoreError.BadInput { .. })
+        assert (try create_federation_peer(mut db, "p_bad2", CreateFederationPeerRequest {
+            name: "Bad", slug: "bad2", endpoint_url: "https://bad.org", public_key_hex: "not-64-hex",
+        }, 1000)) is .Err(StoreError.BadInput { .. })
+        assert (try create_federation_peer(mut db, "p_bad3", CreateFederationPeerRequest {
+            name: "Bad", slug: "bad3", endpoint_url: "https://bad.org", max_inbound_concurrency: -1,
+        }, 1000)) is .Err(StoreError.BadInput { .. })
+
+        // Create peer without pubkey -> status "pending", then TOFU pin via upsert_inbound_handshake_peer
+        let pre_peer = create_federation_peer(mut db, "p_east", CreateFederationPeerRequest {
+            name: "East Hub",
+            slug: "east-hub",
+            endpoint_url: "https://east.collective.org",
+            public_key_hex: "",
+            direction: "mutual",
+            max_inbound_concurrency: 6,
+            max_outbound_concurrency: 4,
+        }, 1000)?
+        assert pre_peer.status == "pending"
+        assert pre_peer.public_key_hex == ""
+
+        let (tofu_peer, tofu_accepted) = upsert_inbound_handshake_peer(mut db, "p_unused", FederationHandshakeRequest {
+            instance_id: "inst_east",
+            name: "East Hub",
+            slug: "east-hub",
+            public_url: "https://east.collective.org",
+            public_key_hex: std.text.ascii_upper_str(kp_east.1),
+        }, 1010)?
+        assert !tofu_accepted
+        assert tofu_peer.id == "p_east"
+        assert tofu_peer.public_key_hex == kp_east.1
+
+        // Mismatched public key on existing pinned slug -> Conflict
+        assert (try upsert_inbound_handshake_peer(mut db, "p_unused2", FederationHandshakeRequest {
+            instance_id: "inst_rogue",
+            name: "East Rogue",
+            slug: "east-hub",
+            public_url: "https://rogue.collective.org",
+            public_key_hex: kp_rogue.1.clone(),
+        }, 1015)) is .Err(StoreError.Conflict { .. })
+
+        // Activate east-hub via update_federation_peer; verify validation and missing peer NotFound
+        assert (try update_federation_peer(mut db, "nonexistent", UpdateFederationPeerRequest { status: "active" })) is .Err(StoreError.NotFound { .. })
+        assert (try update_federation_peer(mut db, "p_east", UpdateFederationPeerRequest { status: "bogus" })) is .Err(StoreError.BadInput { .. })
+        assert (try update_federation_peer(mut db, "p_east", UpdateFederationPeerRequest { direction: "bogus" })) is .Err(StoreError.BadInput { .. })
+        assert (try update_federation_peer(mut db, "p_east", UpdateFederationPeerRequest { public_key_hex: "1234" })) is .Err(StoreError.BadInput { .. })
+        assert (try update_federation_peer(mut db, "p_east", UpdateFederationPeerRequest { max_outbound_concurrency: -5 })) is .Err(StoreError.BadInput { .. })
+
+        update_federation_peer(mut db, "p_east", UpdateFederationPeerRequest {
+            status: "active",
+            endpoint_url: "https://east2.collective.org",
+        })?
+
+        // Repeat handshake for active peer with matching key returns (_, true)
+        let (act_peer, act_accepted) = upsert_inbound_handshake_peer(mut db, "p_unused3", FederationHandshakeRequest {
+            instance_id: "inst_east",
+            name: "East Hub",
+            slug: "east-hub",
+            public_url: "https://east2.collective.org",
+            public_key_hex: kp_east.1.clone(),
+        }, 1020)?
+        assert act_accepted
+        assert act_peer.endpoint_url == "https://east2.collective.org"
+
+        // Brand-new inbound handshake inserts pending peer with share_inference=true, share_compute=false
+        let kp_south = generate_ed25519_keypair()?
+        let (new_pending, new_acc) = upsert_inbound_handshake_peer(mut db, "p_south", FederationHandshakeRequest {
+            instance_id: "inst_south",
+            name: "South Collective",
+            slug: "south-col",
+            public_url: "https://south.collective.org",
+            public_key_hex: kp_south.1.clone(),
+            share_compute: true,
+            max_inbound_concurrency: -3,
+            max_outbound_concurrency: 10,
+        }, 1025)?
+        assert !new_acc
+        assert new_pending.status == "pending"
+        assert new_pending.direction == "mutual"
+        assert new_pending.share_inference
+        assert !new_pending.share_compute
+        assert new_pending.max_inbound_concurrency == 0
+        assert new_pending.max_outbound_concurrency == 10
+
+        // 3. record_federation_peer_sync never overwrites an already-pinned key, and pins when empty
+        record_federation_peer_sync(mut db, "p_east", 1100, "", kp_rogue.1.clone())?
+        let east_after_sync = get_federation_peer(mut db, "p_east")? ?? fail StoreError.NotFound { entity: "federation_peer" }
+        assert east_after_sync.public_key_hex == kp_east.1
+        assert east_after_sync.last_sync_at == 1100
+        assert east_after_sync.last_error == ""
+
+        let unpinned = create_federation_peer(mut db, "p_unpinned", CreateFederationPeerRequest {
+            name: "Unpinned Peer",
+            slug: "unpinned-peer",
+            endpoint_url: "https://unpinned.collective.org",
+        }, 1030)?
+        assert unpinned.public_key_hex == ""
+        // Invalid pin hex ignored; valid pin hex pinned once and never overwritten
+        record_federation_peer_sync(mut db, "p_unpinned", 1040, "", "invalid-hex")?
+        assert (get_federation_peer(mut db, "p_unpinned")? ?? fail StoreError.NotFound { entity: "federation_peer" }).public_key_hex == ""
+        record_federation_peer_sync(mut db, "p_unpinned", 1045, "", std.text.ascii_upper_str(kp_rogue.1))?
+        assert (get_federation_peer(mut db, "p_unpinned")? ?? fail StoreError.NotFound { entity: "federation_peer" }).public_key_hex == kp_rogue.1
+        record_federation_peer_sync(mut db, "p_unpinned", 1050, "", kp_south.1.clone())?
+        assert (get_federation_peer(mut db, "p_unpinned")? ?? fail StoreError.NotFound { entity: "federation_peer" }).public_key_hex == kp_rogue.1
+        delete_federation_peer(mut db, "p_unpinned")?
+
+        // Failed sync with synced_at = 0 updates last_error without clobbering last_sync_at
+        record_federation_peer_sync(mut db, "p_east", 0, "timeout talking to peer", "")?
+        let east_err = get_federation_peer_by_slug(mut db, "EAST-HUB")? ?? fail StoreError.NotFound { entity: "federation_peer" }
+        assert east_err.last_sync_at == 1100
+        assert east_err.last_error == "timeout talking to peer"
+
+        // 4. replace_federation_models + hydrated list_federation_peers
+        let synced_cnt = replace_federation_models(mut db, "p_east", [
+            FederationModelAd {
+                model_id: "qwen-72b",
+                context_length: 65536,
+                available_slots: 3,
+                avg_latency_ms: 120,
+                supports_streaming: true,
+                supports_tools: true,
+                supports_completions: true,
+                supports_embeddings: false,
+                supports_vision: true,
+                supports_reasoning: true,
+            },
+            FederationModelAd {
+                model_id: "bge-m3",
+                context_length: 8192,
+                available_slots: 0,
+                avg_latency_ms: 25,
+                supports_streaming: false,
+                supports_tools: false,
+                supports_completions: false,
+                supports_embeddings: true,
+            },
+        ], 1105)?
+        assert synced_cnt == 2
+        record_federation_peer_sync(mut db, "p_east", 1105, "")?
+
+        let hydrated_peers = list_federation_peers(mut db)?
+        assert hydrated_peers.len() == 2
+        let east_hyd = get_federation_peer(mut db, "p_east")? ?? fail StoreError.NotFound { entity: "federation_peer" }
+        assert east_hyd.models.len() == 2
+        assert east_hyd.models[0].local_alias == "bge-m3"
+        assert east_hyd.models[0].supports_embeddings
+        assert !east_hyd.models[0].supports_completions
+        assert east_hyd.models[1].local_alias == "qwen-72b"
+        assert east_hyd.models[1].context_length == 65536
+        assert east_hyd.models[1].supports_vision
+        assert east_hyd.models[1].supports_reasoning
+
+        // 5. Virtual federated node views + routing priority, allow_federated, staleness, and inbound-only exclusion
+        let kp_in = generate_ed25519_keypair()?
+        let p_in = create_federation_peer(mut db, "p_inbound", CreateFederationPeerRequest {
+            name: "Inbound Only Peer",
+            slug: "inbound-only",
+            endpoint_url: "https://inbound.collective.org",
+            public_key_hex: kp_in.1,
+            direction: "inbound",
+        }, 1100)?
+        let _ = replace_federation_models(mut db, p_in.id, [
+            FederationModelAd { model_id: "qwen-72b", available_slots: 4 },
+        ], 1105)?
+        record_federation_peer_sync(mut db, p_in.id, 1105, "")?
+
+        // At now_s = 1200, stale_s = 300: p_east (synced at 1105) is fresh; p_south is pending; p_inbound is inbound-only
+        let fed_views = list_federated_peer_node_views(mut db, 1200, 300)?
+        assert fed_views.len() == 1
+        assert fed_views[0].node.id == "fedpeer_p_east"
+        assert fed_views[0].node.name == "fed:east-hub"
+        assert fed_views[0].node.connection_mode == "federated"
+        assert fed_views[0].node.backend_type == "collective_federation"
+        assert fed_views[0].node.visibility == "federated"
+        assert fed_views[0].node.priority == 50
+        assert fed_views[0].upstream_api_key == "p_east"
+        assert !is_tunnel_stale(fed_views[0].node, 2000, 60)
+        // bge-m3 had available_slots=0 -> falls back to max_outbound_concurrency (4); qwen-72b had available_slots=3
+        assert fed_views[0].node.models[0].max_concurrency == 4
+        assert fed_views[0].node.models[1].max_concurrency == 3
+
+        // Stale peer excluded when now_s - last_sync_at > stale_s
+        assert list_federated_peer_node_views(mut db, 1500, 300)?.len() == 0
+
+        // Local node (default priority 100) beats federated peer (priority 50)
+        let admin = create_user(mut db, "u_adm", "admin", "Admin", "admin", "pw", "", 1000)?
+        let local_n = create_node(mut db, "n_local", admin.id, CreateNodeRequest {
+            name: "local-spark",
+            connection_mode: "direct",
+            endpoint_url: "http://127.0.0.1:8000",
+            priority: 100,
+        }, "", 1100)?
+        let _ = upsert_node_model(mut db, "nm_loc", local_n.id, UpsertModelRequest {
+            upstream_model_id: "Qwen/Qwen2.5-72B",
+            public_model_id: "qwen-72b",
+            max_concurrency: 2,
+        })?
+
+        let all_views = list_all_routable_node_views(mut db, 1200, 60, 300)?
+        assert all_views.len() == 2
+
+        let slots = SlotTracker.new()
+        let cands_prio = select_candidates_v2(
+            all_views.view_of(), slots, "qwen-72b", [], [], admin.id, "priority",
+            [], [], true, "/v1/chat/completions", 1200, 60, 0u64,
+        )
+        assert cands_prio.len() == 2
+        assert cands_prio[0].node_id == "n_local"
+        assert cands_prio[1].node_id == "fedpeer_p_east"
+        assert cands_prio[1].upstream_api_key == "p_east"
+
+        let cands_bal = select_candidates_v2(
+            all_views.view_of(), slots, "qwen-72b", [], [], admin.id, "balanced",
+            [], [], true, "/v1/chat/completions", 1200, 60, 0u64,
+        )
+        assert cands_bal.len() == 2
+        assert cands_bal[0].node_id == "n_local"
+        assert cands_bal[1].node_id == "fedpeer_p_east"
+
+        // allow_federated: false excludes federated peer
+        let cands_local_only = select_candidates_v2(
+            all_views.view_of(), slots, "qwen-72b", [], [], admin.id, "priority",
+            [], [], false, "/v1/chat/completions", 1200, 60, 0u64,
+        )
+        assert cands_local_only.len() == 1
+        assert cands_local_only[0].node_id == "n_local"
+
+        // Pending handshake DoS cap at 50 pending peers
+        // Currently p_south is pending (1 pending); insert 49 more to hit 50, then 51st fails Conflict
+        for idx in 1u64..50u64 {
+            let kp_p = generate_ed25519_keypair()?
+            let (_, acc_p) = upsert_inbound_handshake_peer(mut db, "p_pend_${idx}", FederationHandshakeRequest {
+                instance_id: "inst_p_${idx}",
+                name: "Pending ${idx}",
+                slug: "pend-${idx}",
+                public_url: "https://pend-${idx}.collective.org",
+                public_key_hex: kp_p.1,
+            }, 1200)?
+            assert !acc_p
+        }
+        let kp_overflow = generate_ed25519_keypair()?
+        assert (try upsert_inbound_handshake_peer(mut db, "p_pend_over", FederationHandshakeRequest {
+            instance_id: "inst_over",
+            name: "Overflow",
+            slug: "pend-overflow",
+            public_url: "https://overflow.collective.org",
+            public_key_hex: kp_overflow.1,
+        }, 1201)) is .Err(StoreError.Conflict { .. })
+    }
+}
+
+test "parse_collective_toml parses [federation] section and enforces bounds" {
+    let defaults = FileConfig.default()
+    assert defaults.federation_sync_interval_s == 30
+    assert defaults.federation_stale_seconds == 300
+
+    let parsed = parse_collective_toml("""
+        [federation]
+        sync_interval_seconds = 15
+        stale_seconds = 120
+    """)
+    assert parsed.federation_sync_interval_s == 15
+    assert parsed.federation_stale_seconds == 120
+
+    // stale_seconds = 0 is valid (disables staleness cutoff); non-positive sync_interval_seconds & negative stale_seconds keep prior/default values
+    let zero_stale = parse_collective_toml("""
+        [federation]
+        sync_interval_seconds = 0
+        stale_seconds = 0
+    """)
+    assert zero_stale.federation_sync_interval_s == 30
+    assert zero_stale.federation_stale_seconds == 0
+
+    let neg = parse_collective_toml("""
+        [federation]
+        sync_interval_seconds = -10
+        stale_seconds = -5
+    """)
+    assert neg.federation_sync_interval_s == 30
+    assert neg.federation_stale_seconds == 300
+
+    // Federation wire DTO serde defaults & round-trip
+    let id_resp = FederationIdentityResponse {
+        instance_id: "inst_1",
+        name: "North",
+        slug: "north",
+        public_url: "https://north.example",
+        public_key_hex: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        version: VERSION,
+    }
+    let id_dec = std.json.decode<FederationIdentityResponse>(std.json.encode(id_resp.clone()))?
+    assert id_dec == id_resp
+    assert id_dec.protocol_version == "1"
+
+    let hs_resp = FederationHandshakeResponse {
+        instance_id: "inst_1",
+        name: "North",
+        slug: "north",
+        public_url: "https://north.example",
+        public_key_hex: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        status: "active",
+        accepted: true,
+        share_inference: true,
+        share_compute: false,
+        max_inbound_concurrency: 8,
+        max_outbound_concurrency: 8,
+        timestamp_s: 1700000000,
+        response_signature_hex: "aa",
+    }
+    assert std.json.decode<FederationHandshakeResponse>(std.json.encode(hs_resp.clone()))? == hs_resp
+
+    let cat_resp = FederationCatalogResponse {
+        instance_slug: "north",
+        generated_at: 1700000000,
+        max_inbound_concurrency: 8,
+        active_inbound_slots: 2,
+        models: [FederationModelAd { model_id: "qwen-72b" }],
+    }
+    assert std.json.decode<FederationCatalogResponse>(std.json.encode(cat_resp.clone()))? == cat_resp
+
+    let sync_res = FederationSyncResult {
+        peer: FederationPeer {
+            id: "p1", name: "North", slug: "north", endpoint_url: "https://north.example",
+            public_key_hex: "", direction: "mutual", status: "pending",
+            share_inference: true, share_compute: false, max_inbound_concurrency: 8,
+            max_outbound_concurrency: 8, last_sync_at: 0, created_at: 100,
+        },
+        models_synced: 1,
+        remote_status: "active",
+        handshake_verified: true,
+    }
+    assert std.json.decode<FederationSyncResult>(std.json.encode(sync_res.clone()))? == sync_res
 }

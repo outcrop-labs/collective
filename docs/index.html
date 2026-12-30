@@ -215,7 +215,7 @@
               <span class="led led-err" aria-hidden="true"></span>
               <span>THE RELAY // SYSTEM SPECIFICATION</span>
             </span>
-            <span class="version-chip">RELEASE v0.2.1 · MITNC-1.0</span>
+            <span class="version-chip">RELEASE v0.3.0-alpha · MITNC-1.0</span>
           </div>
 
           <h1 class="hero-title" id="hero-heading">SEIZE THE MEANS OF COMPUTE.</h1>
@@ -399,7 +399,7 @@
             <p>
               <strong>Pillar 1 — Federated OpenRouter:</strong> Unified <code>/v1</code> inference gateway with slot enforcement, streaming SSE, model aliases, fallback chains, and fine-grained API key policies.
               <strong>Pillar 2 — GPU Compute Pools:</strong> Live fleet VRAM/thermal monitoring and distributed training job queues.
-              <strong>Pillar 3 — P2P Federation:</strong> Ed25519-authenticated peering between independent collectives with reciprocal concurrency quotas.
+              <strong>Pillar 3 — P2P Federation:</strong> Live Ed25519-signed <code>/federation/v1/*</code> peering between independent collectives with TOFU key pinning, catalog sync, priority-50 spillover routing, and 1-hop cross-hub streaming inference under reciprocal concurrency quotas.
             </p>
           </div>
         </section>
@@ -444,7 +444,7 @@ BLOOD_CC=clang-22 ./build.sh
               <button type="button" class="copy-btn" data-copy>Copy</button>
             </div>
             <pre><code>============================================================
-  COLLECTIVE v0.2.1 — SEIZE THE MEANS OF COMPUTE
+  COLLECTIVE v0.3.0-alpha — SEIZE THE MEANS OF COMPUTE
 ------------------------------------------------------------
   LISTEN   : http://0.0.0.0:8080
   OPENAI   : http://localhost:8080/v1
@@ -457,7 +457,7 @@ BLOOD_CC=clang-22 ./build.sh
             For unattended or containerized deployments, set both <code>COLLECTIVE_ADMIN_USER</code> and <code>COLLECTIVE_ADMIN_PASS</code> before first boot. If the database has zero users, the server automatically hashes the password with Argon2id and creates the founder <code>admin</code> account without requiring interactive setup.
           </p>
 
-          <h3 id="configuration" data-section="configuration" data-search-item data-search-kind="Section" data-search-title="collective.toml & Environment Variables" data-search-keywords="collective.toml COLLECTIVE_CONFIG COLLECTIVE_HOST COLLECTIVE_PORT COLLECTIVE_DB COLLECTIVE_ASSETS_DIR COLLECTIVE_NAME COLLECTIVE_SLUG COLLECTIVE_PUBLIC_URL COLLECTIVE_SETUP_TOKEN COLLECTIVE_ADMIN_USER COLLECTIVE_ADMIN_PASS COLLECTIVE_SESSION_TTL_HOURS COLLECTIVE_DEFAULT_STRATEGY COLLECTIVE_MAX_FALLBACKS COLLECTIVE_UPSTREAM_TIMEOUT_MS COLLECTIVE_STALE_NODE_SECONDS COLLECTIVE_TRUSTED_PROXIES COLLECTIVE_ALLOW_PRIVATE_NODES COLLECTIVE_BACKEND_KEY">
+          <h3 id="configuration" data-section="configuration" data-search-item data-search-kind="Section" data-search-title="collective.toml & Environment Variables" data-search-keywords="collective.toml COLLECTIVE_CONFIG COLLECTIVE_HOST COLLECTIVE_PORT COLLECTIVE_DB COLLECTIVE_ASSETS_DIR COLLECTIVE_NAME COLLECTIVE_SLUG COLLECTIVE_PUBLIC_URL COLLECTIVE_SETUP_TOKEN COLLECTIVE_ADMIN_USER COLLECTIVE_ADMIN_PASS COLLECTIVE_SESSION_TTL_HOURS COLLECTIVE_DEFAULT_STRATEGY COLLECTIVE_MAX_FALLBACKS COLLECTIVE_UPSTREAM_TIMEOUT_MS COLLECTIVE_STALE_NODE_SECONDS COLLECTIVE_FEDERATION_SYNC_SECONDS COLLECTIVE_FEDERATION_STALE_SECONDS sync_interval_seconds stale_seconds COLLECTIVE_TRUSTED_PROXIES COLLECTIVE_ALLOW_PRIVATE_NODES COLLECTIVE_BACKEND_KEY">
             <code>collective.toml</code> &amp; Environment Variables <a class="anchor-link" href="#configuration" aria-label="Permalink to Configuration">#</a>
           </h3>
 
@@ -495,7 +495,11 @@ session_ttl_hours = <span class="tok-n">168</span>
 default_strategy = <span class="tok-s">"balanced"</span>
 max_fallbacks = <span class="tok-n">3</span>
 upstream_timeout_ms = <span class="tok-n">120000</span>
-stale_node_seconds = <span class="tok-n">60</span></code></pre>
+stale_node_seconds = <span class="tok-n">60</span>
+
+<span class="tok-k">[federation]</span>
+sync_interval_seconds = <span class="tok-n">30</span>
+stale_seconds = <span class="tok-n">300</span></code></pre>
           </div>
 
           <h4>Server &amp; Agent Environment Variables</h4>
@@ -617,6 +621,18 @@ stale_node_seconds = <span class="tok-n">60</span></code></pre>
                   <td><span class="badge">server</span></td>
                   <td class="mono">60</td>
                   <td>Seconds without a heartbeat before a tunnel node is considered offline and excluded from routing (<code>[routing].stale_node_seconds</code>).</td>
+                </tr>
+                <tr id="cfg-federation-sync" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_FEDERATION_SYNC_SECONDS" data-search-keywords="federation sync_interval_seconds catalog sync interval peer">
+                  <td class="nowrap"><code>COLLECTIVE_FEDERATION_SYNC_SECONDS</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">30</td>
+                  <td>Background catalog sync interval in seconds for active federated peers (<code>[federation].sync_interval_seconds</code>).</td>
+                </tr>
+                <tr id="cfg-federation-stale" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_FEDERATION_STALE_SECONDS" data-search-keywords="federation stale_seconds catalog expiration routing virtual node">
+                  <td class="nowrap"><code>COLLECTIVE_FEDERATION_STALE_SECONDS</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">300</td>
+                  <td>Seconds before a federated peer's cached model catalog is treated as stale and excluded from routing (<code>[federation].stale_seconds</code>).</td>
                 </tr>
                 <tr id="cfg-hub" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_HUB" data-search-keywords="agent hub url --hub">
                   <td class="nowrap"><code>COLLECTIVE_HUB</code></td>
@@ -1232,7 +1248,7 @@ curl -sS -X POST https://hub.example.com/api/v1/keys/key_9a10f4c2/rotate \
           </div>
 
           <p>
-            Collective exposes two HTTP/JSON interfaces on the same port: the <strong>OpenAI-compatible Data Plane</strong> (<code>/v1/*</code>, authenticated via <code>Authorization: Bearer sk-col-…</code> or an active session token) and the <strong>Management REST API</strong> (<code>/api/v1/*</code>, authenticated via <code>Authorization: Bearer &lt;session_token&gt;</code>).
+            Collective exposes three HTTP/JSON interfaces on the same port: the <strong>OpenAI-compatible Data Plane</strong> (<code>/v1/*</code>, authenticated via <code>Authorization: Bearer sk-col-…</code> or an active session token), the <strong>Management REST API</strong> (<code>/api/v1/*</code>, authenticated via <code>Authorization: Bearer &lt;session_token&gt;</code>), and the <strong>Federation Wire Protocol</strong> (<code>/federation/v1/*</code>, authenticated via Ed25519 request signatures).
           </p>
 
           <h3 id="openai-api" data-section="openai-api" data-search-item data-search-kind="Section" data-search-title="OpenAI Data Plane (/v1)" data-search-keywords="/v1/models /v1/chat/completions /v1/completions /v1/embeddings sse stream">
@@ -1628,11 +1644,69 @@ emb = client.embeddings.create(
                   <td><code>compute:manage</code></td>
                   <td>Inspect fleet GPUs (<code>/api/v1/compute/gpus</code>), manage pools (<code>/api/v1/compute/pools</code> / <code>/api/v1/pools</code>), and submit/update training jobs (<code>/api/v1/compute/jobs/{id}</code>).</td>
                 </tr>
-                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET / POST / PATCH / DELETE /api/v1/federation/peers" data-search-keywords="federation peers ed25519 peering">
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET / POST / PATCH / DELETE /api/v1/federation/peers" data-search-keywords="federation peers ed25519 peering endpoint_url public_key_hex direction">
                   <td><span class="method-badge method-post">CRUD</span></td>
                   <td class="nowrap"><code>/api/v1/federation/peers</code> · <code>/{id}</code></td>
                   <td><code>federation:manage</code></td>
-                  <td>List, register, approve/pause, adjust inbound/outbound concurrency caps, or remove allied collectives.</td>
+                  <td>List, register, approve/pause, or remove allied collectives. <code>PATCH /{id}</code> updates <code>endpoint_url</code>, <code>public_key_hex</code>, and <code>direction</code> in addition to status, share toggles, and concurrency quotas.</td>
+                </tr>
+                <tr id="endpoint-federation-sync" data-search-item data-search-kind="Endpoint" data-search-title="POST /api/v1/federation/peers/{id}/sync" data-search-keywords="federation peer sync tofu handshake catalog FederationSyncResult">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/api/v1/federation/peers/{id}/sync</code></td>
+                  <td><code>federation:manage</code></td>
+                  <td>Probes peer identity, runs a signed mutual handshake with TOFU pinning when <code>public_key_hex</code> is empty, fetches the signed catalog, stores <code>federation_models</code>, and returns <code>FederationSyncResult</code>.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4 id="federation-wire-api" data-search-item data-search-kind="Section" data-search-title="Federation Wire Protocol (/federation/v1)" data-search-keywords="/federation/v1/identity /federation/v1/handshake /federation/v1/catalog /federation/v1/chat/completions /federation/v1/completions /federation/v1/embeddings ed25519">Federation Wire Protocol (<code>/federation/v1</code>)</h4>
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Method</th>
+                  <th>Path</th>
+                  <th>Auth / Policy</th>
+                  <th>Summary</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr id="endpoint-fed-identity" data-search-item data-search-kind="Endpoint" data-search-title="GET /federation/v1/identity" data-search-keywords="federation identity discovery public_key_hex protocol_version">
+                  <td><span class="method-badge method-get">GET</span></td>
+                  <td class="nowrap"><code>/federation/v1/identity</code></td>
+                  <td><span class="badge badge-ok">Public</span></td>
+                  <td>Unauthenticated discovery returning <code>instance_id</code>, <code>name</code>, <code>slug</code>, <code>public_url</code>, <code>public_key_hex</code>, <code>protocol_version: "1"</code>, and <code>version</code>.</td>
+                </tr>
+                <tr id="endpoint-fed-handshake" data-search-item data-search-kind="Endpoint" data-search-title="POST /federation/v1/handshake" data-search-keywords="federation handshake ed25519 ack pending 409 key pinning">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/federation/v1/handshake</code></td>
+                  <td><span class="badge badge-signal">Ed25519 Signed</span></td>
+                  <td>Signed mutual handshake returning an Ed25519 ACK signature. Unknown peers start <code>pending</code> (max 50 pending cap), known matching-key active peers return <code>accepted: true</code>, and mismatched pinned keys return <code>409 Conflict</code>.</td>
+                </tr>
+                <tr id="endpoint-fed-catalog" data-search-item data-search-kind="Endpoint" data-search-title="GET /federation/v1/catalog" data-search-keywords="federation catalog FederationCatalogResponse models share_inference">
+                  <td><span class="method-badge method-get">GET</span></td>
+                  <td class="nowrap"><code>/federation/v1/catalog</code></td>
+                  <td><span class="badge badge-signal">Ed25519 Signed</span></td>
+                  <td>Requires an active peer with inbound/mutual <code>direction</code> and <code>share_inference: true</code>; returns <code>FederationCatalogResponse</code> advertising local online, non-private, non-federated models with context limits and capabilities.</td>
+                </tr>
+                <tr id="endpoint-fed-chat" data-search-item data-search-kind="Endpoint" data-search-title="POST /federation/v1/chat/completions" data-search-keywords="federation chat completions sse streaming 1-hop max_inbound_concurrency">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/federation/v1/chat/completions</code></td>
+                  <td><span class="badge badge-signal">Ed25519 Signed</span></td>
+                  <td>Signed cross-hub chat completions (streaming SSE &amp; non-streaming JSON), enforcing <code>max_inbound_concurrency</code> and strict 1-hop anti-loop protection.</td>
+                </tr>
+                <tr id="endpoint-fed-completions" data-search-item data-search-kind="Endpoint" data-search-title="POST /federation/v1/completions" data-search-keywords="federation completions sse streaming 1-hop max_inbound_concurrency">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/federation/v1/completions</code></td>
+                  <td><span class="badge badge-signal">Ed25519 Signed</span></td>
+                  <td>Signed cross-hub text completions (streaming SSE &amp; non-streaming JSON), enforcing <code>max_inbound_concurrency</code> and strict 1-hop anti-loop protection.</td>
+                </tr>
+                <tr id="endpoint-fed-embeddings" data-search-item data-search-kind="Endpoint" data-search-title="POST /federation/v1/embeddings" data-search-keywords="federation embeddings 1-hop max_inbound_concurrency">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/federation/v1/embeddings</code></td>
+                  <td><span class="badge badge-signal">Ed25519 Signed</span></td>
+                  <td>Signed cross-hub vector embeddings, enforcing <code>max_inbound_concurrency</code> and strict 1-hop anti-loop protection.</td>
                 </tr>
               </tbody>
             </table>
@@ -1699,39 +1773,195 @@ curl -sS -X POST https://hub.example.com/api/v1/compute/jobs \
   }'</span></code></pre>
           </div>
 
-          <h3 id="federation" data-section="federation" data-search-item data-search-kind="Section" data-search-title="Ed25519 Signed P2P Federation" data-search-keywords="ed25519 public_key_hex peering mutual inbound outbound allow_federated">
+          <h3 id="federation" data-section="federation" data-search-item data-search-kind="Section" data-search-title="Ed25519 Signed P2P Federation" data-search-keywords="ed25519 public_key_hex peering mutual inbound outbound allow_federated /federation/v1 identity handshake catalog sync tofu nonce replay anti-loop hops priority 50 X-Collective-Fed-Signature">
             Ed25519 Signed P2P Federation <a class="anchor-link" href="#federation" aria-label="Permalink to Federation">#</a>
           </h3>
 
           <p>
-            Every Collective hub generates an <strong>Ed25519 identity keypair</strong> on first initialization, stored in <code>instance_config</code>. Copy the SHA-256 fingerprint from <strong>Settings → About</strong> or <strong>Admin → Instance</strong>. The public key is available in hex via <code>GET /api/v1/instance</code>.
+            Every Collective hub generates an <strong>Ed25519 identity keypair</strong> on first initialization, persisted in <code>instance_config</code>. Copy the SHA-256 fingerprint from <strong>Settings → About</strong> or <strong>Admin → Instance</strong>, or probe the hex public key directly via <code>GET /api/v1/instance</code> or <code>GET /federation/v1/identity</code>. Peered collectives exchange signed handshakes, synchronize model catalogs, and proxy 1-hop streaming and non-streaming inference across hubs over <code>/federation/v1/*</code>.
           </p>
 
-          <ul>
-            <li><strong>Reciprocal Policy Controls:</strong> Each peer defines <code>direction</code> (<code>mutual</code>, <code>inbound</code>, or <code>outbound</code>), toggles for <code>share_inference</code> and <code>share_compute</code>, and independent caps for <code>max_inbound_concurrency</code> and <code>max_outbound_concurrency</code>.</li>
-            <li><strong>Key-Level Federation Gating:</strong> Even when a peer is active, API keys with <code>"allow_federated": false</code> are strictly confined to local cluster nodes.</li>
-            <li><strong>Lifecycle Status:</strong> Peers start in <code>pending</code> and transition to <code>active</code> or <code>paused</code> via <code>PATCH /api/v1/federation/peers/{id}</code>.</li>
-          </ul>
+          <h4>Wire Protocol Endpoints</h4>
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Method</th>
+                  <th>Path</th>
+                  <th>Authentication</th>
+                  <th>Behavior</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><span class="method-badge method-get">GET</span></td>
+                  <td class="nowrap"><code>/federation/v1/identity</code></td>
+                  <td><span class="badge badge-ok">Unauthenticated</span></td>
+                  <td>Discovery payload returning <code>instance_id</code>, <code>name</code>, <code>slug</code>, <code>public_url</code>, <code>public_key_hex</code>, <code>protocol_version: "1"</code>, and <code>version</code>.</td>
+                </tr>
+                <tr>
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/federation/v1/handshake</code></td>
+                  <td><span class="badge badge-signal">Ed25519 Signed</span></td>
+                  <td>Mutual handshake returning an Ed25519 ACK signature. Unknown peers are recorded as <code>pending</code> (up to a 50-pending cap); known active peers with matching keys receive <code>accepted: true</code>; mismatched pinned keys return <code>409 Conflict</code>.</td>
+                </tr>
+                <tr>
+                  <td><span class="method-badge method-get">GET</span></td>
+                  <td class="nowrap"><code>/federation/v1/catalog</code></td>
+                  <td><span class="badge badge-signal">Ed25519 Signed</span></td>
+                  <td>Requires an <code>active</code> peer whose <code>direction</code> permits inbound/mutual traffic and <code>share_inference: true</code>. Returns <code>FederationCatalogResponse</code> listing local online, non-private, non-federated models with context windows and endpoint capabilities.</td>
+                </tr>
+                <tr>
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/federation/v1/chat/completions</code></td>
+                  <td><span class="badge badge-signal">Ed25519 Signed</span></td>
+                  <td>Signed cross-hub chat completions (live SSE streaming &amp; JSON), enforcing <code>max_inbound_concurrency</code> and 1-hop anti-loop protection.</td>
+                </tr>
+                <tr>
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/federation/v1/completions</code></td>
+                  <td><span class="badge badge-signal">Ed25519 Signed</span></td>
+                  <td>Signed cross-hub text completions (live SSE streaming &amp; JSON), enforcing <code>max_inbound_concurrency</code> and 1-hop anti-loop protection.</td>
+                </tr>
+                <tr>
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/federation/v1/embeddings</code></td>
+                  <td><span class="badge badge-signal">Ed25519 Signed</span></td>
+                  <td>Signed cross-hub embeddings, enforcing <code>max_inbound_concurrency</code> and 1-hop anti-loop protection.</td>
+                </tr>
+                <tr>
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/api/v1/federation/peers/{id}/sync</code></td>
+                  <td><code>federation:manage</code></td>
+                  <td>Control-plane sync: probes <code>/federation/v1/identity</code>, executes a signed mutual handshake (TOFU-pinning <code>public_key_hex</code> if unset), pulls <code>/federation/v1/catalog</code>, stores <code>federation_models</code>, and returns <code>FederationSyncResult</code>.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>Signing Headers &amp; Canonical Payloads</h4>
+          <p>
+            Every authenticated <code>/federation/v1/*</code> call carries Ed25519 signing, replay-defense, and hop-tracking headers. Signatures are computed with Ed25519 over the exact UTF-8 canonical string and formatted as <strong>128-character lowercase hex</strong>.
+          </p>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Header</th>
+                  <th>Purpose</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-search-item data-search-kind="Federation Header" data-search-title="X-Collective-Fed-Slug" data-search-keywords="federation header slug sender">
+                  <td class="nowrap"><code>X-Collective-Fed-Slug</code></td>
+                  <td>Federation slug of the calling collective (<code>&lt;PEER_SLUG&gt;</code> in the canonical request string).</td>
+                </tr>
+                <tr data-search-item data-search-kind="Federation Header" data-search-title="X-Collective-Fed-Pub" data-search-keywords="federation header public key ed25519 hex">
+                  <td class="nowrap"><code>X-Collective-Fed-Pub</code></td>
+                  <td>Sender's Ed25519 public key encoded as lowercase hex; matched against the pinned <code>public_key_hex</code>.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Federation Header" data-search-title="X-Collective-Fed-Timestamp" data-search-keywords="federation header timestamp clock skew 300s">
+                  <td class="nowrap"><code>X-Collective-Fed-Timestamp</code></td>
+                  <td>Unix epoch timestamp in seconds (<code>&lt;TIMESTAMP_S&gt;</code>), validated against a strict <code>±300s</code> clock-skew window.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Federation Header" data-search-title="X-Collective-Fed-Nonce" data-search-keywords="federation header nonce replay FederationNonceCache">
+                  <td class="nowrap"><code>X-Collective-Fed-Nonce</code></td>
+                  <td>Unique per-request nonce tracked by the bounded <code>FederationNonceCache</code> (<code>600s</code> TTL, <code>16,384</code> max entries) to block replay attacks.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Federation Header" data-search-title="X-Collective-Fed-Signature" data-search-keywords="federation header ed25519 signature 128 hex">
+                  <td class="nowrap"><code>X-Collective-Fed-Signature</code></td>
+                  <td>Ed25519 signature over the UTF-8 canonical string, encoded as 128 lowercase hex characters.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Federation Header" data-search-title="X-Collective-Fed-Hops" data-search-keywords="federation header hops anti-loop 1-hop">
+                  <td class="nowrap"><code>X-Collective-Fed-Hops</code></td>
+                  <td>Hop counter enforcing the 1-hop anti-loop guarantee: requests with <code>hops &gt;= 1</code> never re-federate outbound, and inbound hops <code>&gt; 1</code> are rejected.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Federation Header" data-search-title="X-Collective-Fed-Peer" data-search-keywords="federation header peer attribution">
+                  <td class="nowrap"><code>X-Collective-Fed-Peer</code></td>
+                  <td>Peer attribution header identifying the federated collective associated with the cross-hub request or response.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
 
           <div class="code-frame">
             <div class="code-head">
-              <span class="code-lang">bash · register an allied Ed25519 federation peer</span>
+              <span class="code-lang">text · Ed25519 canonical signing strings (UTF-8 → 128-char lowercase hex)</span>
               <button type="button" class="copy-btn" data-copy>Copy</button>
             </div>
-            <pre><code>curl -sS -X POST https://hub.example.com/api/v1/federation/peers \
+            <pre><code><span class="tok-c"># 1. Request canonical string (all signed /federation/v1/* requests)</span>
+COLLECTIVE-FED-V1
+&lt;METHOD&gt;
+&lt;PATH&gt;
+&lt;TIMESTAMP_S&gt;
+&lt;NONCE&gt;
+&lt;PEER_SLUG&gt;
+&lt;BODY_SHA256_HEX&gt;
+
+<span class="tok-c"># 2. Handshake ACK canonical string (returned by POST /federation/v1/handshake)</span>
+COLLECTIVE-FED-V1-ACK
+&lt;REQ_NONCE&gt;
+&lt;RESPONDER_SLUG&gt;
+&lt;RESPONDER_PUB_HEX&gt;
+&lt;TIMESTAMP_S&gt;</code></pre>
+          </div>
+
+          <h4>TOFU Pinning, Pending Approval &amp; Peer Lifecycle</h4>
+          <ul>
+            <li><strong>TOFU &amp; Strict Key Pinning:</strong> Registering a peer with an empty <code>public_key_hex</code> enables Trust-On-First-Use (TOFU) pinning on the first <code>POST /api/v1/federation/peers/{id}/sync</code>. Once pinned, any subsequent handshake presenting a mismatched key is rejected with <code>409 Conflict</code> until an operator explicitly rotates the pinned key via <code>PATCH /api/v1/federation/peers/{id}</code>.</li>
+            <li><strong>Pending Approval Cap:</strong> Unregistered inbound peers initiating <code>POST /federation/v1/handshake</code> are recorded as <code>pending</code> (capped at <strong>50 pending peers</strong> to prevent table exhaustion) and cannot read catalogs or run inference until approved to <code>active</code>.</li>
+            <li><strong>Reciprocal Policy &amp; Mutable Fields:</strong> Each peer defines <code>direction</code> (<code>mutual</code>, <code>inbound</code>, or <code>outbound</code>), <code>share_inference</code> / <code>share_compute</code> toggles, and independent <code>max_inbound_concurrency</code> / <code>max_outbound_concurrency</code> caps. <code>PATCH /api/v1/federation/peers/{id}</code> supports updating <code>endpoint_url</code>, <code>public_key_hex</code>, and <code>direction</code> in addition to <code>status</code> (<code>pending</code>, <code>active</code>, <code>paused</code>), toggles, and concurrency quotas.</li>
+          </ul>
+
+          <div class="callout callout-signal">
+            <span class="callout-label"><span class="led led-err" aria-hidden="true"></span> REPLAY DEFENSE &amp; 1-HOP ANTI-LOOP GUARANTEE</span>
+            <p>
+              Signed requests must fall within a <strong><code>±300s</code> clock-skew window</strong> and carry a fresh nonce validated by the bounded <code>FederationNonceCache</code> (<strong>600s TTL</strong>, <strong>16,384 max entries</strong>). To eliminate routing loops across peer graphs, <code>GET /federation/v1/catalog</code> advertises only local online non-private, non-federated models, any request carrying <code>X-Collective-Fed-Hops &gt;= 1</code> never re-federates outbound, and any inbound request with <code>X-Collective-Fed-Hops &gt; 1</code> is immediately rejected.
+            </p>
+          </div>
+
+          <div class="callout">
+            <span class="callout-label">PRIORITY-50 ROUTING, KEY GATING &amp; FRESHNESS</span>
+            <p>
+              Active federated peers appear to the router as virtual nodes at <strong><code>priority: 50</code></strong> — since local nodes default to <strong><code>priority: 100</code></strong>, local GPU capacity always wins on ties while allied peers provide seamless spillover. Federated candidates are filtered out whenever an API key sets <code>"allow_federated": false</code>, and excluded automatically when a peer's synced catalog is older than <code>[federation].stale_seconds</code> (<code>COLLECTIVE_FEDERATION_STALE_SECONDS</code>, default <code>300</code>). Background sync runs every <code>[federation].sync_interval_seconds</code> (<code>COLLECTIVE_FEDERATION_SYNC_SECONDS</code>, default <code>30</code>).
+            </p>
+          </div>
+
+          <div class="code-frame">
+            <div class="code-head">
+              <span class="code-lang">bash · register peer, approve/update, and trigger signed sync (TOFU + catalog)</span>
+              <button type="button" class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><code><span class="tok-c"># 1. Register an allied Ed25519 federation peer (leave public_key_hex empty for TOFU pinning)</span>
+curl -sS -X POST https://hub.example.com/api/v1/federation/peers \
   -H <span class="tok-s">"Authorization: Bearer $ADMIN_TOKEN"</span> \
   -H <span class="tok-s">"Content-Type: application/json"</span> \
   -d <span class="tok-s">'{
     "name": "Cascade Compute Collective",
     "slug": "cascade-compute",
     "endpoint_url": "https://relay.cascade.example",
-    "public_key_hex": "9c4f1a82e0b7...",
+    "public_key_hex": "",
     "direction": "mutual",
     "share_inference": true,
     "share_compute": true,
     "max_inbound_concurrency": 8,
     "max_outbound_concurrency": 8
-  }'</span></code></pre>
+  }'</span>
+
+<span class="tok-c"># 2. Approve peer or update endpoint_url, public_key_hex, direction, and quotas</span>
+curl -sS -X PATCH https://hub.example.com/api/v1/federation/peers/peer_4c81e2a0 \
+  -H <span class="tok-s">"Authorization: Bearer $ADMIN_TOKEN"</span> \
+  -H <span class="tok-s">"Content-Type: application/json"</span> \
+  -d <span class="tok-s">'{
+    "status": "active",
+    "direction": "mutual",
+    "endpoint_url": "https://relay.cascade.example"
+  }'</span>
+
+<span class="tok-c"># 3. Probe identity, run signed mutual handshake (TOFU pin), and sync catalog (returns FederationSyncResult)</span>
+curl -sS -X POST https://hub.example.com/api/v1/federation/peers/peer_4c81e2a0/sync \
+  -H <span class="tok-s">"Authorization: Bearer $ADMIN_TOKEN"</span></code></pre>
           </div>
         </section>
 

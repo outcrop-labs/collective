@@ -10,7 +10,7 @@ pub struct InstanceInfo {
     pub public_url: str = ""
     pub ed25519_pub_hex: str = ""
     pub org: str = "Outcrop Labs"
-    pub version: str = "0.2.1"
+    pub version: str = "0.3.0-alpha"
     pub setup_required: bool = false
 }
 
@@ -229,6 +229,23 @@ pub struct TrainingJob {
 }
 
 @derive(std.Json)
+pub struct FederationModel {
+    pub peer_id: str = ""
+    pub remote_model_id: str = ""
+    pub local_alias: str = ""
+    pub context_length: i64 = 32768
+    pub available_slots: i64 = 0
+    pub avg_latency_ms: i64 = 0
+    pub supports_streaming: bool = true
+    pub supports_tools: bool = true
+    pub supports_completions: bool = true
+    pub supports_embeddings: bool = false
+    pub supports_vision: bool = false
+    pub supports_reasoning: bool = false
+    pub updated_at: i64 = 0
+}
+
+@derive(std.Json)
 pub struct FederationPeer {
     pub id: str = ""
     pub name: str = ""
@@ -242,7 +259,18 @@ pub struct FederationPeer {
     pub max_inbound_concurrency: i64 = 8
     pub max_outbound_concurrency: i64 = 8
     pub last_sync_at: i64 = 0
+    pub last_error: str = ""
+    pub models: Vec<FederationModel> = []
     pub created_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct FederationSyncResult {
+    pub peer: FederationPeer = FederationPeer {}
+    pub models_synced: i64 = 0
+    pub remote_status: str = ""
+    pub handshake_verified: bool = false
+    pub error: str = ""
 }
 
 @derive(std.Json)
@@ -480,7 +508,7 @@ pub struct UiState {
     pub toast_kind: str
     pub toast_seq: i64
 
-    /// Active modal dialog: "" | "add_node" | "create_key" | "create_invite" | "add_model" | "edit_model" | "create_job" | "create_pool" | "create_peer" | "admin_create_user" | "confirm_delete"
+    /// Active modal dialog: "" | "add_node" | "create_key" | "create_invite" | "add_model" | "edit_model" | "create_job" | "create_pool" | "create_peer" | "edit_peer" | "admin_create_user" | "confirm_delete"
     pub modal: str
     pub modal_arg: str
     pub show_form_advanced: bool
@@ -505,6 +533,8 @@ pub struct UiState {
     pub pools: Vec<ComputePool>
     pub jobs: Vec<TrainingJob>
     pub peers: Vec<FederationPeer>
+    pub syncing_peer_id: str
+    pub editing_peer_id: str
 
     pub model_filter: str
     pub admin_audit_filter: str
@@ -569,6 +599,8 @@ pub fn UiState.new() -> UiState {
         pools: [],
         jobs: [],
         peers: [],
+        syncing_peer_id: "",
+        editing_peer_id: "",
         model_filter: "",
         admin_audit_filter: "",
         admin_user_filter: "",

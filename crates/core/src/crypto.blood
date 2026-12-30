@@ -5,6 +5,15 @@ pub const ARGON2_ITERS: u32 = 2u32
 pub const ARGON2_PARALLEL: u32 = 1u32
 pub const MAX_PASSWORD_BYTES: u64 = 256u64
 
+pub const FED_HDR_SLUG: str = "X-Collective-Fed-Slug"
+pub const FED_HDR_PUB: str = "X-Collective-Fed-Pub"
+pub const FED_HDR_TIMESTAMP: str = "X-Collective-Fed-Timestamp"
+pub const FED_HDR_NONCE: str = "X-Collective-Fed-Nonce"
+pub const FED_HDR_SIGNATURE: str = "X-Collective-Fed-Signature"
+pub const FED_HDR_HOPS: str = "X-Collective-Fed-Hops"
+pub const FED_HDR_PEER: str = "X-Collective-Fed-Peer"
+pub const FED_MAX_SKEW_S: i64 = 300
+
 pub fn now_epoch_s() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000_000
 }
@@ -74,6 +83,142 @@ pub fn generate_ed25519_keypair() -> (str, str) needs { std.sys.Random } fails {
     }
     let pub_key: [u8; 32] = std.crypto.ed25519_public(seed)
     (hex_encode(seed), hex_encode(pub_key))
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(data)
+    hex_encode(digest)
+}
+
+pub fn is_valid_ed25519_hex(hex: str) -> bool {
+    let raw: [u8] = hex
+    if raw.len() != 64u64 {
+        return false
+    }
+    match (try hex_decode(hex)) {
+        .Ok(bytes) => bytes.len() == 32u64,
+        .Err(_) => false,
+    }
+}
+
+pub fn federation_canonical_payload(
+    method: str,
+    path: str,
+    timestamp_s: i64,
+    nonce: str,
+    peer_slug: str,
+    body: [u8],
+) -> str {
+    "COLLECTIVE-FED-V1\n${method}\n${path}\n${timestamp_s}\n${nonce}\n${peer_slug}\n${sha256_hex(body)}"
+}
+
+pub fn federation_handshake_ack_payload(
+    req_nonce: str,
+    responder_slug: str,
+    responder_pub_hex: str,
+    timestamp_s: i64,
+) -> str {
+    "COLLECTIVE-FED-V1-ACK\n${req_nonce}\n${responder_slug}\n${responder_pub_hex}\n${timestamp_s}"
+}
+
+pub fn ed25519_sign_hex(seed_hex: str, message: [u8]) -> Result<str, str> {
+    let raw: [u8] = seed_hex
+    if raw.len() != 64u64 {
+        return .Err("invalid ed25519 seed length: expected 64 hex chars")
+    }
+    let decoded = match (try hex_decode(seed_hex)) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("malformed ed25519 seed hex"),
+    }
+    if decoded.len() != 32u64 {
+        return .Err("invalid ed25519 seed byte length")
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        seed[i] = decoded[i]
+    }
+    let sig: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, message)
+    .Ok(hex_encode(sig))
+}
+
+pub fn ed25519_verify_hex(pub_hex: str, message: [u8], sig_hex: str) -> bool {
+    let pub_raw: [u8] = pub_hex
+    let sig_raw: [u8] = sig_hex
+    if pub_raw.len() != 64u64 || sig_raw.len() != 128u64 {
+        return false
+    }
+    let pub_bytes = (try hex_decode(pub_hex)).ok() ?? return false
+    let sig_bytes = (try hex_decode(sig_hex)).ok() ?? return false
+    if pub_bytes.len() != 32u64 || sig_bytes.len() != 64u64 {
+        return false
+    }
+    let pk: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        pk[i] = pub_bytes[i]
+    }
+    match std.crypto.ed25519_verify_bytes(pk, message, sig_bytes.view_of()) {
+        .Valid => true,
+        .Invalid => false,
+    }
+}
+
+pub struct FederationNonceCache {
+    pub entries: Map<str, i64>
+    pub ttl_s: i64 = 600
+    pub max_entries: u64 = 16384u64
+}
+
+pub fn FederationNonceCache.new(ttl_s: i64 = 600, max_entries: u64 = 16384u64) -> FederationNonceCache {
+    FederationNonceCache {
+        entries: Map.new(),
+        ttl_s: if ttl_s <= 0 { 1 } else { ttl_s },
+        max_entries,
+    }
+}
+
+pub fn FederationNonceCache.prune(mut c: FederationNonceCache, now_s: i64) {
+    let expired: Vec<str> = []
+    let keys = c.entries.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if c.entries.lookup(k) is .Some(exp) {
+            if exp <= now_s {
+                expired.push(k.clone())
+            }
+        }
+    }
+    for j in 0u64..expired.len() {
+        let _ = c.entries.remove(expired[j])
+    }
+}
+
+pub fn FederationNonceCache.check_and_insert(
+    mut c: FederationNonceCache,
+    peer_slug: str,
+    nonce: str,
+    now_s: i64,
+) -> bool {
+    let ps = peer_slug.trim()
+    let nn = nonce.trim()
+    if ps.is_empty() || nn.is_empty() {
+        return false
+    }
+    let key = "${ps.len()}:${ps}:${nn}"
+    if c.entries.lookup(key) is .Some(exp) {
+        if exp > now_s {
+            return false
+        }
+        let _ = c.entries.remove(key)
+    }
+    if c.entries.len() >= c.max_entries || (c.entries.len() > 0u64 && c.entries.len() % 256u64 == 0u64) {
+        c.prune(now_s)
+    }
+    if c.entries.len() >= c.max_entries {
+        return false
+    }
+    let ttl = if c.ttl_s > 0 { c.ttl_s } else { 1 }
+    c.entries.insert(key, now_s + ttl)
+    true
 }
 
 pub fn ct_str_eq(a: str, b: str) -> bool {

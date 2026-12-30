@@ -34,3 +34,9 @@ max_fallbacks = 3
 upstream_timeout_ms = 120000
 # Seconds without a heartbeat before a tunnel node is marked offline.
 stale_node_seconds = 60
+
+[federation]
+# Background catalog sync interval for active federated peers (seconds).
+sync_interval_seconds = 30
+# Seconds before a peer's cached catalog is treated as stale and excluded from routing.
+stale_seconds = 300

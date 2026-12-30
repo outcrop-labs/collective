@@ -1,0 +1,888 @@
+namespace collective.server
+
+priv fn fed_store_err_response(err: collective.core.StoreError) -> http.Response needs { std.sys.Stdio } {
+    match err {
+        .NotFound { entity } => http.Response.error_json(404, "not_found", "$entity not found"),
+        .Conflict { detail } => http.Response.error_json(409, "conflict", detail),
+        .Unauthorized { detail } => http.Response.error_json(401, "unauthorized", detail),
+        .Forbidden { detail } => http.Response.error_json(403, "forbidden", detail),
+        .BadInput { detail } => http.Response.error_json(400, "bad_input", detail),
+        .Sql { detail } => {
+            std.sys.Stdio.eprintln("collective-server: federation database error: $detail")
+            http.Response.error_json(500, "db_error", "internal database error")
+        },
+    }
+}
+
+priv fn fed_rate_key(req: http.Request, trusted_proxies: [str]) -> str {
+    let ip = resolve_trusted_client_ip(
+        req.header("X-Forwarded-For") ?? "",
+        req.header("X-Real-IP") ?? "",
+        trusted_proxies,
+    )
+    if ip.is_empty() { "_direct" } else { ip }
+}
+
+priv fn fed_rate_limited_response(retry_s: u64) -> http.Response {
+    http.Response.error_json(429, "rate_limited", "Too many authentication attempts; please retry later")
+        .with_header("Retry-After", "$retry_s")
+}
+
+priv fn fed_auth_fail_locked(
+    mut st: RuntimeState,
+    req: http.Request,
+    now_ns: u64,
+    err_Info: (str, str),
+) -> http.Response {
+    let rkey = fed_rate_key(req, st.trusted_proxies.view_of())
+    if st.auth_limiter.check(rkey, now_ns) is .Some(retry_s) {
+        return fed_rate_limited_response(retry_s)
+    }
+    http.Response.error_json(401, err_Info.0, err_Info.1)
+}
+
+priv fn check_fed_hops(req: http.Request) -> Option<http.Response> {
+    let raw = (req.header(collective.core.FED_HDR_HOPS) ?? "").trim()
+    if raw.is_empty() {
+        return .None
+    }
+    match (try std.num.parse_i64(raw)).ok() {
+        .Some(hops) => {
+            if hops > 1 {
+                .Some(http.Response.error_json(400, "federation_hop_limit", "Federation hop limit exceeded (maximum 1 hop)"))
+            } else if hops <= 0 {
+                .Some(http.Response.error_json(400, "federation_hop_limit", "Invalid federation hop count"))
+            } else {
+                .None
+            }
+        },
+        .None => .Some(http.Response.error_json(400, "federation_hop_limit", "Invalid federation hop header")),
+    }
+}
+
+priv fn strip_trailing_slashes(raw: str) -> str {
+    let t = raw.trim()
+    let end = t.len()
+    while end > 0u64 && t.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    t[0..end].clone()
+}
+
+pub fn build_signed_federation_request(
+    method: str,
+    endpoint_url: str,
+    fed_path: str,
+    body_str: str,
+    local_info: collective.core.InstanceInfo,
+    seed_hex: str,
+    now_s: i64,
+    nonce: str,
+    timeout: http.ClientTimeout,
+    max_resp_bytes: u64,
+) -> Result<http.ClientRequest, str> {
+    let base = strip_trailing_slashes(endpoint_url)
+    if base.is_empty() {
+        return .Err("empty federation endpoint URL")
+    }
+    let clean_nonce = nonce.trim()
+    if clean_nonce.is_empty() {
+        return .Err("empty federation request nonce")
+    }
+    let clean_slug = local_info.slug.trim()
+    if clean_slug.is_empty() {
+        return .Err("local instance slug is empty")
+    }
+    let clean_pub = std.text.ascii_lower_str(local_info.ed25519_pub_hex.trim())
+    if !collective.core.is_valid_ed25519_hex(clean_pub) {
+        return .Err("local instance Ed25519 public key is invalid")
+    }
+
+    let norm_path = if fed_path.starts_with("/") { fed_path.clone() } else { "/$fed_path" }
+    let full_url = "$base$norm_path"
+
+    let is_post = method == "POST"
+    if !is_post && method != "GET" {
+        return .Err("unsupported federation HTTP method: $method")
+    }
+
+    let payload_body = if is_post { body_str } else { "" }
+    let canonical = collective.core.federation_canonical_payload(
+        method,
+        norm_path,
+        now_s,
+        clean_nonce,
+        clean_slug,
+        payload_body,
+    )
+    let sig_hex = match collective.core.ed25519_sign_hex(seed_hex, canonical) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+
+    let req0 = if is_post {
+        http.ClientRequest.post(full_url).with_json_body(body_str)
+    } else {
+        http.ClientRequest.get(full_url)
+    }
+    let req_lim = if max_resp_bytes > 0u64 {
+        req0.with_timeout(timeout).with_max_response_bytes(max_resp_bytes)
+    } else {
+        req0.with_timeout(timeout)
+    }
+
+    let signed: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let r1 = req_lim.with_header(collective.core.FED_HDR_SLUG, clean_slug)?
+        let r2 = r1.with_header(collective.core.FED_HDR_PUB, clean_pub)?
+        let r3 = r2.with_header(collective.core.FED_HDR_TIMESTAMP, "$now_s")?
+        let r4 = r3.with_header(collective.core.FED_HDR_NONCE, clean_nonce)?
+        let r5 = r4.with_header(collective.core.FED_HDR_SIGNATURE, sig_hex)?
+        r5.with_header(collective.core.FED_HDR_HOPS, "1")?
+    }
+    match move signed {
+        .Ok(r) => .Ok(move r),
+        .Err(_) => .Err("failed to attach federation request headers"),
+    }
+}
+
+pub fn verify_federation_request(
+    state: Shared<Mutex<RuntimeState>>,
+    req: http.Request,
+    method: str,
+    path: str,
+    body_bytes: [u8],
+    require_inference: bool,
+) -> Result<collective.core.FederationPeer, http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if check_fed_hops(req) is .Some(hop_err) {
+        return .Err(hop_err)
+    }
+
+    let slug_hdr = (req.header(collective.core.FED_HDR_SLUG) ?? "").trim()
+    let ts_hdr = (req.header(collective.core.FED_HDR_TIMESTAMP) ?? "").trim()
+    let nonce_hdr = (req.header(collective.core.FED_HDR_NONCE) ?? "").trim()
+    let sig_hdr = std.text.ascii_lower_str((req.header(collective.core.FED_HDR_SIGNATURE) ?? "").trim())
+    let pub_hdr = std.text.ascii_lower_str((req.header(collective.core.FED_HDR_PUB) ?? "").trim())
+
+    let now_s = collective.core.now_epoch_s()
+    let now_ns = std.sys.Clock.now()
+
+    Shared.with_mutex(state) { mut st =>
+        if slug_hdr.is_empty() || ts_hdr.is_empty() || nonce_hdr.is_empty() || sig_hdr.is_empty() || nonce_hdr.len() > 256u64 {
+            return .Err(fed_auth_fail_locked(mut st, req, now_ns, ("unauthorized", "Missing federation authentication headers")))
+        }
+
+        let ts = match (try std.num.parse_i64(ts_hdr)).ok() {
+            .Some(v) => v,
+            .None => return .Err(fed_auth_fail_locked(mut st, req, now_ns, ("invalid_timestamp", "Invalid federation timestamp header"))),
+        }
+        let skew = if now_s >= ts { now_s - ts } else { ts - now_s }
+        if skew > collective.core.FED_MAX_SKEW_S {
+            return .Err(fed_auth_fail_locked(mut st, req, now_ns, ("timestamp_skew", "Federation request timestamp outside allowed clock-skew window")))
+        }
+
+        let peer_opt = match (try collective.core.get_federation_peer_by_slug(mut st.db, slug_hdr)) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(fed_store_err_response(e)),
+        }
+        let peer = match peer_opt {
+            .Some(p) => p,
+            .None => return .Err(fed_auth_fail_locked(mut st, req, now_ns, ("unknown_peer", "Unknown federation peer"))),
+        }
+
+        let pinned_pk = std.text.ascii_lower_str(peer.public_key_hex.trim())
+        if pinned_pk.is_empty() || !collective.core.is_valid_ed25519_hex(pinned_pk) {
+            return .Err(fed_auth_fail_locked(mut st, req, now_ns, ("unverified_peer", "Federation peer does not have a pinned Ed25519 public key")))
+        }
+        if !pub_hdr.is_empty() {
+            if !collective.core.is_valid_ed25519_hex(pub_hdr) || !collective.core.ct_str_eq(pinned_pk, pub_hdr) {
+                return .Err(fed_auth_fail_locked(mut st, req, now_ns, ("key_mismatch", "Federation public key header does not match pinned key")))
+            }
+        }
+
+        let canonical = collective.core.federation_canonical_payload(
+            method,
+            path,
+            ts,
+            nonce_hdr,
+            peer.slug,
+            body_bytes,
+        )
+        if !collective.core.ed25519_verify_hex(pinned_pk, canonical, sig_hdr) {
+            return .Err(fed_auth_fail_locked(mut st, req, now_ns, ("invalid_signature", "Invalid federation Ed25519 signature")))
+        }
+
+        if !st.fed_nonces.check_and_insert(peer.slug, nonce_hdr, now_s) {
+            return .Err(fed_auth_fail_locked(mut st, req, now_ns, ("replay_detected", "Federation request nonce replay detected")))
+        }
+
+        if peer.status != "active" {
+            return .Err(http.Response.error_json(403, "peer_not_active", "Federation peer status is '${peer.status}'"))
+        }
+
+        if require_inference {
+            let dir_ok = peer.direction == "mutual" || peer.direction == "inbound"
+            if !dir_ok || !peer.share_inference {
+                return .Err(http.Response.error_json(403, "inference_not_permitted", "Federation peer is not permitted for inbound inference"))
+            }
+        }
+
+        .Ok(peer)
+    }
+}
+
+pub fn handle_federation_identity(
+    state: Shared<Mutex<RuntimeState>>,
+) -> http.Response needs { std.sys.Fs, std.sys.Stdio } {
+    let res: Result<collective.core.InstanceInfo, collective.core.StoreError> = try {
+        Shared.with_mutex(state) { mut st =>
+            collective.core.get_instance_info(mut st.db)?
+        }
+    }
+    match res {
+        .Ok(info) => {
+            let dto = collective.core.FederationIdentityResponse {
+                instance_id: info.instance_id,
+                name: info.name,
+                slug: info.slug,
+                public_url: info.public_url,
+                public_key_hex: info.ed25519_pub_hex,
+                protocol_version: "1",
+                version: info.version,
+            }
+            http.Response.json(200, dto)
+        },
+        .Err(e) => fed_store_err_response(e),
+    }
+}
+
+pub fn handle_federation_handshake(
+    state: Shared<Mutex<RuntimeState>>,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if check_fed_hops(req) is .Some(hop_err) {
+        return hop_err
+    }
+
+    let now_s = collective.core.now_epoch_s()
+    let now_ns = std.sys.Clock.now()
+
+    let (rate_blocked, listen_port, allow_private_nodes) = Shared.with_mutex(state) { mut st =>
+        let rkey = fed_rate_key(req, st.trusted_proxies.view_of())
+        (st.auth_limiter.check(rkey, now_ns), st.listen_port, st.allow_private_nodes)
+    }
+    if rate_blocked is .Some(retry_s) {
+        return fed_rate_limited_response(retry_s)
+    }
+
+    let raw_body = req.body_bytes()
+    let body = match (try std.json.decode_bytes<collective.core.FederationHandshakeRequest>(raw_body)) {
+        .Ok(v) => v,
+        .Err(bad) => return http.Response.error_json(400, "invalid_json", bad.format()),
+    }
+
+    let clean_name = body.name.trim()
+    let clean_slug = body.slug.trim()
+    let clean_url = body.public_url.trim()
+    let clean_pub = std.text.ascii_lower_str(body.public_key_hex.trim())
+
+    if clean_name.is_empty() || clean_slug.is_empty() || clean_url.is_empty() {
+        return http.Response.error_json(400, "bad_input", "handshake name, slug, and public_url are required")
+    }
+    if validate_upstream_endpoint_url(clean_url, listen_port, allow_private_nodes) is .Err(msg) {
+        return http.Response.error_json(400, "bad_input", msg)
+    }
+    if !collective.core.is_valid_ed25519_hex(clean_pub) {
+        return http.Response.error_json(400, "bad_input", "invalid public_key_hex: must be 64 hex characters")
+    }
+
+    let hdr_slug = (req.header(collective.core.FED_HDR_SLUG) ?? "").trim()
+    let hdr_pub = std.text.ascii_lower_str((req.header(collective.core.FED_HDR_PUB) ?? "").trim())
+    let hdr_ts = (req.header(collective.core.FED_HDR_TIMESTAMP) ?? "").trim()
+    let req_nonce = (req.header(collective.core.FED_HDR_NONCE) ?? "").trim()
+    let hdr_sig = std.text.ascii_lower_str((req.header(collective.core.FED_HDR_SIGNATURE) ?? "").trim())
+
+    if hdr_slug.is_empty() || hdr_ts.is_empty() || req_nonce.is_empty() || hdr_sig.is_empty() || req_nonce.len() > 256u64 {
+        return http.Response.error_json(401, "unauthorized", "Missing federation handshake signature headers")
+    }
+    if hdr_slug != clean_slug {
+        return http.Response.error_json(401, "slug_mismatch", "X-Collective-Fed-Slug header does not match handshake body slug")
+    }
+    if !hdr_pub.is_empty() && !collective.core.ct_str_eq(hdr_pub, clean_pub) {
+        return http.Response.error_json(401, "key_mismatch", "X-Collective-Fed-Pub header does not match handshake body public_key_hex")
+    }
+
+    let ts = match (try std.num.parse_i64(hdr_ts)).ok() {
+        .Some(v) => v,
+        .None => return http.Response.error_json(401, "invalid_timestamp", "Invalid federation timestamp header"),
+    }
+    let skew = if now_s >= ts { now_s - ts } else { ts - now_s }
+    if skew > collective.core.FED_MAX_SKEW_S {
+        return http.Response.error_json(401, "timestamp_skew", "Federation handshake timestamp outside allowed clock-skew window")
+    }
+
+    let canonical = collective.core.federation_canonical_payload(
+        "POST",
+        "/federation/v1/handshake",
+        ts,
+        req_nonce,
+        clean_slug,
+        raw_body,
+    )
+    if !collective.core.ed25519_verify_hex(clean_pub, canonical, hdr_sig) {
+        return http.Response.error_json(401, "invalid_signature", "Invalid handshake Ed25519 proof-of-possession signature")
+    }
+
+    let new_id = match (try collective.core.new_id("peer")) {
+        .Ok(id) => id,
+        .Err(_) => return http.Response.error_json(500, "crypto_error", "CSPRNG failure generating peer identifier"),
+    }
+
+    Shared.with_mutex(state) { mut st =>
+        if !st.fed_nonces.check_and_insert(clean_slug, req_nonce, now_s) {
+            return http.Response.error_json(401, "replay_detected", "Federation handshake nonce replay detected")
+        }
+
+        let (local_info, seed_hex) = match (try collective.core.get_instance_signing_key(mut st.db)) {
+            .Ok(pair) => pair,
+            .Err(e) => return fed_store_err_response(e),
+        }
+
+        let (peer, accepted) = match (try collective.core.upsert_inbound_handshake_peer(mut st.db, new_id, body, now_s)) {
+            .Ok(pair) => pair,
+            .Err(e) => return fed_store_err_response(e),
+        }
+
+        if peer.status == "suspended" {
+            return http.Response.error_json(403, "peer_suspended", "Federation peer is suspended")
+        }
+
+        let ack_payload = collective.core.federation_handshake_ack_payload(
+            req_nonce,
+            local_info.slug,
+            local_info.ed25519_pub_hex,
+            now_s,
+        )
+        let ack_sig = match collective.core.ed25519_sign_hex(seed_hex, ack_payload) {
+            .Ok(sig) => sig,
+            .Err(_) => return http.Response.error_json(500, "crypto_error", "Failed to sign federation handshake ACK"),
+        }
+
+        let resp_dto = collective.core.FederationHandshakeResponse {
+            instance_id: local_info.instance_id,
+            name: local_info.name,
+            slug: local_info.slug,
+            public_url: local_info.public_url,
+            public_key_hex: local_info.ed25519_pub_hex,
+            status: peer.status,
+            accepted,
+            share_inference: peer.share_inference,
+            share_compute: peer.share_compute,
+            max_inbound_concurrency: peer.max_inbound_concurrency,
+            max_outbound_concurrency: peer.max_outbound_concurrency,
+            timestamp_s: now_s,
+            response_signature_hex: ack_sig,
+        }
+        let code: u16 = if accepted { 200u16 } else { 202u16 }
+        http.Response.json(code, resp_dto)
+    }
+}
+
+pub fn handle_federation_catalog(
+    state: Shared<Mutex<RuntimeState>>,
+    req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let peer = match verify_federation_request(state, req, "GET", "/federation/v1/catalog", "", true) {
+        .Ok(p) => p,
+        .Err(r) => return r,
+    }
+
+    let now_s = collective.core.now_epoch_s()
+    let fed_key_id = "fed_in:${peer.id}"
+
+    let res: Result<collective.core.FederationCatalogResponse, collective.core.StoreError> = try {
+        Shared.with_mutex(state) { mut st =>
+            let info = collective.core.get_instance_info(mut st.db)?
+            let nodes = collective.core.list_nodes(mut st.db)?
+            let idx_map: Map<str, u64> = Map.new()
+            let ads: Vec<collective.core.FederationModelAd> = []
+
+            for ni in 0u64..nodes.len() {
+                let n = nodes[ni]
+                if !n.enabled || n.status != "online" { continue }
+                if n.visibility == "private" { continue }
+                if collective.core.is_federated_node(n) || n.backend_type == "collective_federation" { continue }
+                if collective.core.is_tunnel_stale(n, now_s, st.stale_node_seconds) { continue }
+
+                let n_active = st.slots.node_active(n.id)
+                let n_rem: i64 = if n.max_concurrency > 0 {
+                    std.num.max<i64>(0, n.max_concurrency - n_active)
+                } else {
+                    peer.max_inbound_concurrency
+                }
+
+                for mi in 0u64..n.models.len() {
+                    let m = n.models[mi]
+                    if !m.enabled { continue }
+                    let mid = m.public_model_id.trim()
+                    if mid.is_empty() { continue }
+
+                    let m_active = st.slots.model_active(m.id)
+                    let m_rem: i64 = if m.max_concurrency > 0 {
+                        std.num.max<i64>(0, m.max_concurrency - m_active)
+                    } else {
+                        n_rem
+                    }
+                    let contrib_slots: i64 = if n.max_concurrency > 0 && m.max_concurrency > 0 {
+                        std.num.min<i64>(n_rem, m_rem)
+                    } else if m.max_concurrency > 0 {
+                        m_rem
+                    } else {
+                        std.num.max<i64>(0, n_rem)
+                    }
+                    let ctx_len: i64 = if m.context_length > 0 { m.context_length } else { 32768 }
+
+                    match idx_map.lookup(mid) {
+                        .Some(pos) => {
+                            let cur = ads[pos].clone()
+                            let next_ctx = if ctx_len > cur.context_length { ctx_len } else { cur.context_length }
+                            let next_lat = if n.avg_latency_ms > 0 {
+                                if cur.avg_latency_ms <= 0 { n.avg_latency_ms } else { (cur.avg_latency_ms + n.avg_latency_ms) / 2 }
+                            } else {
+                                cur.avg_latency_ms
+                            }
+                            ads[pos] = collective.core.FederationModelAd {
+                                model_id: cur.model_id,
+                                context_length: next_ctx,
+                                available_slots: cur.available_slots + contrib_slots,
+                                avg_latency_ms: next_lat,
+                                supports_streaming: cur.supports_streaming || m.supports_streaming,
+                                supports_tools: cur.supports_tools || m.supports_tools,
+                                supports_completions: cur.supports_completions || m.supports_completions,
+                                supports_embeddings: cur.supports_embeddings || m.supports_embeddings,
+                                supports_vision: cur.supports_vision || m.supports_vision,
+                                supports_reasoning: cur.supports_reasoning || m.supports_reasoning,
+                            }
+                        },
+                        .None => {
+                            let pos = ads.len()
+                            let owned_mid = mid.clone()
+                            idx_map.insert(owned_mid.clone(), pos)
+                            ads.push(collective.core.FederationModelAd {
+                                model_id: owned_mid,
+                                context_length: ctx_len,
+                                available_slots: contrib_slots,
+                                avg_latency_ms: if n.avg_latency_ms > 0 { n.avg_latency_ms } else { 0 },
+                                supports_streaming: m.supports_streaming,
+                                supports_tools: m.supports_tools,
+                                supports_completions: m.supports_completions,
+                                supports_embeddings: m.supports_embeddings,
+                                supports_vision: m.supports_vision,
+                                supports_reasoning: m.supports_reasoning,
+                            })
+                        },
+                    }
+                }
+            }
+
+            let active_in = st.slots.key_active(fed_key_id)
+            collective.core.FederationCatalogResponse {
+                instance_slug: info.slug,
+                generated_at: now_s,
+                max_inbound_concurrency: peer.max_inbound_concurrency,
+                active_inbound_slots: active_in,
+                models: ads,
+            }
+        }
+    }
+
+    match res {
+        .Ok(cat) => http.Response.json(200, cat),
+        .Err(e) => fed_store_err_response(e),
+    }
+}
+
+priv struct SyncOutcomeSpec {
+    peer_id: str
+    remote_status: str
+    handshake_verified: bool
+    error_msg: str
+}
+
+priv fn finalize_sync_error(
+    state: Shared<Mutex<RuntimeState>>,
+    spec: SyncOutcomeSpec,
+    fallback_peer: collective.core.FederationPeer,
+) -> collective.core.FederationSyncResult needs { std.sys.Fs } {
+    let refreshed = Shared.with_mutex(state) { mut st =>
+        let _ = try collective.core.record_federation_peer_sync(mut st.db, spec.peer_id, 0, spec.error_msg, "")
+        (try collective.core.get_federation_peer(mut st.db, spec.peer_id)).ok() ?? .None
+    }
+    let out_peer = match refreshed {
+        .Some(p) => p,
+        .None => {
+            let copy = fallback_peer.clone()
+            copy.last_error = spec.error_msg.clone()
+            copy
+        },
+    }
+    collective.core.FederationSyncResult {
+        peer: out_peer,
+        models_synced: 0,
+        remote_status: spec.remote_status.clone(),
+        handshake_verified: spec.handshake_verified,
+        error: spec.error_msg.clone(),
+    }
+}
+
+pub fn sync_federation_peer_by_id(
+    state: Shared<Mutex<RuntimeState>>,
+    peer_id: str,
+) -> Result<collective.core.FederationSyncResult, http.Response> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    let init_res: Result<(collective.core.FederationPeer, collective.core.InstanceInfo, str, u16, bool), http.Response> = Shared.with_mutex(state) { mut st =>
+        let peer_opt = match (try collective.core.get_federation_peer(mut st.db, peer_id)) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(fed_store_err_response(e)),
+        }
+        let peer = peer_opt ?? return .Err(http.Response.error_json(404, "not_found", "federation_peer not found"))
+        let (local_info, seed_hex) = match (try collective.core.get_instance_signing_key(mut st.db)) {
+            .Ok(pair) => pair,
+            .Err(e) => return .Err(fed_store_err_response(e)),
+        }
+        .Ok((peer, local_info, seed_hex, st.listen_port, st.allow_private_nodes))
+    }
+
+    let (peer, local_info, seed_hex, listen_port, allow_private_nodes) = match init_res {
+        .Ok(tup) => tup,
+        .Err(resp) => return .Err(resp),
+    }
+
+    if validate_upstream_endpoint_url(peer.endpoint_url, listen_port, allow_private_nodes) is .Err(msg) {
+        return .Err(http.Response.error_json(400, "bad_input", msg))
+    }
+
+    let req_nonce = match (try collective.core.random_hex(16)) {
+        .Ok(n) => n,
+        .Err(_) => {
+            return .Ok(finalize_sync_error(state, SyncOutcomeSpec {
+                peer_id: peer.id.clone(),
+                remote_status: "",
+                handshake_verified: false,
+                error_msg: "CSPRNG failure generating handshake nonce",
+            }, peer))
+        },
+    }
+
+    let hs_req_dto = collective.core.FederationHandshakeRequest {
+        instance_id: local_info.instance_id.clone(),
+        name: local_info.name.clone(),
+        slug: local_info.slug.clone(),
+        public_url: local_info.public_url.clone(),
+        public_key_hex: local_info.ed25519_pub_hex.clone(),
+        direction: peer.direction.clone(),
+        share_inference: peer.share_inference,
+        share_compute: peer.share_compute,
+        max_inbound_concurrency: peer.max_inbound_concurrency,
+        max_outbound_concurrency: peer.max_outbound_concurrency,
+    }
+    let hs_body = std.json.encode(hs_req_dto)
+    let hs_now = collective.core.now_epoch_s()
+    let sync_timeout = http.ClientTimeout {
+        connect_ms: 5000,
+        headers_ms: 10_000,
+        total_ms: 15_000,
+        idle_ms: 10_000,
+    }
+
+    let hs_client_req = match build_signed_federation_request(
+        "POST",
+        peer.endpoint_url,
+        "/federation/v1/handshake",
+        hs_body,
+        local_info.clone(),
+        seed_hex,
+        hs_now,
+        req_nonce,
+        sync_timeout,
+        1024 * 1024u64,
+    ) {
+        .Ok(r) => move r,
+        .Err(e) => {
+            return .Ok(finalize_sync_error(state, SyncOutcomeSpec {
+                peer_id: peer.id.clone(),
+                remote_status: "",
+                handshake_verified: false,
+                error_msg: e,
+            }, peer))
+        },
+    }
+
+    let hs_resp = match (try http.Client.execute(hs_client_req)) {
+        .Ok(r) => r,
+        .Err(cerr) => {
+            let desc = cerr.describe()
+            return .Ok(finalize_sync_error(state, SyncOutcomeSpec {
+                peer_id: peer.id.clone(),
+                remote_status: "",
+                handshake_verified: false,
+                error_msg: "Handshake request failed: $desc",
+            }, peer))
+        },
+    }
+
+    if hs_resp.status != 200u16 && hs_resp.status != 202u16 {
+        return .Ok(finalize_sync_error(state, SyncOutcomeSpec {
+            peer_id: peer.id.clone(),
+            remote_status: "",
+            handshake_verified: false,
+            error_msg: "Remote handshake returned HTTP ${hs_resp.status}",
+        }, peer))
+    }
+
+    let hs_dto = match (try std.json.decode_bytes<collective.core.FederationHandshakeResponse>(hs_resp.bytes())) {
+        .Ok(d) => d,
+        .Err(bad) => {
+            return .Ok(finalize_sync_error(state, SyncOutcomeSpec {
+                peer_id: peer.id.clone(),
+                remote_status: "",
+                handshake_verified: false,
+                error_msg: "Invalid handshake response JSON: ${bad.format()}",
+            }, peer))
+        },
+    }
+
+    let remote_pk = std.text.ascii_lower_str(hs_dto.public_key_hex.trim())
+    if !collective.core.is_valid_ed25519_hex(remote_pk) {
+        return .Ok(finalize_sync_error(state, SyncOutcomeSpec {
+            peer_id: peer.id.clone(),
+            remote_status: hs_dto.status,
+            handshake_verified: false,
+            error_msg: "Remote hub returned invalid Ed25519 public key",
+        }, peer))
+    }
+
+    let local_pk = std.text.ascii_lower_str(peer.public_key_hex.trim())
+    if !local_pk.is_empty() && !collective.core.ct_str_eq(local_pk, remote_pk) {
+        return .Ok(finalize_sync_error(state, SyncOutcomeSpec {
+            peer_id: peer.id.clone(),
+            remote_status: hs_dto.status,
+            handshake_verified: false,
+            error_msg: "Remote public key mismatch against pinned peer key",
+        }, peer))
+    }
+
+    let ack_now = collective.core.now_epoch_s()
+    let ack_skew = if ack_now >= hs_dto.timestamp_s { ack_now - hs_dto.timestamp_s } else { hs_dto.timestamp_s - ack_now }
+    if ack_skew > collective.core.FED_MAX_SKEW_S {
+        return .Ok(finalize_sync_error(state, SyncOutcomeSpec {
+            peer_id: peer.id.clone(),
+            remote_status: hs_dto.status,
+            handshake_verified: false,
+            error_msg: "Remote handshake ACK timestamp outside allowed clock-skew window",
+        }, peer))
+    }
+
+    let remote_slug = hs_dto.slug.trim()
+    if remote_slug.is_empty() {
+        return .Ok(finalize_sync_error(state, SyncOutcomeSpec {
+            peer_id: peer.id.clone(),
+            remote_status: hs_dto.status,
+            handshake_verified: false,
+            error_msg: "Remote handshake response missing slug",
+        }, peer))
+    }
+
+    let ack_sig = std.text.ascii_lower_str(hs_dto.response_signature_hex.trim())
+    let ack_payload = collective.core.federation_handshake_ack_payload(
+        req_nonce,
+        remote_slug,
+        remote_pk,
+        hs_dto.timestamp_s,
+    )
+    if !collective.core.ed25519_verify_hex(remote_pk, ack_payload, ack_sig) {
+        return .Ok(finalize_sync_error(state, SyncOutcomeSpec {
+            peer_id: peer.id.clone(),
+            remote_status: hs_dto.status,
+            handshake_verified: false,
+            error_msg: "Invalid remote handshake ACK signature",
+        }, peer))
+    }
+
+    // Re-check pinned key under lock and pin remote_pk if local key is still empty (TOFU)
+    let pin_res: Result<collective.core.FederationPeer, str> = Shared.with_mutex(state) { mut st =>
+        let cur_opt = (try collective.core.get_federation_peer(mut st.db, peer.id)).ok() ?? .None
+        let cur = cur_opt ?? return .Err("Federation peer was deleted during sync")
+        let cur_pk = std.text.ascii_lower_str(cur.public_key_hex.trim())
+        if !cur_pk.is_empty() && !collective.core.ct_str_eq(cur_pk, remote_pk) {
+            let _ = try collective.core.record_federation_peer_sync(mut st.db, peer.id, 0, "Remote public key mismatch against pinned peer key", "")
+            return .Err("Remote public key mismatch against pinned peer key")
+        }
+        let _ = try collective.core.record_federation_peer_sync(mut st.db, peer.id, 0, "", remote_pk)
+        let after = ((try collective.core.get_federation_peer(mut st.db, peer.id)).ok() ?? .None) ?? cur
+        .Ok(after)
+    }
+
+    let pinned_peer = match pin_res {
+        .Ok(p) => p,
+        .Err(err_msg) => {
+            return .Ok(finalize_sync_error(state, SyncOutcomeSpec {
+                peer_id: peer.id.clone(),
+                remote_status: hs_dto.status,
+                handshake_verified: false,
+                error_msg: err_msg,
+            }, peer))
+        },
+    }
+
+    let remote_active = hs_dto.accepted && hs_dto.status == "active"
+    let should_pull_catalog = remote_active
+        && pinned_peer.status == "active"
+        && pinned_peer.share_inference
+        && pinned_peer.direction != "inbound"
+
+    if !should_pull_catalog {
+        let final_peer = if remote_active && pinned_peer.status == "active" {
+            let done_s = collective.core.now_epoch_s()
+            Shared.with_mutex(state) { mut st =>
+                let _ = try collective.core.record_federation_peer_sync(mut st.db, pinned_peer.id, done_s, "", remote_pk)
+                ((try collective.core.get_federation_peer(mut st.db, pinned_peer.id)).ok() ?? .None) ?? pinned_peer.clone()
+            }
+        } else {
+            pinned_peer
+        }
+        return .Ok(collective.core.FederationSyncResult {
+            peer: final_peer,
+            models_synced: 0,
+            remote_status: hs_dto.status,
+            handshake_verified: true,
+            error: "",
+        })
+    }
+
+    if validate_upstream_endpoint_url(pinned_peer.endpoint_url, listen_port, allow_private_nodes) is .Err(msg) {
+        return .Ok(finalize_sync_error(state, SyncOutcomeSpec {
+            peer_id: pinned_peer.id.clone(),
+            remote_status: hs_dto.status,
+            handshake_verified: true,
+            error_msg: msg,
+        }, pinned_peer))
+    }
+
+    let cat_nonce = match (try collective.core.random_hex(16)) {
+        .Ok(n) => n,
+        .Err(_) => {
+            return .Ok(finalize_sync_error(state, SyncOutcomeSpec {
+                peer_id: pinned_peer.id.clone(),
+                remote_status: hs_dto.status,
+                handshake_verified: true,
+                error_msg: "CSPRNG failure generating catalog nonce",
+            }, pinned_peer))
+        },
+    }
+
+    let cat_now = collective.core.now_epoch_s()
+    let cat_req = match build_signed_federation_request(
+        "GET",
+        pinned_peer.endpoint_url,
+        "/federation/v1/catalog",
+        "",
+        local_info,
+        seed_hex,
+        cat_now,
+        cat_nonce,
+        sync_timeout,
+        4 * 1024 * 1024u64,
+    ) {
+        .Ok(r) => move r,
+        .Err(e) => {
+            return .Ok(finalize_sync_error(state, SyncOutcomeSpec {
+                peer_id: pinned_peer.id.clone(),
+                remote_status: hs_dto.status,
+                handshake_verified: true,
+                error_msg: e,
+            }, pinned_peer))
+        },
+    }
+
+    let cat_resp = match (try http.Client.execute(cat_req)) {
+        .Ok(r) => r,
+        .Err(cerr) => {
+            let desc = cerr.describe()
+            return .Ok(finalize_sync_error(state, SyncOutcomeSpec {
+                peer_id: pinned_peer.id.clone(),
+                remote_status: hs_dto.status,
+                handshake_verified: true,
+                error_msg: "Catalog request failed: $desc",
+            }, pinned_peer))
+        },
+    }
+
+    if cat_resp.status != 200u16 {
+        return .Ok(finalize_sync_error(state, SyncOutcomeSpec {
+            peer_id: pinned_peer.id.clone(),
+            remote_status: hs_dto.status,
+            handshake_verified: true,
+            error_msg: "Remote catalog returned HTTP ${cat_resp.status}",
+        }, pinned_peer))
+    }
+
+    let cat_dto = match (try std.json.decode_bytes<collective.core.FederationCatalogResponse>(cat_resp.bytes())) {
+        .Ok(d) => d,
+        .Err(bad) => {
+            return .Ok(finalize_sync_error(state, SyncOutcomeSpec {
+                peer_id: pinned_peer.id.clone(),
+                remote_status: hs_dto.status,
+                handshake_verified: true,
+                error_msg: "Invalid catalog response JSON: ${bad.format()}",
+            }, pinned_peer))
+        },
+    }
+
+    let sync_done_s = collective.core.now_epoch_s()
+    let saved_res: Result<(collective.core.FederationPeer, i64), collective.core.StoreError> = try {
+        Shared.with_mutex(state) { mut st =>
+            let cnt = collective.core.replace_federation_models(mut st.db, pinned_peer.id, cat_dto.models.view_of(), sync_done_s)?
+            collective.core.record_federation_peer_sync(mut st.db, pinned_peer.id, sync_done_s, "", remote_pk)?
+            let updated = collective.core.get_federation_peer(mut st.db, pinned_peer.id)?
+                ?? fail collective.core.StoreError.NotFound { entity: "federation_peer" }
+            (updated, cnt)
+        }
+    }
+
+    match saved_res {
+        .Ok((final_peer, cnt)) => .Ok(collective.core.FederationSyncResult {
+            peer: final_peer,
+            models_synced: cnt,
+            remote_status: hs_dto.status,
+            handshake_verified: true,
+            error: "",
+        }),
+        .Err(e) => .Err(fed_store_err_response(e)),
+    }
+}
+
+pub fn sync_active_federation_peers(
+    state: Shared<Mutex<RuntimeState>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client } {
+    let peer_ids: Vec<str> = Shared.with_mutex(state) { mut st =>
+        if st.shutdown {
+            return []
+        }
+        let peers = (try collective.core.list_federation_peers(mut st.db)).ok() ?? []
+        let ids: Vec<str> = []
+        for i in 0u64..peers.len() {
+            let p = peers[i]
+            if p.status == "active" && p.share_inference && p.direction != "inbound" {
+                ids.push(p.id.clone())
+            }
+        }
+        ids
+    }
+
+    for i in 0u64..peer_ids.len() {
+        let stopping = Shared.with_mutex(state) { st => st.shutdown }
+        if stopping {
+            return
+        }
+        let _ = sync_federation_peer_by_id(state, peer_ids[i])
+    }
+}

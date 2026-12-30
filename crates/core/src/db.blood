@@ -299,15 +299,23 @@ pub fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError
             max_inbound_concurrency INTEGER NOT NULL DEFAULT 8,
             max_outbound_concurrency INTEGER NOT NULL DEFAULT 8,
             last_sync_at INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            last_error TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS federation_models (
             peer_id TEXT NOT NULL,
             remote_model_id TEXT NOT NULL,
             local_alias TEXT NOT NULL,
+            context_length INTEGER NOT NULL DEFAULT 32768,
             available_slots INTEGER NOT NULL DEFAULT 0,
             avg_latency_ms INTEGER NOT NULL DEFAULT 0,
+            supports_streaming INTEGER NOT NULL DEFAULT 1,
+            supports_tools INTEGER NOT NULL DEFAULT 1,
+            supports_completions INTEGER NOT NULL DEFAULT 1,
+            supports_embeddings INTEGER NOT NULL DEFAULT 0,
+            supports_vision INTEGER NOT NULL DEFAULT 0,
+            supports_reasoning INTEGER NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL,
             PRIMARY KEY (peer_id, remote_model_id)
         );
@@ -359,6 +367,16 @@ pub fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError
     try_alter(mut db, "ALTER TABLE node_models ADD COLUMN supports_vision INTEGER NOT NULL DEFAULT 0")
     try_alter(mut db, "ALTER TABLE node_models ADD COLUMN supports_reasoning INTEGER NOT NULL DEFAULT 0")
 
+    try_alter(mut db, "ALTER TABLE federation_peers ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
+
+    try_alter(mut db, "ALTER TABLE federation_models ADD COLUMN context_length INTEGER NOT NULL DEFAULT 32768")
+    try_alter(mut db, "ALTER TABLE federation_models ADD COLUMN supports_streaming INTEGER NOT NULL DEFAULT 1")
+    try_alter(mut db, "ALTER TABLE federation_models ADD COLUMN supports_tools INTEGER NOT NULL DEFAULT 1")
+    try_alter(mut db, "ALTER TABLE federation_models ADD COLUMN supports_completions INTEGER NOT NULL DEFAULT 1")
+    try_alter(mut db, "ALTER TABLE federation_models ADD COLUMN supports_embeddings INTEGER NOT NULL DEFAULT 0")
+    try_alter(mut db, "ALTER TABLE federation_models ADD COLUMN supports_vision INTEGER NOT NULL DEFAULT 0")
+    try_alter(mut db, "ALTER TABLE federation_models ADD COLUMN supports_reasoning INTEGER NOT NULL DEFAULT 0")
+
     exec_sql(mut db, """
         CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
         CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
@@ -397,8 +415,14 @@ pub fn ensure_instance_config(
             setup_required: user_count == 0,
         }
     }
-    let inst_id = (try new_id("inst")).ok() ?? "inst_collective"
-    let kp = (try generate_ed25519_keypair()).ok() ?? ("0000000000000000000000000000000000000000000000000000000000000000", "0000000000000000000000000000000000000000000000000000000000000000")
+    let inst_id = match (try new_id("inst")) {
+        .Ok(id) => id,
+        .Err(_) => fail StoreError.Sql { detail: "CSPRNG failure generating instance identity" },
+    }
+    let kp = match (try generate_ed25519_keypair()) {
+        .Ok(pair) => pair,
+        .Err(_) => fail StoreError.Sql { detail: "CSPRNG failure generating instance identity" },
+    }
     let now = now_epoch_s()
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(inst_id),
@@ -420,6 +444,25 @@ pub fn ensure_instance_config(
         version: VERSION,
         setup_required: user_count == 0,
     }
+}
+
+pub fn get_instance_signing_key(mut db: bsqlite.Database) -> (InstanceInfo, str) needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_p(mut db, "SELECT instance_id, name, slug, public_url, ed25519_pub_hex, ed25519_seed_hex FROM instance_config WHERE id = 1", [])?
+    let user_count = count_users(mut db)?
+    if rows.len() == 0 {
+        fail StoreError.NotFound { entity: "instance_config" }
+    }
+    let info = InstanceInfo {
+        instance_id: cell_str(rows, 0, 0),
+        name: cell_str(rows, 0, 1),
+        slug: cell_str(rows, 0, 2),
+        public_url: cell_str(rows, 0, 3),
+        ed25519_pub_hex: cell_str(rows, 0, 4),
+        org: ORG,
+        version: VERSION,
+        setup_required: user_count == 0,
+    }
+    (info, cell_str(rows, 0, 5))
 }
 
 pub fn get_instance_info(mut db: bsqlite.Database) -> InstanceInfo needs { std.sys.Fs } fails { StoreError } {
@@ -2135,47 +2178,50 @@ pub fn update_training_job_status(mut db: bsqlite.Database, id: str, status: str
 
 // --- Federation Peers (Pillar 3) ---
 
-pub fn create_federation_peer(mut db: bsqlite.Database, id: str, req: CreateFederationPeerRequest, now: i64) -> FederationPeer needs { std.sys.Fs } fails { StoreError } {
-    let dir = if req.direction.is_empty() { "mutual" } else { req.direction }
-    let status = if req.public_key_hex.trim().is_empty() { "pending" } else { "active" }
-    let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(id),
-        bsqlite.OwnedVal.text(req.name.trim()),
-        bsqlite.OwnedVal.text(req.slug.trim()),
-        bsqlite.OwnedVal.text(req.endpoint_url.trim()),
-        bsqlite.OwnedVal.text(req.public_key_hex.trim()),
-        bsqlite.OwnedVal.text(dir),
-        bsqlite.OwnedVal.text(status),
-        bsqlite.OwnedVal.Int(if req.share_inference { 1 } else { 0 }),
-        bsqlite.OwnedVal.Int(if req.share_compute { 1 } else { 0 }),
-        bsqlite.OwnedVal.Int(req.max_inbound_concurrency),
-        bsqlite.OwnedVal.Int(req.max_outbound_concurrency),
-        bsqlite.OwnedVal.Int(now),
-    ]
-    let _ = exec_p(mut db, "INSERT INTO federation_peers (id, name, slug, endpoint_url, public_key_hex, direction, status, share_inference, share_compute, max_inbound_concurrency, max_outbound_concurrency, last_sync_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)", params.view_of())?
-    FederationPeer {
-        id: id.clone(),
-        name: req.name.trim(),
-        slug: req.slug.trim(),
-        endpoint_url: req.endpoint_url.trim(),
-        public_key_hex: req.public_key_hex.trim(),
-        direction: dir.clone(),
-        status: status.clone(),
-        share_inference: req.share_inference,
-        share_compute: req.share_compute,
-        max_inbound_concurrency: req.max_inbound_concurrency,
-        max_outbound_concurrency: req.max_outbound_concurrency,
-        last_sync_at: 0,
-        created_at: now,
-    }
+priv const FED_PEER_SELECT_COLS: str = "id, name, slug, endpoint_url, public_key_hex, direction, status, share_inference, share_compute, max_inbound_concurrency, max_outbound_concurrency, last_sync_at, created_at, last_error"
+
+priv fn is_valid_fed_direction(dir: str) -> bool {
+    dir == "mutual" || dir == "inbound" || dir == "outbound"
 }
 
-pub fn list_federation_peers(mut db: bsqlite.Database) -> Vec<FederationPeer> needs { std.sys.Fs } fails { StoreError } {
-    let rows = query_p(mut db, "SELECT id, name, slug, endpoint_url, public_key_hex, direction, status, share_inference, share_compute, max_inbound_concurrency, max_outbound_concurrency, last_sync_at, created_at FROM federation_peers ORDER BY created_at DESC", [])?
+priv fn is_valid_fed_status(st: str) -> bool {
+    st == "pending" || st == "active" || st == "suspended"
+}
+
+priv fn list_federation_models_for_peer(mut db: bsqlite.Database, peer_id: str) -> Vec<FederationModel> needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_p(
+        mut db,
+        "SELECT peer_id, remote_model_id, local_alias, context_length, available_slots, avg_latency_ms, supports_streaming, supports_tools, supports_completions, supports_embeddings, supports_vision, supports_reasoning, updated_at FROM federation_models WHERE peer_id = ? ORDER BY local_alias ASC, remote_model_id ASC",
+        [bsqlite.OwnedVal.text(peer_id)],
+    )?
+    let out: Vec<FederationModel> = []
+    for i in 0u64..rows.len() {
+        out.push(FederationModel {
+            peer_id: cell_str(rows, i, 0),
+            remote_model_id: cell_str(rows, i, 1),
+            local_alias: cell_str(rows, i, 2),
+            context_length: cell_i64(rows, i, 3),
+            available_slots: cell_i64(rows, i, 4),
+            avg_latency_ms: cell_i64(rows, i, 5),
+            supports_streaming: cell_bool(rows, i, 6),
+            supports_tools: cell_bool(rows, i, 7),
+            supports_completions: cell_bool(rows, i, 8),
+            supports_embeddings: cell_bool(rows, i, 9),
+            supports_vision: cell_bool(rows, i, 10),
+            supports_reasoning: cell_bool(rows, i, 11),
+            updated_at: cell_i64(rows, i, 12),
+        })
+    }
+    out
+}
+
+priv fn hydrate_federation_peers(mut db: bsqlite.Database, rows: bsqlite.RowSet) -> Vec<FederationPeer> needs { std.sys.Fs } fails { StoreError } {
     let out: Vec<FederationPeer> = []
     for i in 0u64..rows.len() {
+        let pid = cell_str(rows, i, 0)
+        let models = list_federation_models_for_peer(mut db, pid)?
         out.push(FederationPeer {
-            id: cell_str(rows, i, 0),
+            id: pid,
             name: cell_str(rows, i, 1),
             slug: cell_str(rows, i, 2),
             endpoint_url: cell_str(rows, i, 3),
@@ -2188,32 +2234,400 @@ pub fn list_federation_peers(mut db: bsqlite.Database) -> Vec<FederationPeer> ne
             max_outbound_concurrency: cell_i64(rows, i, 10),
             last_sync_at: cell_i64(rows, i, 11),
             created_at: cell_i64(rows, i, 12),
+            last_error: cell_str(rows, i, 13),
+            models,
         })
     }
     out
 }
 
+pub fn create_federation_peer(mut db: bsqlite.Database, id: str, req: CreateFederationPeerRequest, now: i64) -> FederationPeer needs { std.sys.Fs } fails { StoreError } {
+    let name = req.name.trim()
+    let slug = req.slug.trim()
+    let endpoint_url = req.endpoint_url.trim()
+    if name.is_empty() || slug.is_empty() || endpoint_url.is_empty() {
+        fail StoreError.BadInput { detail: "federation peer name, slug, and endpoint_url are required" }
+    }
+    let dir = if req.direction.trim().is_empty() { "mutual" } else { std.text.ascii_lower_str(req.direction.trim()) }
+    if !is_valid_fed_direction(dir) {
+        fail StoreError.BadInput { detail: "invalid direction: must be mutual, inbound, or outbound" }
+    }
+    if req.max_inbound_concurrency < 0 || req.max_outbound_concurrency < 0 {
+        fail StoreError.BadInput { detail: "concurrency limits cannot be negative" }
+    }
+    let pub_hex = std.text.ascii_lower_str(req.public_key_hex.trim())
+    if !pub_hex.is_empty() && !is_valid_ed25519_hex(pub_hex) {
+        fail StoreError.BadInput { detail: "invalid public_key_hex: must be 64 hex characters" }
+    }
+    let existing = query_p(mut db, "SELECT id FROM federation_peers WHERE LOWER(slug) = LOWER(?)", [bsqlite.OwnedVal.text(slug)])?
+    if existing.len() > 0 {
+        fail StoreError.Conflict { detail: "federation peer slug already exists" }
+    }
+    let status = if pub_hex.is_empty() { "pending" } else { "active" }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text(slug),
+        bsqlite.OwnedVal.text(endpoint_url),
+        bsqlite.OwnedVal.text(pub_hex),
+        bsqlite.OwnedVal.text(dir),
+        bsqlite.OwnedVal.text(status),
+        bsqlite.OwnedVal.Int(if req.share_inference { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(if req.share_compute { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(req.max_inbound_concurrency),
+        bsqlite.OwnedVal.Int(req.max_outbound_concurrency),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let _ = exec_p(mut db, "INSERT INTO federation_peers (id, name, slug, endpoint_url, public_key_hex, direction, status, share_inference, share_compute, max_inbound_concurrency, max_outbound_concurrency, last_sync_at, created_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '')", params.view_of())?
+    FederationPeer {
+        id: id.clone(),
+        name,
+        slug,
+        endpoint_url,
+        public_key_hex: pub_hex,
+        direction: dir,
+        status: status.clone(),
+        share_inference: req.share_inference,
+        share_compute: req.share_compute,
+        max_inbound_concurrency: req.max_inbound_concurrency,
+        max_outbound_concurrency: req.max_outbound_concurrency,
+        last_sync_at: 0,
+        created_at: now,
+        last_error: "",
+        models: [],
+    }
+}
+
+pub fn list_federation_peers(mut db: bsqlite.Database) -> Vec<FederationPeer> needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_p(mut db, "SELECT $FED_PEER_SELECT_COLS FROM federation_peers ORDER BY created_at DESC", [])?
+    hydrate_federation_peers(mut db, rows)?
+}
+
+pub fn get_federation_peer(mut db: bsqlite.Database, id: str) -> Option<FederationPeer> needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_p(mut db, "SELECT $FED_PEER_SELECT_COLS FROM federation_peers WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
+    let peers = hydrate_federation_peers(mut db, rows)?
+    if peers.len() == 0 { return .None }
+    .Some(peers[0].clone())
+}
+
+pub fn get_federation_peer_by_slug(mut db: bsqlite.Database, slug: str) -> Option<FederationPeer> needs { std.sys.Fs } fails { StoreError } {
+    let clean = slug.trim()
+    if clean.is_empty() { return .None }
+    let rows = query_p(mut db, "SELECT $FED_PEER_SELECT_COLS FROM federation_peers WHERE LOWER(slug) = LOWER(?)", [bsqlite.OwnedVal.text(clean)])?
+    let peers = hydrate_federation_peers(mut db, rows)?
+    if peers.len() == 0 { return .None }
+    .Some(peers[0].clone())
+}
+
 pub fn update_federation_peer(mut db: bsqlite.Database, id: str, req: UpdateFederationPeerRequest) needs { std.sys.Fs } fails { StoreError } {
-    if !req.status.trim().is_empty() {
-        let _ = exec_p(mut db, "UPDATE federation_peers SET status = ? WHERE id = ?", [bsqlite.OwnedVal.text(req.status.trim()), bsqlite.OwnedVal.text(id)])?
+    let cur = get_federation_peer(mut db, id)? ?? fail StoreError.NotFound { entity: "federation_peer" }
+    let next_status = if req.status.trim().is_empty() {
+        cur.status
+    } else {
+        let st = std.text.ascii_lower_str(req.status.trim())
+        if !is_valid_fed_status(st) {
+            fail StoreError.BadInput { detail: "invalid status: must be pending, active, or suspended" }
+        }
+        st
     }
-    if req.share_inference is .Some(v) {
-        let _ = exec_p(mut db, "UPDATE federation_peers SET share_inference = ? WHERE id = ?", [bsqlite.OwnedVal.Int(if v { 1 } else { 0 }), bsqlite.OwnedVal.text(id)])?
+    let next_dir = if req.direction.trim().is_empty() {
+        cur.direction
+    } else {
+        let d = std.text.ascii_lower_str(req.direction.trim())
+        if !is_valid_fed_direction(d) {
+            fail StoreError.BadInput { detail: "invalid direction: must be mutual, inbound, or outbound" }
+        }
+        d
     }
-    if req.share_compute is .Some(v) {
-        let _ = exec_p(mut db, "UPDATE federation_peers SET share_compute = ? WHERE id = ?", [bsqlite.OwnedVal.Int(if v { 1 } else { 0 }), bsqlite.OwnedVal.text(id)])?
+    let next_url = if req.endpoint_url.trim().is_empty() {
+        cur.endpoint_url
+    } else {
+        req.endpoint_url.trim()
     }
-    if req.max_inbound_concurrency >= 0 {
-        let _ = exec_p(mut db, "UPDATE federation_peers SET max_inbound_concurrency = ? WHERE id = ?", [bsqlite.OwnedVal.Int(req.max_inbound_concurrency), bsqlite.OwnedVal.text(id)])?
+    let next_pub = if req.public_key_hex.trim().is_empty() {
+        cur.public_key_hex
+    } else {
+        let pk = std.text.ascii_lower_str(req.public_key_hex.trim())
+        if !is_valid_ed25519_hex(pk) {
+            fail StoreError.BadInput { detail: "invalid public_key_hex: must be 64 hex characters" }
+        }
+        pk
     }
-    if req.max_outbound_concurrency >= 0 {
-        let _ = exec_p(mut db, "UPDATE federation_peers SET max_outbound_concurrency = ? WHERE id = ?", [bsqlite.OwnedVal.Int(req.max_outbound_concurrency), bsqlite.OwnedVal.text(id)])?
+    if req.max_inbound_concurrency < -1 || req.max_outbound_concurrency < -1 {
+        fail StoreError.BadInput { detail: "concurrency limits cannot be negative" }
     }
+    let next_in = if req.max_inbound_concurrency >= 0 { req.max_inbound_concurrency } else { cur.max_inbound_concurrency }
+    let next_out = if req.max_outbound_concurrency >= 0 { req.max_outbound_concurrency } else { cur.max_outbound_concurrency }
+    let next_inf = req.share_inference ?? cur.share_inference
+    let next_cmp = req.share_compute ?? cur.share_compute
+
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(next_status),
+        bsqlite.OwnedVal.text(next_dir),
+        bsqlite.OwnedVal.text(next_url),
+        bsqlite.OwnedVal.text(next_pub),
+        bsqlite.OwnedVal.Int(if next_inf { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(if next_cmp { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(next_in),
+        bsqlite.OwnedVal.Int(next_out),
+        bsqlite.OwnedVal.text(id),
+    ]
+    let _ = exec_p(
+        mut db,
+        "UPDATE federation_peers SET status = ?, direction = ?, endpoint_url = ?, public_key_hex = ?, share_inference = ?, share_compute = ?, max_inbound_concurrency = ?, max_outbound_concurrency = ? WHERE id = ?",
+        params.view_of(),
+    )?
 }
 
 pub fn delete_federation_peer(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { StoreError } {
     let _ = exec_p(mut db, "DELETE FROM federation_models WHERE peer_id = ?", [bsqlite.OwnedVal.text(id)])?
     let _ = exec_p(mut db, "DELETE FROM federation_peers WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
+}
+
+pub fn record_federation_peer_sync(
+    mut db: bsqlite.Database,
+    peer_id: str,
+    synced_at: i64,
+    last_error: str,
+    pinned_pub_hex: str = "",
+) needs { std.sys.Fs } fails { StoreError } {
+    let clean_pin = std.text.ascii_lower_str(pinned_pub_hex.trim())
+    let valid_pin = if is_valid_ed25519_hex(clean_pin) { clean_pin } else { "" }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(last_error),
+        bsqlite.OwnedVal.Int(synced_at),
+        bsqlite.OwnedVal.Int(synced_at),
+        bsqlite.OwnedVal.text(valid_pin),
+        bsqlite.OwnedVal.text(valid_pin),
+        bsqlite.OwnedVal.text(peer_id),
+    ]
+    let _ = exec_p(
+        mut db,
+        "UPDATE federation_peers SET last_error = ?, last_sync_at = CASE WHEN ? > 0 THEN ? ELSE last_sync_at END, public_key_hex = CASE WHEN public_key_hex = '' AND ? != '' THEN ? ELSE public_key_hex END WHERE id = ?",
+        params.view_of(),
+    )?
+}
+
+pub fn upsert_inbound_handshake_peer(
+    mut db: bsqlite.Database,
+    new_id: str,
+    req: FederationHandshakeRequest,
+    now: i64,
+) -> (FederationPeer, bool) needs { std.sys.Fs } fails { StoreError } {
+    let slug = req.slug.trim()
+    let name = req.name.trim()
+    let endpoint_url = req.public_url.trim()
+    let pub_hex = std.text.ascii_lower_str(req.public_key_hex.trim())
+    if slug.is_empty() || name.is_empty() || endpoint_url.is_empty() {
+        fail StoreError.BadInput { detail: "handshake name, slug, and public_url are required" }
+    }
+    if !is_valid_ed25519_hex(pub_hex) {
+        fail StoreError.BadInput { detail: "invalid handshake public_key_hex" }
+    }
+
+    exec_sql(mut db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try exec_sql(mut db, "ROLLBACK") }
+
+    if get_federation_peer_by_slug(mut db, slug)? is .Some(existing) {
+        let cur_pk = std.text.ascii_lower_str(existing.public_key_hex.trim())
+        if !cur_pk.is_empty() && !ct_str_eq(cur_pk, pub_hex) {
+            fail StoreError.Conflict { detail: "federation peer public key mismatch" }
+        }
+        let resolved = if cur_pk.is_empty() {
+            let _ = exec_p(
+                mut db,
+                "UPDATE federation_peers SET public_key_hex = ? WHERE id = ? AND public_key_hex = ''",
+                [bsqlite.OwnedVal.text(pub_hex), bsqlite.OwnedVal.text(existing.id)],
+            )?
+            get_federation_peer(mut db, existing.id)? ?? existing
+        } else {
+            existing
+        }
+        let accepted = resolved.status == "active"
+        exec_sql(mut db, "COMMIT")?
+        return (resolved, accepted)
+    }
+
+    let cnt_rows = query_p(mut db, "SELECT COUNT(*) FROM federation_peers WHERE status = 'pending'", [])?
+    let pending_cnt = if cnt_rows.len() > 0 { cell_i64(cnt_rows, 0, 0) } else { 0 }
+    if pending_cnt >= 50 {
+        fail StoreError.Conflict { detail: "pending federation peer limit reached" }
+    }
+
+    let max_in = if req.max_inbound_concurrency < 0 { 0 } else { req.max_inbound_concurrency }
+    let max_out = if req.max_outbound_concurrency < 0 { 0 } else { req.max_outbound_concurrency }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(new_id),
+        bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text(slug),
+        bsqlite.OwnedVal.text(endpoint_url),
+        bsqlite.OwnedVal.text(pub_hex),
+        bsqlite.OwnedVal.text("mutual"),
+        bsqlite.OwnedVal.text("pending"),
+        bsqlite.OwnedVal.Int(1),
+        bsqlite.OwnedVal.Int(0),
+        bsqlite.OwnedVal.Int(max_in),
+        bsqlite.OwnedVal.Int(max_out),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let _ = exec_p(
+        mut db,
+        "INSERT INTO federation_peers (id, name, slug, endpoint_url, public_key_hex, direction, status, share_inference, share_compute, max_inbound_concurrency, max_outbound_concurrency, last_sync_at, created_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '')",
+        params.view_of(),
+    )?
+    let inserted = get_federation_peer(mut db, new_id)? ?? fail StoreError.NotFound { entity: "federation_peer" }
+    exec_sql(mut db, "COMMIT")?
+    (inserted, false)
+}
+
+pub fn replace_federation_models(
+    mut db: bsqlite.Database,
+    peer_id: str,
+    ads: [FederationModelAd],
+    now: i64,
+) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    if peer_id.trim().is_empty() {
+        fail StoreError.BadInput { detail: "peer_id is required" }
+    }
+    exec_sql(mut db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try exec_sql(mut db, "ROLLBACK") }
+
+    let _ = exec_p(mut db, "DELETE FROM federation_models WHERE peer_id = ?", [bsqlite.OwnedVal.text(peer_id)])?
+    let seen: Set<str> = Set.new()
+    let inserted: i64 = 0
+    for i in 0u64..ads.len() {
+        let ad = ads[i]
+        let rm_id = ad.model_id.trim()
+        if rm_id.is_empty() || seen.contains(rm_id) {
+            continue
+        }
+        let _ = seen.insert(rm_id.clone())
+        let ctx = if ad.context_length > 0 { ad.context_length } else { 32768 }
+        let slots = if ad.available_slots < 0 { 0 } else { ad.available_slots }
+        let lat = if ad.avg_latency_ms < 0 { 0 } else { ad.avg_latency_ms }
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(peer_id),
+            bsqlite.OwnedVal.text(rm_id),
+            bsqlite.OwnedVal.text(rm_id),
+            bsqlite.OwnedVal.Int(ctx),
+            bsqlite.OwnedVal.Int(slots),
+            bsqlite.OwnedVal.Int(lat),
+            bsqlite.OwnedVal.Int(if ad.supports_streaming { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if ad.supports_tools { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if ad.supports_completions { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if ad.supports_embeddings { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if ad.supports_vision { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if ad.supports_reasoning { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(now),
+        ]
+        let _ = exec_p(
+            mut db,
+            "INSERT INTO federation_models (peer_id, remote_model_id, local_alias, context_length, available_slots, avg_latency_ms, supports_streaming, supports_tools, supports_completions, supports_embeddings, supports_vision, supports_reasoning, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params.view_of(),
+        )?
+        inserted += 1
+    }
+    exec_sql(mut db, "COMMIT")?
+    inserted
+}
+
+pub fn list_federated_peer_node_views(
+    mut db: bsqlite.Database,
+    now_s: i64,
+    stale_s: i64,
+) -> Vec<NodeSecretView> needs { std.sys.Fs } fails { StoreError } {
+    let peers = list_federation_peers(mut db)?
+    let out: Vec<NodeSecretView> = []
+    for i in 0u64..peers.len() {
+        let peer = peers[i]
+        if peer.status != "active" || !peer.share_inference {
+            continue
+        }
+        if peer.direction != "mutual" && peer.direction != "outbound" {
+            continue
+        }
+        if peer.public_key_hex.trim().is_empty() || peer.endpoint_url.trim().is_empty() {
+            continue
+        }
+        let fresh = stale_s <= 0 || (peer.last_sync_at > 0 && (now_s - peer.last_sync_at) <= stale_s)
+        if !fresh {
+            continue
+        }
+
+        let vnode_id = "fedpeer_${peer.id}"
+        let vmodels: Vec<NodeModel> = []
+        for mi in 0u64..peer.models.len() {
+            let m = peer.models[mi]
+            let rm_id = m.remote_model_id
+            let m_cap = if m.available_slots > 0 { m.available_slots } else { peer.max_outbound_concurrency }
+            vmodels.push(NodeModel {
+                id: "fedmdl_${peer.id}_${rm_id}",
+                node_id: vnode_id.clone(),
+                upstream_model_id: m.remote_model_id.clone(),
+                public_model_id: m.local_alias.clone(),
+                max_concurrency: m_cap,
+                context_length: m.context_length,
+                supports_streaming: m.supports_streaming,
+                supports_tools: m.supports_tools,
+                enabled: true,
+                active_slots: 0,
+                supports_completions: m.supports_completions,
+                supports_embeddings: m.supports_embeddings,
+                supports_vision: m.supports_vision,
+                supports_reasoning: m.supports_reasoning,
+            })
+        }
+
+        let vnode = Node {
+            id: vnode_id,
+            owner_user_id: "",
+            owner_username: "",
+            name: "fed:${peer.slug}",
+            connection_mode: "federated",
+            endpoint_url: peer.endpoint_url.clone(),
+            backend_type: "collective_federation",
+            has_upstream_key: false,
+            max_concurrency: peer.max_outbound_concurrency,
+            priority: 50,
+            weight: 100,
+            visibility: "federated",
+            status: "online",
+            last_heartbeat_at: peer.last_sync_at,
+            avg_latency_ms: 0,
+            enabled: true,
+            created_at: peer.created_at,
+            active_slots: 0,
+            models: vmodels,
+            gpus: [],
+        }
+        out.push(NodeSecretView {
+            node: vnode,
+            upstream_api_key: peer.id.clone(),
+        })
+    }
+    out
+}
+
+pub fn list_all_routable_node_views(
+    mut db: bsqlite.Database,
+    now_s: i64,
+    stale_s: i64,
+    fed_stale_s: i64,
+) -> Vec<NodeSecretView> needs { std.sys.Fs } fails { StoreError } {
+    let locals = list_nodes_with_secrets(mut db)?
+    let out: Vec<NodeSecretView> = []
+    for i in 0u64..locals.len() {
+        let nv = locals[i].clone()
+        if stale_s > 0 && is_tunnel_stale(nv.node, now_s, stale_s) {
+            nv.node.status = "offline"
+        }
+        out.push(nv)
+    }
+    let fed = list_federated_peer_node_views(mut db, now_s, fed_stale_s)?
+    for j in 0u64..fed.len() {
+        out.push(fed[j].clone())
+    }
+    out
 }
 
 // --- Aggregated Overview, Maintenance & Model Catalog ---

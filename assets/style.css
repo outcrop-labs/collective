@@ -608,6 +608,71 @@ input[readonly] { color: var(--secondary); background: var(--raised); }
 .perm-matrix:not(:has(input[name="custom_permissions"]:checked)) .custom-scopes { display: none; }
 .item-row + .item-row { border-top: 1px solid var(--line); }
 
+/* Federation */
+[data-tab="federation"] .content { container-type: inline-size; }
+.peer-bar {
+  display: grid;
+  grid-template-columns: fit-content(28%) auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+}
+.peer-bar .endpoint-pill { min-width: 0; justify-self: start; }
+.peer-bar .endpoint-pill span { white-space: normal; text-wrap: balance; overflow-wrap: anywhere; }
+.peer-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.peer {
+  display: grid;
+  grid-template-columns: minmax(0, 4fr) minmax(0, 6fr) 296px;
+  grid-template-areas: "identity models link" "identity models actions";
+  align-items: start;
+  gap: 12px 24px;
+  padding: 20px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.peer-name { overflow-wrap: anywhere; }
+.peer-id, .peer-link { display: grid; justify-items: start; gap: 4px; }
+.peer-id { grid-area: identity; }
+.peer-title, .peer-actions, .peer-model, .peer-tags { display: flex; flex-wrap: wrap; align-items: center; }
+.peer-title { gap: 4px 12px; }
+.peer-title h2 { font-size: 18px; line-height: 24px; }
+.peer-link { grid-area: link; justify-items: end; }
+.peer-actions { grid-area: actions; justify-content: end; gap: 4px; }
+.peer-models { grid-area: models; display: grid; gap: 8px; }
+.peer-model { gap: 4px 8px; font-size: 13px; }
+.peer-tags { gap: 4px; }
+.peer-tags:empty { display: none; }
+.peer-model .pill { color: var(--secondary); font-weight: 500; }
+.peer-error {
+  grid-column: 1 / -1;
+  padding: 8px 12px;
+  background: var(--tint);
+  border-left: 3px solid var(--highlight);
+  color: var(--highlight);
+  font-size: 14px;
+}
+@container (max-width: 920px) {
+  .peer-bar { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+  .peer-bar .btn { grid-column: 2; grid-row: 1; }
+  .peer-bar .endpoint-pill { grid-row: 2; justify-self: stretch; }
+  .peer-bar .endpoint-pill:last-of-type { grid-column: 1; }
+  .peer {
+    grid-template-columns: minmax(0, 1fr) 296px;
+    grid-template-areas: "identity link" "identity actions" "models models";
+    padding: 16px;
+  }
+  .peer-models:has(.peer-model) { border-top: 1px solid var(--line); padding-top: 12px; }
+}
+@container (max-width: 608px) {
+  .peer-bar .endpoint-pill { grid-column: 1 / -1; }
+  .peer-bar .endpoint-pill:last-of-type { grid-column: 1 / -1; grid-row: 3; }
+  .peer-bar .btn { padding-inline: 8px; }
+  .peer { grid-template-columns: minmax(0, 1fr); grid-template-areas: "identity" "link" "models" "actions"; }
+  .peer-link { justify-items: start; }
+  .peer-actions { justify-content: space-between; }
+  .peer-actions .btn { padding-inline: 8px; }
+}
+
 /* Admin, RBAC Permissions Matrix & Key Scopes */
 .perm-notice {
   display: flex;

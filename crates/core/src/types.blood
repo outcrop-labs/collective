@@ -220,6 +220,23 @@ pub struct TrainingJob {
 }
 
 @derive(std.Json, std.Eq, std.Show)
+pub struct FederationModel {
+    pub peer_id: str
+    pub remote_model_id: str
+    pub local_alias: str
+    pub context_length: i64 = 32768
+    pub available_slots: i64 = 0
+    pub avg_latency_ms: i64 = 0
+    pub supports_streaming: bool = true
+    pub supports_tools: bool = true
+    pub supports_completions: bool = true
+    pub supports_embeddings: bool = false
+    pub supports_vision: bool = false
+    pub supports_reasoning: bool = false
+    pub updated_at: i64 = 0
+}
+
+@derive(std.Json, std.Eq, std.Show)
 pub struct FederationPeer {
     pub id: str
     pub name: str
@@ -234,6 +251,8 @@ pub struct FederationPeer {
     pub max_outbound_concurrency: i64
     pub last_sync_at: i64
     pub created_at: i64
+    pub last_error: str = ""
+    pub models: Vec<FederationModel> = []
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -507,6 +526,85 @@ pub struct UpdateFederationPeerRequest {
     pub share_compute: Option<bool> = .None
     pub max_inbound_concurrency: i64 = -1
     pub max_outbound_concurrency: i64 = -1
+    pub endpoint_url: str = ""
+    pub public_key_hex: str = ""
+    pub direction: str = ""
+}
+
+// --- Federation Wire DTOs ---
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FederationIdentityResponse {
+    pub instance_id: str
+    pub name: str
+    pub slug: str
+    pub public_url: str
+    pub public_key_hex: str
+    pub protocol_version: str = "1"
+    pub version: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FederationHandshakeRequest {
+    pub instance_id: str
+    pub name: str
+    pub slug: str
+    pub public_url: str
+    pub public_key_hex: str
+    pub direction: str = "mutual"
+    pub share_inference: bool = true
+    pub share_compute: bool = false
+    pub max_inbound_concurrency: i64 = 8
+    pub max_outbound_concurrency: i64 = 8
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FederationHandshakeResponse {
+    pub instance_id: str
+    pub name: str
+    pub slug: str
+    pub public_url: str
+    pub public_key_hex: str
+    pub status: str
+    pub accepted: bool
+    pub share_inference: bool
+    pub share_compute: bool
+    pub max_inbound_concurrency: i64
+    pub max_outbound_concurrency: i64
+    pub timestamp_s: i64
+    pub response_signature_hex: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FederationModelAd {
+    pub model_id: str
+    pub context_length: i64 = 32768
+    pub available_slots: i64 = 0
+    pub avg_latency_ms: i64 = 0
+    pub supports_streaming: bool = true
+    pub supports_tools: bool = true
+    pub supports_completions: bool = true
+    pub supports_embeddings: bool = false
+    pub supports_vision: bool = false
+    pub supports_reasoning: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FederationCatalogResponse {
+    pub instance_slug: str
+    pub generated_at: i64
+    pub max_inbound_concurrency: i64
+    pub active_inbound_slots: i64
+    pub models: Vec<FederationModelAd> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FederationSyncResult {
+    pub peer: FederationPeer
+    pub models_synced: i64 = 0
+    pub remote_status: str = ""
+    pub handshake_verified: bool = false
+    pub error: str = ""
 }
 
 // --- Agent Tunnel DTOs ---

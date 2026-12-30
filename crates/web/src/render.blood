@@ -336,8 +336,8 @@ priv fn plate_svg(kind: str) -> str {
     """
 }
 
-priv fn endpoint_pill(url: str) -> str {
-    let copy = icon_button("copy", url, "copy", "Copy API endpoint")
+priv fn endpoint_pill(url: str, label: str = "Copy API endpoint") -> str {
+    let copy = icon_button("copy", url, "copy", label)
     "<div class=\"endpoint-pill\"><span class=\"mono muted\" title=\"${esc(url)}\">${esc(url)}</span>$copy</div>"
 }
 
@@ -1172,32 +1172,74 @@ priv fn render_compute(s: UiState, mut out: std.bytes.Bytes) {
 }
 
 // Federation
+priv fn hub_base(s: UiState) -> str {
+    let base = if s.instance.public_url.is_empty() { s.origin.clone() } else { s.instance.public_url.clone() }
+    if base.ends_with("/") { base[0..base.len() - 1].clone() } else { base }
+}
+
+priv fn key_prefix(key: str) -> str {
+    if key.len() > 16 { "ed25519:${esc(key[0..16])}…" } else { "ed25519:${esc(key)}" }
+}
+
+priv fn render_peer_models(p: FederationPeer, mut out: std.bytes.Bytes) {
+    let count = if p.models.len() == 1 { "1 model" } else { "${p.models.len()} models" }
+    out.push_str("<div class=\"peer-models\"><strong class=\"muted\">$count</strong>")
+    for i in 0u64..p.models.len() {
+        let m = p.models[i]
+        let alias = if m.local_alias.is_empty() { m.remote_model_id.clone() } else { m.local_alias.clone() }
+        let slots = if m.available_slots == 1 { "1 slot" } else { "${m.available_slots} slots" }
+        out.push_str("""
+            <div class="peer-model">
+              <span class="mono" title="${esc(m.remote_model_id)}">${esc(alias)}</span>
+              <span class="mono muted" title="${m.context_length} context tokens">${fmt_tok(m.context_length)} ctx</span>
+              <span class="mono muted">$slots</span>
+        """)
+        out.push_str("<span class=\"peer-tags\">")
+        if m.supports_tools { out.push_str("<span class=\"pill\">tools</span>") }
+        if m.supports_vision { out.push_str("<span class=\"pill\">vision</span>") }
+        if m.supports_reasoning { out.push_str("<span class=\"pill\">reasoning</span>") }
+        if m.supports_embeddings { out.push_str("<span class=\"pill\">embed</span>") }
+        out.push_str("</span></div>")
+    }
+    out.push_str("</div>")
+}
+
+priv fn render_peer_actions(p: FederationPeer, syncing: str, mut out: std.bytes.Bytes) {
+    let next = if p.status == "active" { "suspended" } else { "active" }
+    let label = if p.status == "pending" { "Approve" } else if p.status == "active" { "Pause" } else { "Resume" }
+    let icon = if p.status == "active" { "pause" } else { "play" }
+    let sync = if syncing == p.id { "Syncing…" } else { "Sync" }
+    let disabled = if syncing == p.id { " disabled aria-busy=\"true\"" } else if !syncing.is_empty() { " disabled" } else { "" }
+    let name = esc(p.name)
+    out.push_str("""
+        <div class="peer-actions" role="group" aria-label="Manage $name">
+          <button type="button" class="btn btn-sm btn-secondary" data-action="sync_peer" data-arg="${esc(p.id)}"$disabled aria-label="$sync $name" title="Sync $name">${icon_svg("refresh")}$sync</button>
+          <button type="button" class="btn btn-sm btn-ghost" data-action="set_peer_status" data-arg="${esc(p.id)}|$next" aria-label="$label $name" title="$label $name">${icon_svg(icon)}$label</button>
+          ${icon_button("edit_peer", p.id, "edit", "Edit ${p.name}")}
+          ${icon_button("confirm_delete", "delete_peer|${p.id}|${p.name}", "unlink", "Unlink ${p.name}")}
+        </div>
+    """)
+}
+
 priv fn render_federation(s: UiState, mut out: std.bytes.Bytes) {
     let can_fed = me_has_perm(s, "federation:manage")
-    out.push_str("<div class=\"cmd-bar\">")
-    out.push_str("<div class=\"cmd-left\">")
-    out.push_str("<span class=\"cmd-callsign\">${esc(s.instance.slug)}</span>")
-    out.push_str("<div class=\"endpoint-pill\"><span class=\"mono muted\">")
-    if s.advanced_mode && s.instance.ed25519_pub_hex.len() >= 16 {
-        out.push_str("ed25519:${esc(s.instance.ed25519_pub_hex[0..16])}&hellip;")
-    } else {
-        out.push_str("Ed25519 public key")
-    }
-    out.push_str("</span>")
-    out.push_str(icon_button("copy", s.instance.ed25519_pub_hex, "copy", "Copy Ed25519 public key"))
-    out.push_str("</div>")
-    out.push_str("</div>")
-    out.push_str("<div class=\"cmd-right\">")
+    let identity = "${hub_base(s)}/federation/v1/identity"
+    let key = s.instance.ed25519_pub_hex
+    let key_label = if s.advanced_mode && key.len() >= 16 { key_prefix(key) } else { "Ed25519 public key" }
+    out.push_str("""
+        <div class="peer-bar">
+          <span class="cmd-callsign">${esc(s.instance.slug)}</span>
+          <div class="endpoint-pill"><span class="mono muted">$key_label</span>${icon_button("copy", key, "copy", "Copy Ed25519 public key")}</div>
+          ${endpoint_pill(identity, "Copy federation identity URL")}
+    """)
     if !s.peers.is_empty() && can_fed {
         out.push_str("<button type=\"button\" class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"create_peer\">${icon_svg("add")} Link collective</button>")
     }
-    out.push_str("</div>")
     out.push_str("</div>")
 
     if !can_fed {
         render_perm_notice("Requires federation:manage permission to link or modify peer collectives.", mut out)
     }
-
     if s.peers.is_empty() {
         out.push_str("<div class=\"empty\">")
         out.push_str(plate_svg("federation"))
@@ -1206,33 +1248,41 @@ priv fn render_federation(s: UiState, mut out: std.bytes.Bytes) {
             out.push_str("<button type=\"button\" class=\"btn btn-primary btn-sm\" data-action=\"open_modal\" data-arg=\"create_peer\">Link collective</button>")
         }
         out.push_str("</div>")
-    } else {
-        out.push_str("<div class=\"table-card\" data-scroll-id=\"tbl-peers\"><table class=\"table\"><thead><tr><th>Collective</th><th>Endpoint</th>")
-        if s.advanced_mode {
-            out.push_str("<th>Direction</th><th class=\"col-num\">Quota (in / out)</th>")
-        }
-        out.push_str("<th>Status</th><th class=\"col-right\" aria-label=\"Actions\"></th></tr></thead><tbody>")
-        for i in 0u64..s.peers.len() {
-            let p = s.peers[i]
-            let dot = if p.status == "active" { "ok" } else if p.status == "suspended" { "err" } else { "warn" }
-            let next_st = if p.status == "active" { "suspended" } else { "active" }
-            let next_lbl = if p.status == "active" { "Pause link" } else { "Activate link" }
-            let next_icon = if p.status == "active" { "pause" } else { "play" }
-            out.push_str("<tr><td><div class=\"primary\">${esc(p.name)}</div><div class=\"mono muted\">${esc(p.slug)}</div></td><td data-label=\"Endpoint\" class=\"mono muted\">${esc(p.endpoint_url)}</td>")
-            if s.advanced_mode {
-                out.push_str("<td data-label=\"Direction\" class=\"muted\">${esc(p.direction)}</td><td data-label=\"Quota (in / out)\" class=\"mono muted col-num\">${p.max_inbound_concurrency} / ${p.max_outbound_concurrency}</td>")
-            }
-            out.push_str("<td><span class=\"status-pill\">")
-            out.push_str(led(dot))
-            out.push_str("${esc(p.status)}</span></td><td class=\"col-right\"><div class=\"row-actions\">")
-            if can_fed {
-                out.push_str(icon_button("set_peer_status", "${p.id}|$next_st", next_icon, next_lbl))
-                out.push_str(icon_button("confirm_delete", "delete_peer|${p.id}|${p.name}", "unlink", "Unlink collective"))
-            }
-            out.push_str("</div></td></tr>")
-        }
-        out.push_str("</tbody></table></div>")
+        return
     }
+
+    out.push_str("<section class=\"peer-list\" aria-label=\"Linked collectives\">")
+    for i in 0u64..s.peers.len() {
+        let p = s.peers[i]
+        let dot = if p.status == "active" { "ok" } else if p.status == "suspended" { "err" } else { "warn" }
+        let sync = if p.last_sync_at == 0 { "Never synced" } else { "Last sync ${fmt_epoch_utc(p.last_sync_at)}" }
+        out.push_str("""
+            <article class="peer" aria-labelledby="peer-${i}">
+              <div class="peer-id">
+                <div class="peer-title"><h2 id="peer-${i}">${esc(p.name)}</h2><span class="status-pill">${led(dot)}${esc(p.status)}</span></div>
+                <span class="mono muted">${esc(p.slug)}</span>
+                <span class="mono muted">${esc(p.endpoint_url)}</span>
+        """)
+        if p.public_key_hex.is_empty() {
+            out.push_str("<span class=\"pill muted\">Unpinned · TOFU on sync</span>")
+        } else {
+            out.push_str("<span class=\"mono muted\" title=\"${esc(p.public_key_hex)}\">${key_prefix(p.public_key_hex)}</span>")
+        }
+        out.push_str("</div>")
+        render_peer_models(p, mut out)
+        out.push_str("""
+            <div class="peer-link">
+              <div class="muted">${esc(p.direction)} · Quota (in / out) <span class="mono">${p.max_inbound_concurrency} / ${p.max_outbound_concurrency}</span></div>
+              <span class="mono muted">$sync</span>
+            </div>
+        """)
+        if can_fed { render_peer_actions(p, s.syncing_peer_id, mut out) }
+        if !p.last_error.is_empty() {
+            out.push_str("<p class=\"peer-error\">${esc(p.last_error)}</p>")
+        }
+        out.push_str("</article>")
+    }
+    out.push_str("</section>")
 }
 
 // Admin Console
@@ -2030,6 +2080,74 @@ priv fn render_modal_head(title: str, mut out: std.bytes.Bytes) {
     out.push_str("</div>")
 }
 
+priv fn render_peer_form(p: FederationPeer, advanced: bool, dis: str, mut out: std.bytes.Bytes) {
+    let editing = !p.id.is_empty()
+    let title = if editing { "Edit collective" } else { "Link collective" }
+    let form = if editing { "update_peer" } else { "create_peer" }
+    let submit = if editing { "Save changes" } else { "Link collective" }
+    render_modal_head(title, mut out)
+    out.push_str("<div class=\"modal-body\"><form class=\"form-stack\" data-form=\"$form\" data-arg=\"${esc(p.id)}\">")
+    if editing {
+        out.push_str("<strong class=\"peer-name\">${esc(p.name)}</strong>")
+    } else {
+        out.push_str("<label class=\"field\"><span>Collective name</span><input name=\"name\" placeholder=\"North Forge\" required /></label>")
+    }
+    out.push_str("""
+        <label class="field"><span>Endpoint URL</span>
+          <input type="url" class="mono" name="endpoint_url" value="${esc(p.endpoint_url)}" placeholder="https://north.collective.example" required />
+        </label>
+        <label class="field"><span>Ed25519 public key (hex)</span>
+          <input class="mono" name="public_key_hex" value="${esc(p.public_key_hex)}" placeholder="64 hex characters" spellcheck="false" />
+    """)
+    if p.public_key_hex.is_empty() {
+        out.push_str("<small class=\"muted\">Optional. Leave blank to pin the key on the first verified handshake (TOFU).</small>")
+    } else {
+        out.push_str("<small class=\"muted\">Confirm the new key with the peer before replacing the pinned key.</small>")
+    }
+    out.push_str("</label>")
+    if !editing {
+        render_adv_toggle(advanced, "Advanced options", mut out)
+        let adv_hidden = if advanced { "" } else { " hidden" }
+        out.push_str("<div class=\"adv-panel\"$adv_hidden><div class=\"field-row\">")
+        out.push_str("<label class=\"field\"><span>Slug</span><input class=\"mono\" name=\"slug\" placeholder=\"north-forge\" /></label>")
+    }
+    out.push_str("""
+        <label class="field"><span>Direction</span>
+          <select name="direction">
+            <option value="mutual"${selected(p.direction == "mutual")}>Mutual</option>
+            <option value="outbound"${selected(p.direction == "outbound")}>Outbound</option>
+            <option value="inbound"${selected(p.direction == "inbound")}>Inbound</option>
+          </select>
+        </label>
+    """)
+    if editing {
+        let inference = if p.share_inference { " checked" } else { "" }
+        let compute = if p.share_compute { " checked" } else { "" }
+        out.push_str("""
+            <div class="field-row-2">
+              <label class="option-check"><input type="checkbox" name="share_inference" value="1"$inference />Share inference</label>
+              <label class="option-check"><input type="checkbox" name="share_compute" value="1"$compute />Share compute</label>
+            </div>
+        """)
+    } else {
+        out.push_str("</div>")
+    }
+    out.push_str("""
+        <div class="field-row-2">
+          <label class="field"><span>Max inbound slots</span><input type="number" name="max_inbound_concurrency" value="${p.max_inbound_concurrency}" min="0" required /></label>
+          <label class="field"><span>Max outbound slots</span><input type="number" name="max_outbound_concurrency" value="${p.max_outbound_concurrency}" min="0" required /></label>
+        </div>
+    """)
+    if !editing { out.push_str("</div>") }
+    out.push_str("""
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-action="close_modal">Cancel</button>
+          <button type="submit" class="btn btn-primary"$dis>$submit</button>
+        </div>
+      </form></div>
+    """)
+}
+
 priv fn render_modal(s: UiState, mut out: std.bytes.Bytes) {
     if s.modal.is_empty() { return }
     let dis = if s.busy { " disabled" } else { "" }
@@ -2254,24 +2372,17 @@ priv fn render_modal(s: UiState, mut out: std.bytes.Bytes) {
         out.push_str("</form></div>")
 
     } else if s.modal == "create_peer" {
-        render_modal_head("Link collective", mut out)
-        out.push_str("<div class=\"modal-body\">")
-        out.push_str("<form class=\"form-stack\" data-form=\"create_peer\">")
-        out.push_str("<label class=\"field\"><span>Collective name</span><input name=\"name\" placeholder=\"North Forge\" required /></label>")
-        out.push_str("<label class=\"field\"><span>Endpoint URL</span><input class=\"mono\" name=\"endpoint_url\" placeholder=\"https://north.collective.example\" required /></label>")
-        render_adv_toggle(s.show_form_advanced, "Advanced options", mut out)
-        out.push_str("<div class=\"adv-panel\"$adv_hidden>")
-        out.push_str("<div class=\"field-row\">")
-        out.push_str("<label class=\"field\"><span>Slug</span><input class=\"mono\" name=\"slug\" placeholder=\"north-forge\" /></label>")
-        out.push_str("<label class=\"field\"><span>Direction</span><select name=\"direction\"><option value=\"mutual\">Mutual</option><option value=\"outbound\">Outbound</option><option value=\"inbound\">Inbound</option></select></label>")
-        out.push_str("</div>")
-        out.push_str("<label class=\"field\"><span>Ed25519 public key (hex)</span><input class=\"mono\" name=\"public_key_hex\" placeholder=\"64-char hex key\" /></label>")
-        out.push_str("<div class=\"field-row\">")
-        out.push_str("<label class=\"field\"><span>Max inbound slots</span><input type=\"number\" name=\"max_inbound_concurrency\" value=\"8\" min=\"0\" /></label>")
-        out.push_str("<label class=\"field\"><span>Max outbound slots</span><input type=\"number\" name=\"max_outbound_concurrency\" value=\"8\" min=\"0\" /></label>")
-        out.push_str("</div></div>")
-        out.push_str("<div class=\"modal-foot\"><button type=\"button\" class=\"btn btn-ghost\" data-action=\"close_modal\">Cancel</button><button type=\"submit\" class=\"btn btn-primary\"$dis>Link</button></div>")
-        out.push_str("</form></div>")
+        render_peer_form(FederationPeer {}, s.show_form_advanced, dis, mut out)
+    } else if s.modal == "edit_peer" {
+        let found = false
+        for i in 0u64..s.peers.len() {
+            if s.peers[i].id == s.editing_peer_id {
+                render_peer_form(s.peers[i], true, dis, mut out)
+                found = true
+                break
+            }
+        }
+        if !found { render_modal_head("Peer no longer available", mut out) }
 
     } else if s.modal == "confirm_delete" {
         let label = match removal_target(s.modal_arg) {
@@ -2475,8 +2586,7 @@ priv fn render_about(s: UiState, mut out: std.bytes.Bytes) {
 }
 
 priv fn render_identity(s: UiState, mut out: std.bytes.Bytes) {
-    let base = if s.instance.public_url.is_empty() { s.origin.clone() } else { s.instance.public_url.clone() }
-    let clean = if base.ends_with("/") { base[0..base.len() - 1].clone() } else { base.clone() }
+    let clean = hub_base(s)
     let endpoint = if clean.ends_with("/v1") { clean.clone() } else { "${clean}/v1" }
     let fingerprint = instance_fingerprint(s.instance.ed25519_pub_hex)
     out.push_str("""
