@@ -12,7 +12,7 @@ test "ui renders headerless toolbars, standard vs advanced disclosure, modals, a
         body: r#"{"instance_id":"i1","name":"Outcrop <West>","slug":"outcrop-west","public_url":"http://localhost:8787","ed25519_pub_hex":"deadbeef","org":"Outcrop Labs","version":"0.2.0","setup_required":true}"#,
     })
     let auth_html = render_app(s)
-    assert auth_html.contains("Initialize Node")
+    assert auth_html.contains("Initialize node")
     assert auth_html.contains("Outcrop &lt;West&gt;")
     assert auth_html.contains("SEIZE THE MEANS OF COMPUTE")
     assert auth_html.contains("data-screen=\"auth\"")
@@ -112,7 +112,7 @@ test "ui renders headerless toolbars, standard vs advanced disclosure, modals, a
         } else if tabs[i] == "settings" {
             assert html.contains("aria-label=\"Settings\" title=\"Settings\" aria-current=\"page\"")
             assert html.contains("data-form=\"update_profile\"")
-            assert html.contains("Standing &amp; Access")
+            assert html.contains("Standing &amp; access")
             assert !html.contains("data-form=\"update_instance\"")
         }
         assert !html.contains("<h1")
@@ -152,6 +152,15 @@ test "ui renders headerless toolbars, standard vs advanced disclosure, modals, a
     let streaming_html = render_app(s)
     assert streaming_html.contains("data-streaming=\"1\"")
     assert streaming_html.contains("stream-cursor")
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "toggle_pg_params" })
+    s.advanced_mode = true
+    s.pg_last_node = "West <relay>"
+    s.pg_last_latency_ms = 18795
+    let params = render_app(s)
+    assert params.contains("data-bind=\"pg_stream\"")
+    assert params.contains("data-bind=\"pg_system\"")
+    assert params.contains("West &lt;relay&gt;")
+    assert params.contains("18795 ms")
 
     // ui_read_cached returns the exact encoded bytes for oversized mutating ui_event
     let h = ui_create()
@@ -211,7 +220,7 @@ test "settings show one personal section at a time even for administrators" {
         assert html.contains("role=\"tablist\" aria-label=\"Settings sections\"")
         assert html.contains("aria-labelledby=\"tab-$sub\"")
         assert html.contains("data-form=\"update_profile\"") == (sub == "account")
-        assert html.contains("Standing &amp; Access") == (sub == "account")
+        assert html.contains("Standing &amp; access") == (sub == "account")
         assert html.contains("data-form=\"change_password\"") == (sub == "security")
         assert html.contains("data-action=\"revoke_others\"") == (sub == "security")
         assert html.contains("data-form=\"playground_defaults\"") == (sub == "preferences")
@@ -441,8 +450,8 @@ test "admin console subtabs, user inspector 12-scope matrix, and custom ACL subm
     assert users_cmds[1].url == "/api/v1/invites"
     s.invites = [Invite { code: "COL-FIRST", max_uses: 3, uses: 1 }, Invite { code: "COL-SECOND", permissions: ["models:read"], revoked: true }]
     let users_html = render_app(s)
-    assert users_html.contains("Users &amp; Permissions")
-    assert users_html.contains("Registration Invites")
+    assert users_html.contains("Users &amp; permissions")
+    assert users_html.contains("Registration invites")
     assert users_html.contains("tbl-invites")
     assert users_html.contains("COL-FIRST")
     assert users_html.contains("1 / 3")
@@ -462,11 +471,11 @@ test "admin console subtabs, user inspector 12-scope matrix, and custom ACL subm
     let drawer_html = render_app(s)
     assert drawer_html.contains("class=\"shell\" inert")
     assert drawer_html.contains("data-drawer=\"user:u_2\"")
-    assert drawer_html.contains("USER INSPECTOR &amp; PERMISSIONS")
-    assert drawer_html.contains("Inference &amp; Models")
-    assert drawer_html.contains("Keys &amp; Nodes")
-    assert drawer_html.contains("Pools &amp; Federation")
-    assert drawer_html.contains("Collective Admin")
+    assert drawer_html.contains("User access &amp; permissions")
+    assert drawer_html.contains("Inference &amp; models")
+    assert drawer_html.contains("Keys &amp; nodes")
+    assert drawer_html.contains("Pools &amp; federation")
+    assert drawer_html.contains("Collective admin")
     assert drawer_html.contains("inference:use")
     assert drawer_html.contains("usage:read_all")
     assert drawer_html.contains("instance:manage")
@@ -513,6 +522,7 @@ test "fine-grained API key permissions, inspector drawer, and secret rotation ba
 
     let keys_html = render_app(s)
     assert !keys_html.contains("Registration Invites")
+    assert !keys_html.contains("Registration invites")
     assert !keys_html.contains("<h1")
     assert !keys_html.contains("WASM")
     assert keys_html.contains("CI Runner")
@@ -524,7 +534,7 @@ test "fine-grained API key permissions, inspector drawer, and secret rotation ba
     let _ = apply_event(mut s, UiEvent { kind: "action", name: "select_key", arg: "key_1" })
     let kdrawer = render_app(s)
     assert kdrawer.contains("data-drawer=\"key:key_1\"")
-    assert kdrawer.contains("API KEY INSPECTOR &amp; PERMISSIONS")
+    assert kdrawer.contains("API key access &amp; permissions")
     assert kdrawer.contains("data-form=\"update_key\"")
     assert kdrawer.contains("data-action=\"rotate_key\"")
     assert kdrawer.contains("data-action=\"reset_key_usage\"")
@@ -631,7 +641,7 @@ test "delegated invite access opens Admin without requesting or rendering a user
     assert cmds.len() == 1
     assert cmds[0].url == "/api/v1/invites"
     let html = render_app(s)
-    assert html.contains("Registration Invites")
+    assert html.contains("Registration invites")
     assert html.contains("Mint invite")
     assert !html.contains("Create user")
     assert !html.contains("tbl-admin-users")

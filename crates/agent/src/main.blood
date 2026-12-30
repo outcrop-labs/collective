@@ -266,6 +266,7 @@ priv fn run_agent() -> u8 needs { std.sys.Host } {
     let _ = try std.sys.Stdio.write_out("============================================================\n")
 
     provide {
+        tls.Unaudited,
         http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig {
             allow_http: true,

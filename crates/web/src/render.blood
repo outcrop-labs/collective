@@ -151,7 +151,7 @@ priv fn brand_mark_svg(px: u64) -> str {
 }
 
 // Solid silhouettes on a 20-unit grid. Interior cutouts use the even-odd rule.
-priv fn icon_svg(name: str, px: u64) -> str {
+priv fn icon_svg(name: str) -> str {
     let path = if name == "overview" {
         "M1 1H9V12H1ZM11 1H19V7H11ZM1 14H9V19H1ZM11 9H19V19H11Z"
     } else if name == "models" {
@@ -214,7 +214,7 @@ priv fn icon_svg(name: str, px: u64) -> str {
         "M2 4.5L4.5 2L10 7.5L15.5 2L18 4.5L12.5 10L18 15.5L15.5 18L10 12.5L4.5 18L2 15.5L7.5 10Z"
     }
     """
-    <svg class="icon" width="$px" height="$px" viewBox="0 0 20 20" fill="currentColor" fill-rule="evenodd" aria-hidden="true"><path d="$path"/></svg>
+    <svg class="icon" width="16" height="16" viewBox="0 0 20 20" fill="currentColor" fill-rule="evenodd" aria-hidden="true"><path d="$path"/></svg>
     """
 }
 
@@ -222,7 +222,7 @@ priv fn icon_button(action: str, arg: str, icon: str, label: str) -> str {
     let attr = if arg.is_empty() { "" } else { " data-arg=\"${esc(arg)}\"" }
     let safe_label = esc(label)
     """
-    <button type="button" class="icon-btn" data-action="$action"$attr aria-label="$safe_label" title="$safe_label">${icon_svg(icon, 18)}</button>
+    <button type="button" class="icon-btn" data-action="$action"$attr aria-label="$safe_label" title="$safe_label">${icon_svg(icon)}</button>
     """
 }
 
@@ -231,8 +231,8 @@ priv fn render_theme_switch(labeled: bool = false) -> str {
     let light = if labeled { "<span>People&#39;s Press</span>" } else { "" }
     """
     <div class="theme-switch" role="group" aria-label="Color theme">
-      <button type="button" class="theme-opt" data-theme-choice="dark" aria-pressed="true" aria-label="Night Shift" title="Night Shift · Dark (Shift+T)">${icon_svg("dark", 18)}$dark</button>
-      <button type="button" class="theme-opt" data-theme-choice="light" aria-pressed="false" aria-label="People&#39;s Press" title="People&#39;s Press · Light (Shift+T)">${icon_svg("light", 18)}$light</button>
+      <button type="button" class="theme-opt" data-theme-choice="dark" aria-pressed="true" aria-label="Night Shift" title="Night Shift · Dark (Shift+T)">${icon_svg("dark")}$dark</button>
+      <button type="button" class="theme-opt" data-theme-choice="light" aria-pressed="false" aria-label="People&#39;s Press" title="People&#39;s Press · Light (Shift+T)">${icon_svg("light")}$light</button>
     </div>
     """
 }
@@ -343,9 +343,9 @@ priv fn render_perm_notice(msg: str, mut out: std.bytes.Bytes) {
 
 priv fn render_secret_key_banner(s: UiState, mut out: std.bytes.Bytes) {
     if s.revealed_secret_key.is_empty() { return }
-    let eyebrow = if s.revealed_secret_key_label.is_empty() { "Shown once" } else { "Shown once · ${s.revealed_secret_key_label}" }
+    let eyebrow = if s.revealed_secret_key_label.is_empty() { "API key" } else { s.revealed_secret_key_label.clone() }
     out.push_str("<div class=\"reveal-banner\" data-reveal=\"secret_key\">")
-    out.push_str("<div class=\"reveal-head\"><div><div class=\"eyebrow warn-txt\">${esc(eyebrow)}</div><div class=\"reveal-title\">Save your API key secret now. You won’t see it again.</div></div>${icon_button("dismiss_key_reveal", "", "close", "Dismiss API key")}</div>")
+    out.push_str("<div class=\"reveal-head\"><div><div class=\"eyebrow warn-txt\">${esc(eyebrow)}</div><div class=\"reveal-title\">Copy this secret now. It’s shown only once.</div></div>${icon_button("dismiss_key_reveal", "", "close", "Dismiss API key")}</div>")
     out.push_str("<div class=\"code-well\"><code class=\"mono\">")
     out.push_str(esc(s.revealed_secret_key))
     out.push_str("</code>")
@@ -356,7 +356,7 @@ priv fn render_secret_key_banner(s: UiState, mut out: std.bytes.Bytes) {
 priv fn render_invite_reveal_banner(s: UiState, mut out: std.bytes.Bytes) {
     if s.revealed_invite_code.is_empty() { return }
     out.push_str("<div class=\"reveal-banner\" data-reveal=\"invite_code\">")
-    out.push_str("<div class=\"reveal-head\"><div><div class=\"eyebrow warn-txt\">Invite minted</div><div class=\"reveal-title\">Share this code to grant collective access.</div></div>${icon_button("dismiss_invite_reveal", "", "close", "Dismiss invite code")}</div>")
+    out.push_str("<div class=\"reveal-head\"><div><div class=\"eyebrow warn-txt\">Invite minted</div><div class=\"reveal-title\">Share this code to invite a member</div></div>${icon_button("dismiss_invite_reveal", "", "close", "Dismiss invite code")}</div>")
     out.push_str("<div class=\"code-well\"><code class=\"mono\">")
     out.push_str(esc(s.revealed_invite_code))
     out.push_str("</code>")
@@ -381,25 +381,25 @@ priv fn render_perm_checkbox(field_name: str, scope: str, title: str, desc: str,
 priv fn render_perm_matrix_groups(active_perms: [str], disabled: bool, mut out: std.bytes.Bytes) {
     out.push_str("<div class=\"perm-groups\">")
 
-    out.push_str("<div class=\"perm-group\"><div class=\"eyebrow perm-group-title\">Inference &amp; Models</div>")
+    out.push_str("<div class=\"perm-group\"><div class=\"eyebrow perm-group-title\">Inference &amp; models</div>")
     render_perm_checkbox("perm_inference_use", "inference:use", "Inference", "Run chat, completions, embeddings, and Playground prompts", str_vec_contains(active_perms, "inference:use"), disabled, mut out)
     render_perm_checkbox("perm_models_read", "models:read", "Catalog read", "Inspect online models and query /v1/models", str_vec_contains(active_perms, "models:read"), disabled, mut out)
     out.push_str("</div>")
 
-    out.push_str("<div class=\"perm-group\"><div class=\"eyebrow perm-group-title\">Keys &amp; Nodes</div>")
+    out.push_str("<div class=\"perm-group\"><div class=\"eyebrow perm-group-title\">Keys &amp; nodes</div>")
     render_perm_checkbox("perm_keys_manage", "keys:manage", "Own API keys", "Create, edit, rotate, and delete personal API keys", str_vec_contains(active_perms, "keys:manage"), disabled, mut out)
     render_perm_checkbox("perm_keys_manage_all", "keys:manage_all", "Global API keys", "Inspect, edit, rotate, and revoke keys across all users", str_vec_contains(active_perms, "keys:manage_all"), disabled, mut out)
     render_perm_checkbox("perm_nodes_manage", "nodes:manage", "Own nodes", "Connect, discover, and manage personal inference nodes", str_vec_contains(active_perms, "nodes:manage"), disabled, mut out)
     render_perm_checkbox("perm_nodes_manage_all", "nodes:manage_all", "All nodes", "Manage and toggle any node in the collective", str_vec_contains(active_perms, "nodes:manage_all"), disabled, mut out)
     out.push_str("</div>")
 
-    out.push_str("<div class=\"perm-group\"><div class=\"eyebrow perm-group-title\">Pools &amp; Federation</div>")
+    out.push_str("<div class=\"perm-group\"><div class=\"eyebrow perm-group-title\">Pools &amp; federation</div>")
     render_perm_checkbox("perm_invites_manage", "invites:manage", "Invite codes", "Mint and revoke collective registration invite codes", str_vec_contains(active_perms, "invites:manage"), disabled, mut out)
     render_perm_checkbox("perm_compute_manage", "compute:manage", "GPU pool &amp; jobs", "Create compute pools and queue or cancel training jobs", str_vec_contains(active_perms, "compute:manage"), disabled, mut out)
     render_perm_checkbox("perm_federation_manage", "federation:manage", "Federation peers", "Link, pause, and unlink peer collectives", str_vec_contains(active_perms, "federation:manage"), disabled, mut out)
     out.push_str("</div>")
 
-    out.push_str("<div class=\"perm-group\"><div class=\"eyebrow perm-group-title\">Collective Admin</div>")
+    out.push_str("<div class=\"perm-group\"><div class=\"eyebrow perm-group-title\">Collective admin</div>")
     render_perm_checkbox("perm_users_manage", "users:manage", "Users &amp; ACLs", "Create, edit, disable, delete users and manage scopes", str_vec_contains(active_perms, "users:manage"), disabled, mut out)
     render_perm_checkbox("perm_usage_read_all", "usage:read_all", "Global usage &amp; audit", "Read collective-wide traffic, audit logs, and user list", str_vec_contains(active_perms, "usage:read_all"), disabled, mut out)
     render_perm_checkbox("perm_instance_manage", "instance:manage", "Instance config", "Rename collective and edit slug or public URL", str_vec_contains(active_perms, "instance:manage"), disabled, mut out)
@@ -457,14 +457,14 @@ priv fn render_auth_gate(s: UiState, mut out: std.bytes.Bytes) {
         </div>
         <section class="auth-ledger">
           <div class="auth-brand">
-            ${brand_mark_svg(38)}
+            ${brand_mark_svg(40)}
             <div class="wordmark">COLLECTIVE</div>
             ${render_theme_switch()}
           </div>
     """)
 
     if mode == "setup" {
-        out.push_str("<h1 class=\"auth-h1\">Initialize Node</h1>")
+        out.push_str("<h1 class=\"auth-h1\">Initialize node</h1>")
     } else {
         out.push_str("<div class=\"seg-tabs\" role=\"group\" aria-label=\"Account access\">")
         let l_cls = if mode == "login" { "seg-tab active" } else { "seg-tab" }
@@ -538,14 +538,14 @@ priv fn render_overview(s: UiState, mut out: std.bytes.Bytes) {
     out.push_str("<div class=\"cmd-right\">")
     out.push_str(icon_button("refresh", "", "refresh", "Refresh overview"))
     if can_nodes {
-        out.push_str("<button type=\"button\" class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"add_node\">${icon_svg("add", 16)} Connect node</button>")
+        out.push_str("<button type=\"button\" class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"add_node\">${icon_svg("add")} Connect node</button>")
     }
     out.push_str("</div></div>")
 
     out.push_str("<div class=\"kpi-grid\">")
-    out.push_str("<div class=\"kpi\"><span class=\"eyebrow\">MODELS</span><div class=\"kpi-num\">${ov.total_models}</div><div class=\"kpi-meta\">${ov.active_slots} / ${ov.total_slots} slots busy</div></div>")
+    out.push_str("<div class=\"kpi\"><span class=\"eyebrow\">Models</span><div class=\"kpi-num\">${ov.total_models}</div><div class=\"kpi-meta\">${ov.active_slots} / ${ov.total_slots} slots busy</div></div>")
 
-    out.push_str("<div class=\"kpi\"><span class=\"eyebrow\">NODES online</span><div class=\"kpi-num\">${ov.online_nodes}<span class=\"kpi-denom\"> / ${ov.total_nodes}</span></div><div class=\"kpi-meta\">")
+    out.push_str("<div class=\"kpi\"><span class=\"eyebrow\">Nodes online</span><div class=\"kpi-num\">${ov.online_nodes}<span class=\"kpi-denom\"> / ${ov.total_nodes}</span></div><div class=\"kpi-meta\">")
     if s.advanced_mode {
         out.push_str("$operators &middot; ${ov.tunnel_nodes} tunneled")
     } else {
@@ -553,9 +553,9 @@ priv fn render_overview(s: UiState, mut out: std.bytes.Bytes) {
     }
     out.push_str("</div><div class=\"bar\"><div class=\"bar-fill ok\" style=\"width:${node_pct}%\"></div></div></div>")
 
-    out.push_str("<div class=\"kpi\"><span class=\"eyebrow\">REQUESTS</span><div class=\"kpi-num\">${ov.total_requests}</div><div class=\"kpi-meta mono\">${ov.total_tokens} tokens</div></div>")
+    out.push_str("<div class=\"kpi\"><span class=\"eyebrow\">Requests</span><div class=\"kpi-num\">${ov.total_requests}</div><div class=\"kpi-meta mono\">${ov.total_tokens} tokens</div></div>")
 
-    out.push_str("<div class=\"kpi\"><span class=\"eyebrow\">POOLED VRAM</span><div class=\"kpi-num\">${fmt_gb(ov.total_vram_mb)}<span class=\"kpi-denom\"> GB</span></div><div class=\"kpi-meta\">${fmt_gb(ov.free_vram_mb)} GB free &middot; ${ov.total_gpus} GPUs</div>")
+    out.push_str("<div class=\"kpi\"><span class=\"eyebrow\">Pooled VRAM</span><div class=\"kpi-num\">${fmt_gb(ov.total_vram_mb)}<span class=\"kpi-denom\"> GB</span></div><div class=\"kpi-meta\">${fmt_gb(ov.free_vram_mb)} GB free &middot; ${ov.total_gpus} GPUs</div>")
     out.push_str("<div class=\"bar\"><div class=\"bar-fill warn\" style=\"width:${vram_pct}%\"></div></div></div>")
     out.push_str("</div>")
 
@@ -564,27 +564,27 @@ priv fn render_overview(s: UiState, mut out: std.bytes.Bytes) {
         if can_nodes {
             out.push_str("""
             <button type="button" class="onboard-step" data-action="open_modal" data-arg="add_node">
-              ${icon_svg("nodes", 20)}
-              <span><strong>Connect a node</strong><span class="muted">Use a direct endpoint or a tunnel agent.</span></span>
-              ${icon_svg("arrow", 16)}
+              ${icon_svg("nodes")}
+              <span><strong>Connect a node</strong><span class="muted">Use a direct endpoint or a tunnel agent</span></span>
+              ${icon_svg("arrow")}
             </button>
             """)
         }
         if can_keys {
             out.push_str("""
             <button type="button" class="onboard-step" data-action="open_modal" data-arg="create_key">
-              ${icon_svg("keys", 20)}
-              <span><strong>Create an API key</strong><span class="muted">Give your apps scoped access to the models.</span></span>
-              ${icon_svg("arrow", 16)}
+              ${icon_svg("keys")}
+              <span><strong>Create an API key</strong><span class="muted">Choose which models and endpoints an app can use</span></span>
+              ${icon_svg("arrow")}
             </button>
             """)
         }
         if can_invites {
             out.push_str("""
             <button type="button" class="onboard-step" data-action="admin_subtab" data-arg="users">
-              ${icon_svg("add", 20)}
-              <span><strong>Invite members</strong><span class="muted">Share access with a single-use or reusable code.</span></span>
-              ${icon_svg("arrow", 16)}
+              ${icon_svg("add")}
+              <span><strong>Invite members</strong><span class="muted">Share a single-use or reusable invite code</span></span>
+              ${icon_svg("arrow")}
             </button>
             """)
         }
@@ -597,7 +597,7 @@ priv fn render_overview(s: UiState, mut out: std.bytes.Bytes) {
     out.push_str("<section class=\"section\">")
     out.push_str("<div class=\"section-head\"><span class=\"eyebrow section-stamp\">Recent requests</span></div>")
     if ov.recent_logs.is_empty() {
-        out.push_str("<div class=\"empty-row\"><span>No requests yet.</span><button type=\"button\" class=\"btn btn-ghost btn-sm\" data-action=\"nav\" data-arg=\"playground\">Open Playground ${icon_svg("arrow", 16)}</button></div>")
+        out.push_str("<div class=\"empty-row\"><span>No requests yet</span><button type=\"button\" class=\"btn btn-ghost btn-sm\" data-action=\"nav\" data-arg=\"playground\">Open Playground ${icon_svg("arrow")}</button></div>")
     } else {
         let dense = if s.advanced_mode { "table dense" } else { "table" }
         out.push_str("<div class=\"table-card\" data-scroll-id=\"tbl-overview-logs\"><table class=\"$dense\"><thead><tr><th>Model</th><th>Node</th><th class=\"col-num\">Tokens</th><th class=\"col-num\">Latency</th>")
@@ -645,14 +645,14 @@ priv fn render_models(s: UiState, mut out: std.bytes.Bytes) {
 
     out.push_str("<div class=\"cmd-bar\">")
     out.push_str("<div class=\"cmd-left\">")
-    out.push_str("<input class=\"search\" aria-label=\"Filter models\" placeholder=\"Filter models...\" value=\"")
+    out.push_str("<input class=\"search\" aria-label=\"Filter models\" placeholder=\"Filter models\" value=\"")
     out.push_str(esc(s.model_filter))
     out.push_str("\" data-bind=\"model_filter\" />")
     out.push_str("<span class=\"chip-stat mono\">$online_cnt / ${s.catalog.len()} online</span>")
     out.push_str("</div>")
     out.push_str("<div class=\"cmd-right\">")
     if !s.catalog.is_empty() && can_nodes {
-        out.push_str("<button type=\"button\" class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"add_node\">${icon_svg("add", 16)} Connect node</button>")
+        out.push_str("<button type=\"button\" class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"add_node\">${icon_svg("add")} Connect node</button>")
     }
     out.push_str("</div></div>")
 
@@ -700,9 +700,9 @@ priv fn render_models(s: UiState, mut out: std.bytes.Bytes) {
         out.push_str(plate_svg("optic"))
         out.push_str("<p>")
         if s.catalog.is_empty() {
-            out.push_str("No models registered yet.")
+            out.push_str("No models registered")
         } else {
-            out.push_str("No models match \"${esc(flt)}\".")
+            out.push_str("No models match \"${esc(flt)}\"")
         }
         out.push_str("</p>")
         if s.catalog.is_empty() && can_nodes {
@@ -738,11 +738,11 @@ priv fn render_playground(s: UiState, mut out: std.bytes.Bytes) {
     if !s.pg_last_node.is_empty() {
         out.push_str("<span class=\"route-pill mono\">")
         out.push_str(led("ok"))
-        out.push_str("${esc(s.pg_last_node)} &middot; ${s.pg_last_latency_ms}ms</span>")
+        out.push_str("<span class=\"route-node\" title=\"${esc(s.pg_last_node)}\">${esc(s.pg_last_node)}</span><span>${s.pg_last_latency_ms} ms</span></span>")
     }
     let param_exp = if s.pg_show_params { "true" } else { "false" }
     out.push_str("""
-    <button type="button" class="icon-btn" data-action="toggle_pg_params" aria-expanded="$param_exp" aria-label="Parameters" title="Parameters">${icon_svg("tune", 20)}</button>
+    <button type="button" class="icon-btn" data-action="toggle_pg_params" aria-expanded="$param_exp" aria-label="Parameters" title="Parameters">${icon_svg("tune")}</button>
     """)
     if !s.pg_messages.is_empty() {
         out.push_str(icon_button("clear_chat", "", "delete", "Clear chat"))
@@ -751,13 +751,13 @@ priv fn render_playground(s: UiState, mut out: std.bytes.Bytes) {
 
     if s.pg_show_params {
         out.push_str("<div class=\"pg-params\">")
-        out.push_str("<label class=\"field-inline\"><span>Streaming</span><select data-bind=\"pg_stream\"><option value=\"1\"")
+        out.push_str("<label class=\"field\"><span>Streaming</span><select data-bind=\"pg_stream\"><option value=\"1\"")
         if s.pg_stream { out.push_str(" selected") }
         out.push_str(">SSE live stream</option><option value=\"0\"")
         if !s.pg_stream { out.push_str(" selected") }
         out.push_str(">Buffered JSON (+ failover)</option></select></label>")
         if s.advanced_mode || !s.pg_defaults.system.is_empty() {
-            out.push_str("<label class=\"field\" style=\"flex:1\"><span>System prompt</span><textarea data-bind=\"pg_system\" rows=\"1\" placeholder=\"Optional system instructions...\">")
+            out.push_str("<label class=\"field\"><span>System prompt</span><textarea data-bind=\"pg_system\" rows=\"1\" placeholder=\"Optional instructions\">")
             out.push_str(esc(s.pg_system))
             out.push_str("</textarea></label>")
         }
@@ -769,11 +769,11 @@ priv fn render_playground(s: UiState, mut out: std.bytes.Bytes) {
         out.push_str("<div class=\"pg-empty\">")
         out.push_str(plate_svg("optic"))
         if !can_infer {
-            out.push_str("<div class=\"reticle-mark mono\">Inference restricted</div><p>Your account lacks the inference:use permission.</p>")
+            out.push_str("<div class=\"reticle-mark mono\">Inference restricted</div><p>Your account lacks the inference:use permission</p>")
         } else if s.catalog.is_empty() {
-            out.push_str("<div class=\"reticle-mark mono\">No models online</div><p>Connect a node to start a conversation.</p>")
+            out.push_str("<div class=\"reticle-mark mono\">No models online</div><p>Connect a node to start a conversation</p>")
         } else {
-            out.push_str("<div class=\"reticle-mark mono\">Ready to chat</div><p>Select a model and send a prompt.</p>")
+            out.push_str("<div class=\"reticle-mark mono\">Ready to chat</div><p>Select a model and send a prompt</p>")
         }
         out.push_str("</div>")
     } else {
@@ -802,11 +802,11 @@ priv fn render_playground(s: UiState, mut out: std.bytes.Bytes) {
     }
     out.push_str("<form class=\"pg-composer\" data-form=\"playground_send\">")
     let input_dis = if !can_infer { " disabled" } else { "" }
-    out.push_str("<textarea name=\"prompt\" aria-label=\"Prompt message\" rows=\"2\" placeholder=\"Write a prompt…\" required$input_dis></textarea>")
+    out.push_str("<textarea name=\"prompt\" aria-label=\"Prompt message\" rows=\"2\" placeholder=\"Write a prompt\" required$input_dis></textarea>")
     let btn_label = if s.pg_streaming { "Sending…" } else { "Send prompt" }
     let btn_dis = if s.pg_streaming || !can_infer { " disabled" } else { "" }
     out.push_str("""
-    <div class="pg-composer-foot"><span class="mono muted">Ctrl + Enter</span><button type="submit" class="btn btn-primary" aria-label="$btn_label" title="$btn_label (Ctrl+Enter)"$btn_dis>${icon_svg("send", 20)}</button></div>
+    <div class="pg-composer-foot"><kbd>Ctrl + Enter</kbd><button type="submit" class="btn btn-primary" aria-label="$btn_label" title="$btn_label (Ctrl+Enter)"$btn_dis>${icon_svg("send")}</button></div>
     """)
     out.push_str("</form></div>")
     out.push_str("</div>")
@@ -828,7 +828,7 @@ priv fn render_keys(s: UiState, mut out: std.bytes.Bytes) {
     out.push_str("</div>")
     out.push_str("<div class=\"cmd-right\">")
     if !s.keys.is_empty() && can_create {
-        out.push_str("<button type=\"button\" class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"create_key\">${icon_svg("add", 16)} Create key</button>")
+        out.push_str("<button type=\"button\" class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"create_key\">${icon_svg("add")} Create key</button>")
     }
     out.push_str("</div>")
     out.push_str("</div>")
@@ -842,7 +842,7 @@ priv fn render_keys(s: UiState, mut out: std.bytes.Bytes) {
     if s.keys.is_empty() {
         out.push_str("<div class=\"empty\">")
         out.push_str(plate_svg("cipher"))
-        out.push_str("<p>No API keys yet.</p>")
+        out.push_str("<p>No API keys yet</p>")
         if can_create {
             out.push_str("<button type=\"button\" class=\"btn btn-primary btn-sm\" data-action=\"open_modal\" data-arg=\"create_key\">Create key</button>")
         }
@@ -851,7 +851,7 @@ priv fn render_keys(s: UiState, mut out: std.bytes.Bytes) {
         let dense = if s.advanced_mode { "table dense" } else { "table" }
         out.push_str("<div class=\"table-card\" data-scroll-id=\"tbl-keys\"><table class=\"$dense\"><thead><tr><th>Name</th><th>Key</th><th>Scopes</th><th class=\"col-num\">Usage</th>")
         if s.advanced_mode {
-            out.push_str("<th>Strategy</th><th class=\"col-num\">Limits (RPM / TPM / Conc)</th><th>Models</th>")
+            out.push_str("<th>Strategy</th><th class=\"col-num\">RPM / TPM / slots</th><th>Models</th>")
         }
         out.push_str("<th>Status</th><th class=\"col-right\" aria-label=\"Actions\"></th></tr></thead><tbody>")
 
@@ -921,14 +921,14 @@ priv fn render_nodes(s: UiState, mut out: std.bytes.Bytes) {
     out.push_str("<div class=\"cmd-right\">")
     out.push_str(icon_button("refresh", "", "refresh", "Refresh nodes"))
     if can_nodes {
-        out.push_str("<button type=\"button\" class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"add_node\">${icon_svg("add", 16)} Connect node</button>")
+        out.push_str("<button type=\"button\" class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"add_node\">${icon_svg("add")} Connect node</button>")
     }
     out.push_str("</div></div>")
 
     if !s.revealed_agent_token.is_empty() {
         let cmd = "collective-agent --hub ${s.origin} --token ${s.revealed_agent_token} --backend http://127.0.0.1:11434"
         out.push_str("<div class=\"reveal-banner\">")
-        out.push_str("<div class=\"reveal-head\"><div><div class=\"eyebrow warn-txt\">AGENT CREDENTIAL — ${esc(s.revealed_agent_node_name)}</div><div class=\"reveal-title\">Run this command on the host to connect without port forwarding.</div></div>${icon_button("dismiss_agent_reveal", "", "close", "Dismiss agent command")}</div>")
+        out.push_str("<div class=\"reveal-head\"><div><div class=\"eyebrow warn-txt\">Agent credential · ${esc(s.revealed_agent_node_name)}</div><div class=\"reveal-title\">Run on the host to connect without port forwarding</div></div>${icon_button("dismiss_agent_reveal", "", "close", "Dismiss agent command")}</div>")
         out.push_str("<div class=\"code-well\"><code class=\"mono\">")
         out.push_str(esc(cmd))
         out.push_str("</code>")
@@ -943,7 +943,7 @@ priv fn render_nodes(s: UiState, mut out: std.bytes.Bytes) {
     if s.nodes.is_empty() {
         out.push_str("<div class=\"empty\">")
         out.push_str(plate_svg("relay"))
-        out.push_str("<p>No nodes connected yet.</p>")
+        out.push_str("<p>No nodes connected</p>")
         out.push_str("</div>")
     } else {
         let dense = if s.advanced_mode { "table dense" } else { "table" }
@@ -1001,7 +1001,7 @@ priv fn render_compute(s: UiState, mut out: std.bytes.Bytes) {
         if s.advanced_mode {
             out.push_str("<button type=\"button\" class=\"btn btn-secondary\" data-action=\"open_modal\" data-arg=\"create_pool\">New pool</button>")
         }
-        out.push_str("<button type=\"button\" class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"create_job\">${icon_svg("add", 16)} New job</button>")
+        out.push_str("<button type=\"button\" class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"create_job\">${icon_svg("add")} New job</button>")
     }
     out.push_str("</div></div>")
 
@@ -1013,7 +1013,7 @@ priv fn render_compute(s: UiState, mut out: std.bytes.Bytes) {
     if s.gpus.is_empty() {
         out.push_str("<div class=\"empty\">")
         out.push_str(plate_svg("rack"))
-        out.push_str("<p>No GPUs reported by connected nodes.</p>")
+        out.push_str("<p>No GPUs reported by connected nodes</p>")
         if can_nodes {
             out.push_str("<button type=\"button\" class=\"btn btn-secondary btn-sm\" data-action=\"open_modal\" data-arg=\"add_node\">Connect node</button>")
         }
@@ -1040,7 +1040,7 @@ priv fn render_compute(s: UiState, mut out: std.bytes.Bytes) {
 
     out.push_str("<section class=\"section\"><div class=\"section-head\"><span class=\"eyebrow section-stamp\">Job queue</span></div>")
     if s.jobs.is_empty() {
-        out.push_str("<div class=\"empty-row\"><span>No training jobs queued.</span></div>")
+        out.push_str("<div class=\"empty-row\"><span>No training jobs queued</span></div>")
     } else {
         out.push_str("<div class=\"table-card\" data-scroll-id=\"tbl-jobs\"><table class=\"table\"><thead><tr><th>Job</th><th>Recipe</th><th>Base model</th>")
         if s.advanced_mode {
@@ -1085,7 +1085,7 @@ priv fn render_federation(s: UiState, mut out: std.bytes.Bytes) {
     out.push_str("</div>")
     out.push_str("<div class=\"cmd-right\">")
     if !s.peers.is_empty() && can_fed {
-        out.push_str("<button type=\"button\" class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"create_peer\">${icon_svg("add", 16)} Link collective</button>")
+        out.push_str("<button type=\"button\" class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"create_peer\">${icon_svg("add")} Link collective</button>")
     }
     out.push_str("</div>")
     out.push_str("</div>")
@@ -1097,7 +1097,7 @@ priv fn render_federation(s: UiState, mut out: std.bytes.Bytes) {
     if s.peers.is_empty() {
         out.push_str("<div class=\"empty\">")
         out.push_str(plate_svg("federation"))
-        out.push_str("<p>No linked collectives yet.</p>")
+        out.push_str("<p>No linked collectives</p>")
         if can_fed {
             out.push_str("<button type=\"button\" class=\"btn btn-primary btn-sm\" data-action=\"open_modal\" data-arg=\"create_peer\">Link collective</button>")
         }
@@ -1163,10 +1163,10 @@ priv fn render_admin(s: UiState, user: User, mut out: std.bytes.Bytes) {
             out.push_str("<button type=\"button\" class=\"btn btn-secondary\" data-action=\"open_modal\" data-arg=\"create_invite\">Mint invite</button>")
         }
         if can_users {
-            out.push_str("<button type=\"button\" class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"admin_create_user\">${icon_svg("add", 16)} Create user</button>")
+            out.push_str("<button type=\"button\" class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"admin_create_user\">${icon_svg("add")} Create user</button>")
         }
     } else if sub == "keys" && can_keys_all {
-        out.push_str("<button type=\"button\" class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"create_key\">${icon_svg("add", 16)} Create key</button>")
+        out.push_str("<button type=\"button\" class=\"btn btn-primary\" data-action=\"open_modal\" data-arg=\"create_key\">${icon_svg("add")} Create key</button>")
     }
     out.push_str("</div></div>")
 
@@ -1200,42 +1200,44 @@ priv fn render_admin_overview(s: UiState, can_users: bool, can_invites: bool, ca
     let active_users = if sum.total_users > sum.disabled_users { sum.total_users - sum.disabled_users } else { 0 }
     let active_keys = if sum.total_keys > sum.revoked_keys { sum.total_keys - sum.revoked_keys } else { 0 }
     let total_nodes = sum.online_nodes + sum.offline_nodes + sum.disabled_nodes
+    let sessions = if sum.active_sessions == 1 { "1 session" } else { "${sum.active_sessions} sessions" }
+    let events = if sum.audit_logs.len() == 1 { "1 event" } else { "${sum.audit_logs.len()} events" }
     let user_pct = fmt_pct(active_users, sum.total_users)
     let key_pct = fmt_pct(active_keys, sum.total_keys)
     let node_pct = fmt_pct(sum.online_nodes, total_nodes)
 
     out.push_str("<div class=\"kpi-grid\">")
-    out.push_str("<div class=\"kpi\"><span class=\"eyebrow\">USERS</span><div class=\"kpi-num\">$active_users<span class=\"kpi-denom\"> / ${sum.total_users}</span></div><div class=\"kpi-meta\">${sum.disabled_users} disabled &middot; ${sum.active_sessions} sessions</div><div class=\"bar\"><div class=\"bar-fill ok\" style=\"width:${user_pct}%\"></div></div></div>")
+    out.push_str("<div class=\"kpi\"><span class=\"eyebrow\">Active users</span><div class=\"kpi-num\">$active_users<span class=\"kpi-denom\"> / ${sum.total_users}</span></div><div class=\"kpi-meta\">${sum.disabled_users} disabled &middot; $sessions</div><div class=\"bar\"><div class=\"bar-fill ok\" style=\"width:${user_pct}%\"></div></div></div>")
 
-    out.push_str("<div class=\"kpi\"><span class=\"eyebrow\">API KEYS</span><div class=\"kpi-num\">$active_keys<span class=\"kpi-denom\"> / ${sum.total_keys}</span></div><div class=\"kpi-meta\">${sum.revoked_keys} revoked</div><div class=\"bar\"><div class=\"bar-fill ok\" style=\"width:${key_pct}%\"></div></div></div>")
+    out.push_str("<div class=\"kpi\"><span class=\"eyebrow\">Active API keys</span><div class=\"kpi-num\">$active_keys<span class=\"kpi-denom\"> / ${sum.total_keys}</span></div><div class=\"kpi-meta\">${sum.revoked_keys} revoked</div><div class=\"bar\"><div class=\"bar-fill ok\" style=\"width:${key_pct}%\"></div></div></div>")
 
-    out.push_str("<div class=\"kpi\"><span class=\"eyebrow\">NODES</span><div class=\"kpi-num\">${sum.online_nodes}<span class=\"kpi-denom\"> / $total_nodes</span></div><div class=\"kpi-meta\">${sum.offline_nodes} offline &middot; ${sum.disabled_nodes} disabled</div><div class=\"bar\"><div class=\"bar-fill warn\" style=\"width:${node_pct}%\"></div></div></div>")
+    out.push_str("<div class=\"kpi\"><span class=\"eyebrow\">Nodes online</span><div class=\"kpi-num\">${sum.online_nodes}<span class=\"kpi-denom\"> / $total_nodes</span></div><div class=\"kpi-meta\">${sum.offline_nodes} offline &middot; ${sum.disabled_nodes} disabled</div><div class=\"bar\"><div class=\"bar-fill warn\" style=\"width:${node_pct}%\"></div></div></div>")
 
-    out.push_str("<div class=\"kpi\"><span class=\"eyebrow\">24H TRAFFIC</span><div class=\"kpi-num\">${sum.total_requests_24h}</div><div class=\"kpi-meta mono\">${sum.error_requests_24h} errors &middot; ${fmt_tok(sum.total_tokens_24h)} tok</div></div>")
+    out.push_str("<div class=\"kpi\"><span class=\"eyebrow\">Requests in 24h</span><div class=\"kpi-num\">${sum.total_requests_24h}</div><div class=\"kpi-meta mono\">${sum.error_requests_24h} errors &middot; ${fmt_tok(sum.total_tokens_24h)} tok</div></div>")
     out.push_str("</div>")
 
     if can_users || can_invites || can_instance {
         out.push_str("<div class=\"admin-quickbar\">")
         if can_users {
-            out.push_str("<button type=\"button\" class=\"quick-tile\" data-action=\"open_modal\" data-arg=\"admin_create_user\">${icon_svg("add", 18)}<span><strong>Create user</strong><span class=\"muted\">Choose a role or set custom permissions.</span></span>${icon_svg("arrow", 14)}</button>")
+            out.push_str("<button type=\"button\" class=\"quick-tile\" data-action=\"open_modal\" data-arg=\"admin_create_user\">${icon_svg("add")}<span><strong>Create user</strong><span class=\"muted\">Choose a role or set custom permissions</span></span>${icon_svg("arrow")}</button>")
         }
         if can_invites {
-            out.push_str("<button type=\"button\" class=\"quick-tile\" data-action=\"open_modal\" data-arg=\"create_invite\">${icon_svg("keys", 18)}<span><strong>Mint invite</strong><span class=\"muted\">Share a code with a new member.</span></span>${icon_svg("arrow", 14)}</button>")
+            out.push_str("<button type=\"button\" class=\"quick-tile\" data-action=\"open_modal\" data-arg=\"create_invite\">${icon_svg("keys")}<span><strong>Mint invite</strong><span class=\"muted\">Share a code with a new member</span></span>${icon_svg("arrow")}</button>")
         }
         if can_instance {
-            out.push_str("<button type=\"button\" class=\"quick-tile\" data-action=\"admin_subtab\" data-arg=\"instance\">${icon_svg("settings", 18)}<span><strong>Instance settings</strong><span class=\"muted\">Edit the name, slug, and public URL.</span></span>${icon_svg("arrow", 14)}</button>")
+            out.push_str("<button type=\"button\" class=\"quick-tile\" data-action=\"admin_subtab\" data-arg=\"instance\">${icon_svg("settings")}<span><strong>Instance settings</strong><span class=\"muted\">Edit the name, slug and public URL</span></span>${icon_svg("arrow")}</button>")
         }
         out.push_str("</div>")
     }
 
     out.push_str("<section class=\"section\">")
     out.push_str("<div class=\"section-head admin-filter-head\">")
-    out.push_str("<div class=\"cmd-left\"><span class=\"eyebrow section-stamp\">Audit log</span><span class=\"chip-stat mono\">${sum.audit_logs.len()} events</span></div>")
-    out.push_str("<input class=\"search\" aria-label=\"Filter audit logs\" placeholder=\"Filter actor, action, target, detail...\" value=\"${esc(s.admin_audit_filter)}\" data-bind=\"admin_audit_filter\" />")
+    out.push_str("<div class=\"cmd-left\"><span class=\"eyebrow section-stamp\">Audit log</span><span class=\"chip-stat mono\">$events</span></div>")
+    out.push_str("<input class=\"search\" aria-label=\"Filter audit logs\" placeholder=\"Filter audit log\" value=\"${esc(s.admin_audit_filter)}\" data-bind=\"admin_audit_filter\" />")
     out.push_str("</div>")
 
     if sum.audit_logs.is_empty() {
-        out.push_str("<div class=\"empty-row\"><span>No audit log entries recorded yet.</span></div>")
+        out.push_str("<div class=\"empty-row\"><span>No audit events yet</span></div>")
     } else {
         let flt = s.admin_audit_filter.trim()
         let shown: u64 = 0
@@ -1255,14 +1257,14 @@ priv fn render_admin_overview(s: UiState, can_users: bool, can_invites: bool, ca
         }
         out.push_str("</tbody></table></div>")
         if shown == 0 {
-            out.push_str("<div class=\"empty-row\"><span>No audit events match \"${esc(flt)}\".</span></div>")
+            out.push_str("<div class=\"empty-row\"><span>No audit events match \"${esc(flt)}\"</span></div>")
         }
     }
     out.push_str("</section>")
 }
 
 priv fn render_admin_users(s: UiState, user: User, can_users: bool, mut out: std.bytes.Bytes) {
-    out.push_str("<section class=\"section\"><h2 class=\"section-stamp\">Users &amp; Permissions</h2>")
+    out.push_str("<section class=\"section\"><h2 class=\"section-stamp\">Users &amp; permissions</h2>")
     if !can_users {
         render_perm_notice("Read-only view: users:manage permission is required to create or edit users.", mut out)
     }
@@ -1272,7 +1274,7 @@ priv fn render_admin_users(s: UiState, user: User, can_users: bool, mut out: std
     let st_flt = s.admin_user_status_filter.trim()
 
     out.push_str("<div class=\"filter-bar\">")
-    out.push_str("<input class=\"search\" aria-label=\"Search users\" placeholder=\"Search username or display name...\" value=\"${esc(s.admin_user_filter)}\" data-bind=\"admin_user_filter\" />")
+    out.push_str("<input class=\"search\" aria-label=\"Search users\" placeholder=\"Username or display name\" value=\"${esc(s.admin_user_filter)}\" data-bind=\"admin_user_filter\" />")
     out.push_str("<select class=\"filter-select\" aria-label=\"Filter users by role\" data-bind=\"admin_user_role_filter\">")
     let r_all = if r_flt.is_empty() { " selected" } else { "" }
     let r_adm = if r_flt == "admin" { " selected" } else { "" }
@@ -1284,7 +1286,7 @@ priv fn render_admin_users(s: UiState, user: User, can_users: bool, mut out: std
     let s_all = if st_flt.is_empty() { " selected" } else { "" }
     let s_act = if st_flt == "active" { " selected" } else { "" }
     let s_dis = if st_flt == "disabled" { " selected" } else { "" }
-    out.push_str("<option value=\"\"$s_all>All status</option><option value=\"active\"$s_act>Active</option><option value=\"disabled\"$s_dis>Disabled</option>")
+    out.push_str("<option value=\"\"$s_all>All statuses</option><option value=\"active\"$s_act>Active</option><option value=\"disabled\"$s_dis>Disabled</option>")
     out.push_str("</select>")
     out.push_str("</div>")
 
@@ -1332,16 +1334,16 @@ priv fn render_admin_users(s: UiState, user: User, can_users: bool, mut out: std
     out.push_str("</tbody></table></div>")
 
     if shown == 0 {
-        out.push_str("<div class=\"empty-row\"><span>No users match the active filters.</span></div>")
+        out.push_str("<div class=\"empty-row\"><span>No matching users</span></div>")
     }
     out.push_str("</section>")
 }
 
 priv fn render_admin_invites(s: UiState, mut out: std.bytes.Bytes) {
-    out.push_str("<section class=\"section\"><h2 class=\"section-stamp\">Registration Invites</h2>")
+    out.push_str("<section class=\"section\"><h2 class=\"section-stamp\">Registration invites</h2>")
     render_invite_reveal_banner(s, mut out)
     if s.invites.is_empty() {
-        out.push_str("<div class=\"empty-row\"><span>No invite codes issued.</span></div>")
+        out.push_str("<div class=\"empty-row\"><span>No invite codes issued</span></div>")
     } else {
         out.push_str("<div class=\"table-card\" data-scroll-id=\"tbl-invites\"><table class=\"table\"><thead><tr><th>Code</th><th>Role</th><th>Scopes</th><th class=\"col-num\">Uses</th><th>Status</th><th class=\"col-right\" aria-label=\"Actions\"></th></tr></thead><tbody>")
         for i in 0u64..s.invites.len() {
@@ -1370,19 +1372,19 @@ priv fn render_admin_keys(s: UiState, mut out: std.bytes.Bytes) {
     let k_st = s.admin_key_status_filter.trim()
 
     out.push_str("<div class=\"filter-bar\">")
-    out.push_str("<input class=\"search\" aria-label=\"Search global API keys\" placeholder=\"Search owner, key name, prefix, model...\" value=\"${esc(s.admin_key_filter)}\" data-bind=\"admin_key_filter\" />")
+    out.push_str("<input class=\"search\" aria-label=\"Search global API keys\" placeholder=\"Owner, key, prefix or model\" value=\"${esc(s.admin_key_filter)}\" data-bind=\"admin_key_filter\" />")
     out.push_str("<select class=\"filter-select\" aria-label=\"Filter keys by status\" data-bind=\"admin_key_status_filter\">")
     let ks_all = if k_st.is_empty() { " selected" } else { "" }
     let ks_act = if k_st == "active" { " selected" } else { "" }
     let ks_rev = if k_st == "revoked" { " selected" } else { "" }
-    out.push_str("<option value=\"\"$ks_all>All status</option><option value=\"active\"$ks_act>Active</option><option value=\"revoked\"$ks_rev>Revoked</option>")
+    out.push_str("<option value=\"\"$ks_all>All statuses</option><option value=\"active\"$ks_act>Active</option><option value=\"revoked\"$ks_rev>Revoked</option>")
     out.push_str("</select>")
     out.push_str("</div>")
 
     if s.keys.is_empty() {
         out.push_str("<div class=\"empty\">")
         out.push_str(plate_svg("cipher"))
-        out.push_str("<p>No API keys in this collective yet.</p>")
+        out.push_str("<p>No API keys in this collective</p>")
         out.push_str("</div>")
     } else {
         let shown: u64 = 0
@@ -1448,14 +1450,18 @@ priv fn render_admin_keys(s: UiState, mut out: std.bytes.Bytes) {
         out.push_str("</tbody></table></div>")
 
         if shown == 0 {
-            out.push_str("<div class=\"empty-row\"><span>No API keys match the active filters.</span></div>")
+            out.push_str("<div class=\"empty-row\"><span>No matching API keys</span></div>")
         }
     }
 }
 
-priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
+priv fn render_drawer_backdrop(s: UiState, mut out: std.bytes.Bytes) {
     let drawer_inert = if !s.modal.is_empty() { " inert" } else { "" }
+    out.push_str("<div class=\"backdrop\" data-backdrop=\"drawer\"$drawer_inert>")
+    if s.modal.is_empty() { render_toast(s, mut out) }
+}
 
+priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) -> bool {
     if !s.selected_user_id.is_empty() {
         let found: Option<User> = .None
         for i in 0u64..s.users.len() {
@@ -1476,6 +1482,8 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
             let dot = if u.disabled { "err" } else { "ok" }
             let st_cap = if u.disabled { "Disabled" } else { "Active" }
             let disp = if u.display_name.is_empty() { u.username.clone() } else { u.display_name.clone() }
+            let keys = if u.key_count == 1 { "1 key" } else { "${u.key_count} keys" }
+            let nodes = if u.node_count == 1 { "1 node" } else { "${u.node_count} nodes" }
             let inv_by = if u.invited_by.is_empty() { "Founder" } else { u.invited_by.clone() }
             let r_adm = if u.role == "admin" { " selected" } else { "" }
             let r_mem = if u.role == "member" { " selected" } else { "" }
@@ -1485,20 +1493,20 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
             let pct = fmt_pct(u.tokens_used_month, u.monthly_token_limit)
             let lim_lbl = if u.monthly_token_limit > 0 { "${u.monthly_token_limit} tokens" } else { "Unlimited" }
 
-            out.push_str("<div class=\"backdrop\" data-backdrop=\"drawer\"$drawer_inert>")
+            render_drawer_backdrop(s, mut out)
             out.push_str("<aside class=\"drawer drawer-wide\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"drawer-heading\">")
-            out.push_str("<div class=\"drawer-head\"><div><div class=\"drawer-plate mono\">USER INSPECTOR &amp; PERMISSIONS</div><h2 id=\"drawer-heading\" class=\"drawer-title\">${esc(disp)} <span class=\"mono muted\">@${esc(u.username)}</span></h2></div>${icon_button("close_drawer", "", "close", "Close inspector")}</div>")
+            out.push_str("<div class=\"drawer-head\"><div><div class=\"drawer-plate mono\">User access &amp; permissions</div><h2 id=\"drawer-heading\" class=\"drawer-title\">${esc(disp)} <span class=\"mono muted\">@${esc(u.username)}</span></h2></div>${icon_button("close_drawer", "", "close", "Close inspector")}</div>")
             out.push_str("<div class=\"drawer-body\" data-scroll-id=\"inspector-drawer\">")
 
             out.push_str("<div class=\"meta-grid meta-grid-4\">")
-            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">STATUS</span><div class=\"status-pill\">${led(dot)}$st_cap</div></div>")
-            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">SESSIONS</span><div class=\"mono\">${u.active_sessions} active</div></div>")
-            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">ASSETS</span><div class=\"mono\">${u.key_count} keys &middot; ${u.node_count} nodes</div></div>")
-            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">INVITED BY</span><div>${esc(inv_by)}</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Status</span><div class=\"status-pill\">${led(dot)}$st_cap</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Sessions</span><div class=\"mono\">${u.active_sessions} active</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Assets</span><div class=\"mono\">$keys &middot; $nodes</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Invited by</span><div>${esc(inv_by)}</div></div>")
             out.push_str("</div>")
 
             out.push_str("<div class=\"drawer-block quota-panel\">")
-            out.push_str("<div class=\"section-head\"><span class=\"eyebrow\">MONTHLY TOKEN QUOTA</span>")
+            out.push_str("<div class=\"section-head\"><span class=\"eyebrow\">Monthly token quota</span>")
             if can_manage {
                 out.push_str("<button type=\"button\" class=\"btn btn-secondary btn-xs\" data-action=\"reset_user_usage\" data-arg=\"${esc(u.id)}\"$dis_attr>Reset monthly usage</button>")
             }
@@ -1524,16 +1532,16 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
             out.push_str("""
             <label class="check-card">
               <input type="checkbox" name="disabled" value="1"$chk_dis$dis_attr />
-              <span><strong>Disable account</strong><small class="muted">Revokes active sessions and blocks sign-in and API key requests.</small></span>
+              <span><strong>Disable account</strong><small class="muted">Ends active sessions and blocks sign-in and API requests</small></span>
             </label>
             """)
 
             out.push_str("<div class=\"drawer-block perm-matrix\">")
-            out.push_str("<div class=\"section-head\"><span class=\"eyebrow\">FINE-GRAINED PERMISSIONS (12 SCOPES)</span><span class=\"chip-stat mono\">${eff.len()} / 12 effective</span></div>")
+            out.push_str("<div class=\"section-head\"><span class=\"eyebrow\">Permission scopes</span><span class=\"chip-stat mono\">${eff.len()} / 12 effective</span></div>")
             out.push_str("""
             <label class="check-card check-card-accent">
               <input type="checkbox" name="custom_permissions" value="1"$chk_custom$dis_attr />
-              <span><strong>Override role defaults with custom scopes</strong><small class="muted">When unchecked, effective scopes inherit from the selected base role (${esc(u.role)}).</small></span>
+              <span><strong>Override role defaults with custom scopes</strong><small class="muted">Leave unchecked to inherit permissions from the selected role</small></span>
             </label>
             """)
             render_perm_matrix_groups(eff.view_of(), ro_dis, mut out)
@@ -1548,17 +1556,17 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
 
             if can_manage {
                 out.push_str("<div class=\"drawer-block lifecycle-panel\">")
-                out.push_str("<div class=\"eyebrow\">SECURITY &amp; LIFECYCLE</div>")
+                out.push_str("<div class=\"eyebrow\">Account security</div>")
                 out.push_str("<form class=\"inline-action-form\" data-form=\"admin_reset_password\" data-arg=\"${esc(u.id)}\">")
-                out.push_str("<label class=\"field\" style=\"flex:1\"><span>Reset password</span><input type=\"password\" name=\"new_password\" minlength=\"8\" placeholder=\"New password (at least 8 chars)\" autocomplete=\"new-password\" required /></label>")
+                out.push_str("<label class=\"field\" style=\"flex:1\"><span>Reset password</span><input type=\"password\" name=\"new_password\" minlength=\"8\" placeholder=\"At least 8 characters\" autocomplete=\"new-password\" required /></label>")
                 out.push_str("<button type=\"submit\" class=\"btn btn-secondary\"$dis_attr>Reset password</button>")
                 out.push_str("</form>")
                 out.push_str("<div class=\"lifecycle-actions\">")
                 out.push_str("<button type=\"button\" class=\"btn btn-secondary btn-sm\" data-action=\"revoke_user_sessions\" data-arg=\"${esc(u.id)}\"$dis_attr>Revoke all sessions (${u.active_sessions})</button>")
                 if is_self {
-                    out.push_str("<button type=\"button\" class=\"btn btn-ghost btn-sm\" disabled title=\"Cannot delete your own active account\">Delete user (self locked)</button>")
+                    out.push_str("<button type=\"button\" class=\"btn btn-ghost btn-sm\" disabled title=\"Cannot delete your own active account\">Cannot delete yourself</button>")
                 } else {
-                    out.push_str("<button type=\"button\" class=\"btn btn-danger btn-sm\" data-action=\"confirm_delete\" data-arg=\"delete_user|${esc(u.id)}|${esc(u.username)}\"$dis_attr>${icon_svg("delete", 16)} Delete user</button>")
+                    out.push_str("<button type=\"button\" class=\"btn btn-danger btn-sm\" data-action=\"confirm_delete\" data-arg=\"delete_user|${esc(u.id)}|${esc(u.username)}\"$dis_attr>${icon_svg("delete")} Delete user</button>")
                 }
                 out.push_str("</div></div>")
             }
@@ -1566,7 +1574,7 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
             out.push_str("</div>")
             out.push_str("<div class=\"drawer-foot\"><span class=\"mono muted\">Created ${esc(fmt_epoch_utc(u.created_at))}</span><button type=\"button\" class=\"btn btn-ghost btn-sm\" data-action=\"close_drawer\">Close</button></div>")
             out.push_str("</aside></div>")
-            return
+            return true
         }
     }
 
@@ -1598,22 +1606,22 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
             let rev_arg = if k.revoked { "${k.id}|0" } else { "${k.id}|1" }
             let rev_btn_lbl = if k.revoked { "Restore key" } else { "Revoke key" }
 
-            out.push_str("<div class=\"backdrop\" data-backdrop=\"drawer\"$drawer_inert>")
+            render_drawer_backdrop(s, mut out)
             out.push_str("<aside class=\"drawer drawer-wide\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"drawer-heading\">")
-            out.push_str("<div class=\"drawer-head\"><div><div class=\"drawer-plate mono\">API KEY INSPECTOR &amp; PERMISSIONS</div><h2 id=\"drawer-heading\" class=\"drawer-title\">${esc(k.name)} <span class=\"mono muted\">${esc(k.key_prefix)}&hellip;</span></h2></div>${icon_button("close_drawer", "", "close", "Close inspector")}</div>")
+            out.push_str("<div class=\"drawer-head\"><div><div class=\"drawer-plate mono\">API key access &amp; permissions</div><h2 id=\"drawer-heading\" class=\"drawer-title\">${esc(k.name)} <span class=\"mono muted\">${esc(k.key_prefix)}&hellip;</span></h2></div>${icon_button("close_drawer", "", "close", "Close inspector")}</div>")
             out.push_str("<div class=\"drawer-body\" data-scroll-id=\"inspector-drawer\">")
 
             render_secret_key_banner(s, mut out)
 
             out.push_str("<div class=\"meta-grid meta-grid-4\">")
-            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">STATUS</span><div class=\"status-pill\">${led(dot)}$st_cap</div></div>")
-            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">OWNER</span><div class=\"mono\">@${esc(k.owner_username)}</div></div>")
-            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">CREATED</span><div class=\"mono\">${esc(fmt_epoch_utc(k.created_at))}</div></div>")
-            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">LAST USED</span><div class=\"mono\">${if k.last_used_at > 0 { esc(fmt_epoch_utc(k.last_used_at)) } else { "Never" }}</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Status</span><div class=\"status-pill\">${led(dot)}$st_cap</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Owner</span><div class=\"mono\">@${esc(k.owner_username)}</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Created</span><div class=\"mono\">${esc(fmt_epoch_utc(k.created_at))}</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Last used</span><div class=\"mono\">${if k.last_used_at > 0 { esc(fmt_epoch_utc(k.last_used_at)) } else { "Never" }}</div></div>")
             out.push_str("</div>")
 
             out.push_str("<div class=\"drawer-block quota-panel\">")
-            out.push_str("<div class=\"section-head\"><span class=\"eyebrow\">LIVE USAGE &amp; QUOTAS</span>")
+            out.push_str("<div class=\"section-head\"><span class=\"eyebrow\">Usage &amp; quotas</span>")
             if can_manage {
                 out.push_str("<button type=\"button\" class=\"btn btn-secondary btn-xs\" data-action=\"reset_key_usage\" data-arg=\"${esc(k.id)}\"$dis_attr>Reset usage counters</button>")
             }
@@ -1636,7 +1644,7 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
             out.push_str("<label class=\"field\"><span>Description</span><input name=\"description\" value=\"${esc(k.description)}\" placeholder=\"Purpose or client service\"$dis_attr /></label>")
             out.push_str("</div>")
 
-            out.push_str("<div class=\"drawer-block\"><div class=\"eyebrow\">ENDPOINT SCOPES</div>")
+            out.push_str("<div class=\"drawer-block\"><div class=\"eyebrow\">Endpoint scopes</div>")
             render_key_scope_checkboxes(k.scopes.view_of(), ro_dis, mut out)
             out.push_str("</div>")
 
@@ -1673,7 +1681,7 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
             out.push_str("<label class=\"field\"><span>Monthly token cap (0 = inf)</span><input type=\"number\" name=\"monthly_token_limit\" value=\"${k.monthly_token_limit}\" min=\"0\"$dis_attr /></label>")
             out.push_str("</div>")
 
-            out.push_str("<label class=\"check-card\"><input type=\"checkbox\" name=\"revoked\" value=\"1\"$chk_rev$dis_attr /><span><strong>Revoke key</strong><small class=\"muted\">Immediately reject all requests using this secret.</small></span></label>")
+            out.push_str("<label class=\"check-card\"><input type=\"checkbox\" name=\"revoked\" value=\"1\"$chk_rev$dis_attr /><span><strong>Revoke key</strong><small class=\"muted\">Immediately reject requests using this secret</small></span></label>")
 
             if can_manage {
                 out.push_str("<button type=\"submit\" class=\"btn btn-primary btn-full\"$dis_attr>Save key permissions</button>")
@@ -1686,7 +1694,7 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
             out.push_str("<div class=\"drawer-foot\">")
             if can_manage {
                 out.push_str("<div class=\"row-actions\">")
-                out.push_str("<button type=\"button\" class=\"btn btn-secondary btn-sm\" data-action=\"rotate_key\" data-arg=\"${esc(k.id)}\"$dis_attr>${icon_svg("refresh", 15)} Rotate secret</button>")
+                out.push_str("<button type=\"button\" class=\"btn btn-secondary btn-sm\" data-action=\"rotate_key\" data-arg=\"${esc(k.id)}\"$dis_attr>${icon_svg("refresh")} Rotate secret</button>")
                 out.push_str("<button type=\"button\" class=\"btn btn-secondary btn-sm\" data-action=\"toggle_key\" data-arg=\"${esc(rev_arg)}\"$dis_attr>$rev_btn_lbl</button>")
                 out.push_str("</div>")
                 out.push_str(icon_button("confirm_delete", "delete_key|${k.id}|${k.name}", "delete", "Delete API key"))
@@ -1695,7 +1703,7 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
             }
             out.push_str("</div>")
             out.push_str("</aside></div>")
-            return
+            return true
         }
     }
 
@@ -1712,33 +1720,33 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
             let dot = if n.status == "online" && n.enabled { "ok" } else { "idle" }
             let toggle_lbl = if n.enabled { "Disable node" } else { "Enable node" }
             let toggle_arg = if n.enabled { "${n.id}|0" } else { "${n.id}|1" }
-            out.push_str("<div class=\"backdrop\" data-backdrop=\"drawer\"$drawer_inert>")
+            render_drawer_backdrop(s, mut out)
             out.push_str("<aside class=\"drawer\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"drawer-heading\">")
-            out.push_str("<div class=\"drawer-head\"><div><div class=\"drawer-plate mono\">NODE INSPECTOR</div><h2 id=\"drawer-heading\" class=\"drawer-title\">${esc(n.name)}</h2></div>${icon_button("close_drawer", "", "close", "Close inspector")}</div>")
+            out.push_str("<div class=\"drawer-head\"><div><div class=\"drawer-plate mono\">Node inspector</div><h2 id=\"drawer-heading\" class=\"drawer-title\">${esc(n.name)}</h2></div>${icon_button("close_drawer", "", "close", "Close inspector")}</div>")
             out.push_str("<div class=\"drawer-body\" data-scroll-id=\"inspector-drawer\">")
 
             out.push_str("<div class=\"meta-grid\">")
             let st_cap = if !n.enabled { "Disabled" } else if n.status == "online" { "Online" } else { "Offline" }
-            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">STATUS</span><div class=\"status-pill\">${led(dot)}$st_cap</div></div>")
-            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">CONNECTION</span><div class=\"mono\">${esc(n.connection_mode)} &middot; ${esc(n.backend_type)}</div></div>")
-            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">OWNER</span><div>${esc(n.owner_username)}</div></div>")
-            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">CONCURRENCY</span><div class=\"mono\">${n.active_slots} / ${n.max_concurrency} slots</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Status</span><div class=\"status-pill\">${led(dot)}$st_cap</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Connection</span><div class=\"mono\">${esc(n.connection_mode)} &middot; ${esc(n.backend_type)}</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Owner</span><div>${esc(n.owner_username)}</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Concurrency</span><div class=\"mono\">${n.active_slots} / ${n.max_concurrency} slots</div></div>")
             out.push_str("</div>")
 
             if !n.endpoint_url.is_empty() {
-                out.push_str("<div class=\"drawer-block\"><div class=\"eyebrow\">ENDPOINT</div><div class=\"code-well\"><code class=\"mono\">${esc(n.endpoint_url)}</code>${icon_button("copy", n.endpoint_url, "copy", "Copy node endpoint")}</div></div>")
+                out.push_str("<div class=\"drawer-block\"><div class=\"eyebrow\">Endpoint</div><div class=\"code-well\"><code class=\"mono\">${esc(n.endpoint_url)}</code>${icon_button("copy", n.endpoint_url, "copy", "Copy node endpoint")}</div></div>")
             }
 
             if s.advanced_mode {
                 out.push_str("<div class=\"meta-grid\">")
-                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">PRIORITY</span><div class=\"mono\">${n.priority}</div></div>")
-                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">WEIGHT</span><div class=\"mono\">${n.weight}</div></div>")
-                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">AVG LATENCY</span><div class=\"mono\">${n.avg_latency_ms} ms</div></div>")
-                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">VISIBILITY</span><div>${esc(n.visibility)}</div></div>")
+                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Priority</span><div class=\"mono\">${n.priority}</div></div>")
+                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Weight</span><div class=\"mono\">${n.weight}</div></div>")
+                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Avg latency</span><div class=\"mono\">${n.avg_latency_ms} ms</div></div>")
+                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Visibility</span><div>${esc(n.visibility)}</div></div>")
                 out.push_str("</div>")
             }
 
-            out.push_str("<div class=\"drawer-block\"><div class=\"section-head\"><span class=\"eyebrow\">MODELS (${n.models.len()})</span><div class=\"row-actions\">")
+            out.push_str("<div class=\"drawer-block\"><div class=\"section-head\"><span class=\"eyebrow\">Models (${n.models.len()})</span><div class=\"row-actions\">")
             if can_manage {
                 if n.connection_mode == "direct" {
                     out.push_str(icon_button("discover_node", n.id, "discover", "Discover models"))
@@ -1747,7 +1755,7 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
             }
             out.push_str("</div></div>")
             if n.models.is_empty() {
-                out.push_str("<div class=\"muted\">No models registered on this node.</div>")
+                out.push_str("<div class=\"muted\">No models registered on this node</div>")
             } else {
                 out.push_str("<div class=\"item-list\">")
                 for mi in 0u64..n.models.len() {
@@ -1767,7 +1775,7 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
             out.push_str("</div>")
 
             if !n.gpus.is_empty() {
-                out.push_str("<div class=\"drawer-block\"><div class=\"eyebrow\">GPUS (${n.gpus.len()})</div><div class=\"item-list\">")
+                out.push_str("<div class=\"drawer-block\"><div class=\"eyebrow\">GPUs (${n.gpus.len()})</div><div class=\"item-list\">")
                 for gi in 0u64..n.gpus.len() {
                     let g = n.gpus[gi]
                     out.push_str("<div class=\"item-row\"><div><div class=\"primary\">${esc(g.model_name)}</div><div class=\"mono muted\">${fmt_gb(g.vram_free_mb)} / ${fmt_gb(g.vram_total_mb)} GB free &middot; ${g.utilization_pct}% util</div></div><span class=\"mono muted\">${g.temp_c}&deg;C</span></div>")
@@ -1785,7 +1793,7 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
             }
             out.push_str("</div>")
             out.push_str("</aside></div>")
-            return
+            return true
         }
     }
 
@@ -1800,20 +1808,20 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
         if found is .Some(m) {
             let can_infer = me_has_perm(s, "inference:use")
             let curl = "curl ${s.origin}/v1/chat/completions -H \"Authorization: Bearer sk-col-...\" -H \"Content-Type: application/json\" -d '{\"model\":\"${m.id}\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'"
-            out.push_str("<div class=\"backdrop\" data-backdrop=\"drawer\"$drawer_inert>")
+            render_drawer_backdrop(s, mut out)
             out.push_str("<aside class=\"drawer\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"drawer-heading\">")
-            out.push_str("<div class=\"drawer-head\"><div><div class=\"drawer-plate mono\">MODEL INSPECTOR</div><h2 id=\"drawer-heading\" class=\"drawer-title mono\">${esc(m.id)}</h2></div>${icon_button("close_drawer", "", "close", "Close inspector")}</div>")
+            out.push_str("<div class=\"drawer-head\"><div><div class=\"drawer-plate mono\">Model inspector</div><h2 id=\"drawer-heading\" class=\"drawer-title mono\">${esc(m.id)}</h2></div>${icon_button("close_drawer", "", "close", "Close inspector")}</div>")
             out.push_str("<div class=\"drawer-body\" data-scroll-id=\"inspector-drawer\">")
             out.push_str("<div class=\"meta-grid\">")
-            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">ONLINE NODES</span><div class=\"mono\">${m.online_nodes}</div></div>")
-            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">MAX CONTEXT</span><div class=\"mono\">${fmt_ctx(m.max_context_length)}</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Online nodes</span><div class=\"mono\">${m.online_nodes}</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Max context</span><div class=\"mono\">${fmt_ctx(m.max_context_length)}</div></div>")
             if s.advanced_mode {
-                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">ACTIVE SLOTS</span><div class=\"mono\">${m.active_slots} / ${m.total_concurrency}</div></div>")
-                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">AVG LATENCY</span><div class=\"mono\">${m.avg_latency_ms} ms</div></div>")
+                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Active slots</span><div class=\"mono\">${m.active_slots} / ${m.total_concurrency}</div></div>")
+                out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Avg latency</span><div class=\"mono\">${m.avg_latency_ms} ms</div></div>")
             }
             out.push_str("</div>")
 
-            out.push_str("<div class=\"drawer-block\"><div class=\"eyebrow\">PROVIDERS</div><div class=\"pill-wrap\">")
+            out.push_str("<div class=\"drawer-block\"><div class=\"eyebrow\">Providers</div><div class=\"pill-wrap\">")
             for pi in 0u64..m.providers.len() {
                 out.push_str("<span class=\"pill\">${esc(m.providers[pi])}</span>")
             }
@@ -1825,18 +1833,21 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) {
             out.push_str("</div>")
             out.push_str("<div class=\"drawer-foot\">")
             if can_infer {
-                out.push_str("<button type=\"button\" class=\"btn btn-primary btn-full\" data-action=\"open_playground_model\" data-arg=\"${esc(m.id)}\">Open in Playground ${icon_svg("arrow", 16)}</button>")
+                out.push_str("<button type=\"button\" class=\"btn btn-primary btn-full\" data-action=\"open_playground_model\" data-arg=\"${esc(m.id)}\">Open in Playground ${icon_svg("arrow")}</button>")
             } else {
                 out.push_str("<button type=\"button\" class=\"btn btn-secondary btn-full\" disabled>Requires inference:use permission</button>")
             }
             out.push_str("</div>")
             out.push_str("</aside></div>")
+            return true
         }
     }
+
+    false
 }
 
 priv fn render_adv_toggle(open: bool, label: str, mut out: std.bytes.Bytes) {
-    let arrow = icon_svg("expand", 16)
+    let arrow = icon_svg("expand")
     let exp = if open { "true" } else { "false" }
     out.push_str("<button type=\"button\" class=\"adv-toggle\" data-action=\"toggle_form_advanced\" aria-expanded=\"$exp\">$arrow $label</button>")
 }
@@ -1875,7 +1886,7 @@ priv fn render_modal(s: UiState, mut out: std.bytes.Bytes) {
         out.push_str("</select></label>")
 
         if s.new_node_mode == "tunnel" {
-            out.push_str("<div class=\"hint-box\">Generates a one-line <span class=\"mono\">collective-agent</span> command on submit.</div>")
+            out.push_str("<div class=\"hint-box\">Generates a one-line <span class=\"mono\">collective-agent</span> command on submit</div>")
         } else {
             out.push_str("<label class=\"field\"><span>Endpoint URL</span><input class=\"mono\" name=\"endpoint_url\" placeholder=\"http://127.0.0.1:8000\" required /></label>")
         }
@@ -1902,11 +1913,11 @@ priv fn render_modal(s: UiState, mut out: std.bytes.Bytes) {
         out.push_str("<div class=\"modal-body\">")
         out.push_str("<form class=\"form-stack\" data-form=\"create_key\">")
         out.push_str("<div class=\"field-row\">")
-        out.push_str("<label class=\"field\"><span>Name</span><input name=\"name\" placeholder=\"e.g. Cursor, Hermes, CI\" required /></label>")
-        out.push_str("<label class=\"field\"><span>Description</span><input name=\"description\" placeholder=\"Optional purpose or owner note\" /></label>")
+        out.push_str("<label class=\"field\"><span>Name</span><input name=\"name\" placeholder=\"CI runner\" required /></label>")
+        out.push_str("<label class=\"field\"><span>Description</span><input name=\"description\" placeholder=\"Purpose or owner\" /></label>")
         out.push_str("</div>")
 
-        out.push_str("<div class=\"drawer-block\"><div class=\"eyebrow\">ENDPOINT SCOPES</div>")
+        out.push_str("<div class=\"drawer-block\"><div class=\"eyebrow\">Endpoint scopes</div>")
         render_key_scope_checkboxes(default_scopes.view_of(), false, mut out)
         out.push_str("</div>")
 
@@ -1961,7 +1972,7 @@ priv fn render_modal(s: UiState, mut out: std.bytes.Bytes) {
         out.push_str("""
         <label class="check-card check-card-accent">
           <input type="checkbox" name="custom_permissions" value="1" />
-          <span><strong>Override role defaults with custom scopes</strong><small class="muted">Apply the exact 12-scope matrix below instead of role defaults.</small></span>
+          <span><strong>Override role defaults with custom scopes</strong><small class="muted">Select the permissions for this user below</small></span>
         </label>
         """)
         render_adv_toggle(s.show_form_advanced, "Fine-grained scopes (12)", mut out)
@@ -2112,7 +2123,7 @@ priv fn render_account(user: User, mut out: std.bytes.Bytes) {
         </form>
       </section>
       <section class="settings-card">
-        <h2 class="section-stamp">Standing &amp; Access</h2>
+        <h2 class="section-stamp">Standing &amp; access</h2>
         <dl class="account-meta">
           <div><dt>Role</dt><dd><span class="pill">${esc(user.role)}</span></dd></div>
           <div><dt>Invited by</dt><dd>$inviter</dd></div>
@@ -2131,7 +2142,7 @@ priv fn render_account(user: User, mut out: std.bytes.Bytes) {
     }
     out.push_str("""
         <div class="settings-foot">
-          <button type="button" class="btn btn-secondary btn-sm" data-action="logout">${icon_svg("logout", 16)} Sign out</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="logout">${icon_svg("logout")} Sign out</button>
         </div>
       </section>
     """)
@@ -2155,13 +2166,13 @@ priv fn render_security(s: UiState, user: User, mut out: std.bytes.Bytes) {
           </div>
           <div class="settings-actions">
             <button type="submit" class="btn btn-primary">Change password</button>
-            <span class="muted">Signs out other sessions.</span>
+            <span class="muted">Signs out other sessions</span>
           </div>
         </form>
       </section>
       <section class="settings-card">
         <div class="section-head">
-          <h2 class="section-stamp">Active Sessions</h2>
+          <h2 class="section-stamp">Active sessions</h2>
           ${icon_button("refresh_sessions", "", "refresh", "Refresh sessions")}
         </div>
         <div class="settings-actions">
@@ -2187,14 +2198,14 @@ priv fn render_preferences(s: UiState, mut out: std.bytes.Bytes) {
         <div class="field">
           <span class="section-head">View mode <kbd>Shift+A</kbd></span>
           <div class="mode-switch" role="group" aria-label="View mode">
-            <button type="button" class="mode-opt" data-action="set_mode" data-arg="0" aria-pressed="$standard">${icon_svg("standard", 16)} Standard</button>
-            <button type="button" class="mode-opt" data-action="set_mode" data-arg="1" aria-pressed="$advanced">${icon_svg("advanced", 16)} Advanced</button>
+            <button type="button" class="mode-opt" data-action="set_mode" data-arg="0" aria-pressed="$standard">${icon_svg("standard")} Standard</button>
+            <button type="button" class="mode-opt" data-action="set_mode" data-arg="1" aria-pressed="$advanced">${icon_svg("advanced")} Advanced</button>
           </div>
         </div>
-        <p class="muted">Advanced shows more metrics and configuration options.</p>
+        <p class="muted">Advanced adds routing metrics and configuration options</p>
       </section>
       <section class="settings-card">
-        <h2 class="section-stamp">Playground Defaults</h2>
+        <h2 class="section-stamp">Playground defaults</h2>
         <form class="form-stack" data-form="playground_defaults">
           <label class="field"><span>Delivery mode</span><select name="stream">
             <option value="1"$live>SSE live stream</option>
@@ -2203,7 +2214,7 @@ priv fn render_preferences(s: UiState, mut out: std.bytes.Bytes) {
           <label class="field"><span>System prompt</span><textarea name="system" rows="2" placeholder="Optional instructions for new chats">${esc(s.pg_defaults.system)}</textarea></label>
           <div class="settings-actions">
             <button type="submit" class="btn btn-primary">Save defaults</button>
-            <span class="muted">For new chats in this browser.</span>
+            <span class="muted">For new chats in this browser</span>
           </div>
         </form>
       </section>
@@ -2274,7 +2285,7 @@ priv fn render_identity(s: UiState, mut out: std.bytes.Bytes) {
 priv fn render_nav_item(active: str, id: str, label: str, mut out: std.bytes.Bytes) {
     let cls = if active == id { "nav-item active" } else { "nav-item" }
     let cur = if active == id { " aria-current=\"page\"" } else { "" }
-    out.push_str("<button type=\"button\" class=\"$cls\" data-action=\"nav\" data-arg=\"$id\" aria-label=\"$label\" title=\"$label\"$cur>${icon_svg(id, 18)}<span class=\"nav-text\">$label</span></button>")
+    out.push_str("<button type=\"button\" class=\"$cls\" data-action=\"nav\" data-arg=\"$id\" aria-label=\"$label\" title=\"$label\"$cur>${icon_svg(id)}<span class=\"nav-text\">$label</span></button>")
 }
 
 pub fn render_app(s: UiState) -> str {
@@ -2306,13 +2317,13 @@ pub fn render_app(s: UiState) -> str {
             out.push_str("<aside class=\"sidebar\" data-scroll-id=\"sidebar-rail\">")
             out.push_str("<div class=\"sidebar-inner\">")
             out.push_str("<div class=\"sidebar-brand\">")
-            out.push_str(brand_mark_svg(34))
+            out.push_str(brand_mark_svg(32))
             out.push_str("<div class=\"brand-meta\"><div class=\"wordmark\">COLLECTIVE</div><span class=\"mobile-tab eyebrow\">$main_lbl</span></div>")
             out.push_str("</div>")
 
             out.push_str("<nav class=\"sidebar-nav\" aria-label=\"Departments\" data-scroll-id=\"sidebar-nav\">")
             out.push_str("<div class=\"nav-group\">")
-            out.push_str("<div class=\"nav-label eyebrow\">WORKSPACE</div>")
+            out.push_str("<div class=\"nav-label eyebrow\">Workspace</div>")
             render_nav_item(s.tab, "overview", "Overview", mut out)
             render_nav_item(s.tab, "models", "Models", mut out)
             render_nav_item(s.tab, "playground", "Playground", mut out)
@@ -2320,7 +2331,7 @@ pub fn render_app(s: UiState) -> str {
             out.push_str("</div>")
 
             out.push_str("<div class=\"nav-group\">")
-            out.push_str("<div class=\"nav-label eyebrow\">INFRASTRUCTURE</div>")
+            out.push_str("<div class=\"nav-label eyebrow\">Infrastructure</div>")
             render_nav_item(s.tab, "nodes", "Nodes", mut out)
             render_nav_item(s.tab, "compute", "GPU Pool", mut out)
             render_nav_item(s.tab, "federation", "Federation", mut out)
@@ -2328,7 +2339,7 @@ pub fn render_app(s: UiState) -> str {
 
             if me_has_admin_access(s) {
                 out.push_str("<div class=\"nav-group\">")
-                out.push_str("<div class=\"nav-label eyebrow\">ADMINISTRATION</div>")
+                out.push_str("<div class=\"nav-label eyebrow\">Administration</div>")
                 render_nav_item(s.tab, "admin", "Admin", mut out)
                 out.push_str("</div>")
             }
@@ -2366,9 +2377,9 @@ pub fn render_app(s: UiState) -> str {
             out.push_str("</div></main>")
 
             out.push_str("</div>")
-            render_drawer(s, mut out)
+            let has_drawer = render_drawer(s, mut out)
             render_modal(s, mut out)
-            render_toast(s, mut out)
+            if !has_drawer || !s.modal.is_empty() { render_toast(s, mut out) }
         }
     }
 

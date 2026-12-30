@@ -33,7 +33,7 @@
 
 ## Build & Run
 
-Requires Blood `0.0.26` (`~/.blood/bin/blood`), Clang 16+, and `wasm-ld` (auto-detected from `PATH` or `~/.rustup`).
+Requires Blood `0.0.27` (`~/.blood/bin/blood`), Clang 16+, and `wasm-ld` (auto-detected from `PATH` or `~/.rustup`).
 
 ```bash
 chmod +x build.sh

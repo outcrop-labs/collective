@@ -2,7 +2,7 @@ Package {
     name: "collective.core"
     version: "0.2.0"
     deps: [
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "ratelimit", source: .Blood }
     ]
 }

@@ -58,6 +58,7 @@ priv fn run_server() -> u8 needs { std.sys.Host } {
 
     let res: Result<(), collective.core.StoreError> = try {
         provide {
+            tls.Unaudited,
             http.DnsLookup,
             http.ClientFetch(http.ClientFetchConfig {
                 allow_http: true,

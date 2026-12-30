@@ -281,6 +281,7 @@ function triggerTransitions(nextSig) {
     return;
   }
 
+  const easing = 'cubic-bezier(0.22, 1, 0.36, 1)';
   const isFirst = prevSig.screen === '';
   if (!isFirst && (prevSig.screen !== nextSig.screen || prevSig.tab !== nextSig.tab)) {
     const content = root.querySelector('.content, .auth-monolith');
@@ -290,7 +291,7 @@ function triggerTransitions(nextSig) {
           { transform: 'translateY(6px)' },
           { transform: 'translateY(0)' },
         ],
-        { duration: 160, easing: 'ease-out' }
+        { duration: 160, easing }
       );
     }
   }
@@ -300,10 +301,10 @@ function triggerTransitions(nextSig) {
     if (modal && typeof modal.animate === 'function') {
       modal.animate(
         [
-          { transform: 'translateY(-10px)' },
+          { transform: 'translateY(-8px)' },
           { transform: 'translateY(0)' },
         ],
-        { duration: 140, easing: 'cubic-bezier(0.2, 0.9, 0.2, 1)' }
+        { duration: 140, easing }
       );
     }
   }
@@ -313,10 +314,10 @@ function triggerTransitions(nextSig) {
     if (drawer && typeof drawer.animate === 'function') {
       drawer.animate(
         [
-          { transform: 'translateX(28px)' },
+          { transform: 'translateX(12px)' },
           { transform: 'translateX(0)' },
         ],
-        { duration: 180, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' }
+        { duration: 180, easing }
       );
     }
   }
