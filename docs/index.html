@@ -183,12 +183,14 @@
             <span class="nav-link-num">07</span>
             <span>Compute &amp; Federation</span>
           </a>
+          <a class="nav-link nav-sub" href="#compute-runner" data-nav-link="compute-runner">Compute Job Runner</a>
           <a class="nav-link nav-sub" href="#federation" data-nav-link="federation">Ed25519 P2P Peering</a>
           <a class="nav-link" href="#railway" data-nav-link="railway">
             <span class="nav-link-num">08</span>
             <span>Railway Deployment</span>
           </a>
           <a class="nav-link nav-sub" href="#railway-server" data-nav-link="railway-server">Server &amp; Volume</a>
+          <a class="nav-link nav-sub" href="#release-builds" data-nav-link="release-builds">Multi-Arch &amp; Soak</a>
           <a class="nav-link" href="#license" data-nav-link="license">
             <span class="nav-link-num">09</span>
             <span>License &amp; About</span>
@@ -215,7 +217,7 @@
               <span class="led led-err" aria-hidden="true"></span>
               <span>THE RELAY // SYSTEM SPECIFICATION</span>
             </span>
-            <span class="version-chip">RELEASE v0.3.0-alpha · MITNC-1.0</span>
+            <span class="version-chip">RELEASE v0.3.0 · MITNC-1.0</span>
           </div>
 
           <h1 class="hero-title" id="hero-heading">SEIZE THE MEANS OF COMPUTE.</h1>
@@ -444,7 +446,7 @@ BLOOD_CC=clang-22 ./build.sh
               <button type="button" class="copy-btn" data-copy>Copy</button>
             </div>
             <pre><code>============================================================
-  COLLECTIVE v0.3.0-alpha — SEIZE THE MEANS OF COMPUTE
+  COLLECTIVE v0.3.0 — SEIZE THE MEANS OF COMPUTE
 ------------------------------------------------------------
   LISTEN   : http://0.0.0.0:8080
   OPENAI   : http://localhost:8080/v1
@@ -658,6 +660,36 @@ stale_seconds = <span class="tok-n">300</span></code></pre>
                   <td class="mono">(empty)</td>
                   <td>Optional bearer API key sent to authenticated local backends during model discovery and inference proxying (overridden by <code>--backend-key</code>).</td>
                 </tr>
+                <tr id="cfg-compute-runner" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_COMPUTE_RUNNER" data-search-keywords="agent opt-in compute job runner --enable-compute-runner training">
+                  <td class="nowrap"><code>COLLECTIVE_COMPUTE_RUNNER</code></td>
+                  <td><span class="badge">agent</span></td>
+                  <td class="mono">false</td>
+                  <td>Opt-in switch enabling compute job claiming and local execution on <code>collective-agent</code> (set to <code>true</code> or pass <code>--enable-compute-runner</code>; disabled by default).</td>
+                </tr>
+                <tr id="cfg-compute-cmd" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_COMPUTE_CMD" data-search-keywords="agent compute runner executable command --compute-cmd">
+                  <td class="nowrap"><code>COLLECTIVE_COMPUTE_CMD</code></td>
+                  <td><span class="badge">agent</span></td>
+                  <td class="mono">(empty)</td>
+                  <td>Path to the local compute runner executable invoked for claimed jobs (required when <code>COLLECTIVE_COMPUTE_RUNNER=true</code>; overridden by <code>--compute-cmd</code>).</td>
+                </tr>
+                <tr id="cfg-compute-workdir" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_COMPUTE_WORKDIR" data-search-keywords="agent compute workdir directory job.json --compute-workdir">
+                  <td class="nowrap"><code>COLLECTIVE_COMPUTE_WORKDIR</code></td>
+                  <td><span class="badge">agent</span></td>
+                  <td class="mono">(temp dir)</td>
+                  <td>Optional base directory where per-job subdirectories containing <code>job.json</code> are created (overridden by <code>--compute-workdir</code>).</td>
+                </tr>
+                <tr id="cfg-compute-timeout" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_COMPUTE_TIMEOUT_S" data-search-keywords="agent compute job timeout seconds --compute-timeout-s">
+                  <td class="nowrap"><code>COLLECTIVE_COMPUTE_TIMEOUT_S</code></td>
+                  <td><span class="badge">agent</span></td>
+                  <td class="mono">(none)</td>
+                  <td>Optional positive integer maximum runtime in seconds per compute job before the agent terminates the runner process (overridden by <code>--compute-timeout-s</code>).</td>
+                </tr>
+                <tr id="cfg-compute-types" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_COMPUTE_TYPES" data-search-keywords="agent compute job types csv lora qlora eval --compute-types">
+                  <td class="nowrap"><code>COLLECTIVE_COMPUTE_TYPES</code></td>
+                  <td><span class="badge">agent</span></td>
+                  <td class="mono">(all)</td>
+                  <td>Optional comma-separated allowlist of job types this node will claim, e.g. <code>lora,qlora,eval</code> (overridden by <code>--compute-types</code>).</td>
+                </tr>
                 <tr id="cfg-build" data-search-item data-search-kind="Config" data-search-title="BLOOD / BLOOD_CC / BLOOD_WASM_LD" data-search-keywords="compiler clang-22 wasm-ld build.sh">
                   <td class="nowrap"><code>BLOOD_CC</code> / <code>BLOOD</code> / <code>BLOOD_WASM_LD</code></td>
                   <td><span class="badge">build</span></td>
@@ -765,6 +797,7 @@ curl -sS -X POST https://hub.example.com/api/v1/nodes \
             <li><strong><code>POST /tunnel/v1/heartbeat</code> (every 15s):</strong> Probes every configured local backend (normalizing trailing <code>/v1</code> suffixes automatically, sending <code>--backend-key</code> / <code>COLLECTIVE_BACKEND_KEY</code> when set, and pruning unloaded models) and performs multi-vendor GPU discovery: <code>nvidia-smi</code> (with UUID deduplication, float temperature parsing, and <code>[N/A]</code> tolerance) plus AMD ROCm (<code>amd-smi</code> / <code>rocm-smi</code>) to publish live GPU index, model name, total/free VRAM (MB), utilization %, temperature (°C), and driver version.</li>
             <li><strong><code>GET /tunnel/v1/next</code>:</strong> Pulls queued inference requests from the hub's <code>TunnelBroker</code> (returns <code>200 OK</code> with a <code>TunnelJob</code> payload, or <code>204 No Content</code> when idle).</li>
             <li><strong><code>POST /tunnel/v1/jobs/{job_id}/chunk</code>:</strong> Streams incremental SSE chunks as tokens arrive (or JSON payloads for non-streaming calls), propagating the upstream HTTP status and <code>Content-Type</code> and performing <code>stream_options.include_usage</code> token accounting for accurate <code>prompt_tokens</code> / <code>completion_tokens</code> billing.</li>
+            <li><strong><code>POST /tunnel/v1/compute/claim</code> &amp; <code>POST /tunnel/v1/compute/jobs/{job_id}/progress</code> (opt-in):</strong> When <code>--enable-compute-runner</code> is configured, claims matching queued training/eval jobs, drains inference routing via <code>active_compute_job_id</code>, reports <code>PROGRESS:&lt;0-100&gt;</code> updates, and honors mid-run <code>should_cancel</code> signals. See <a href="#compute-runner">Compute Job Runner</a>.</li>
           </ul>
 
           <div class="callout">
@@ -1660,6 +1693,34 @@ emb = client.embeddings.create(
             </table>
           </div>
 
+          <h4 id="tunnel-compute-api" data-search-item data-search-kind="Section" data-search-title="Tunnel Compute Runner Protocol (/tunnel/v1/compute)" data-search-keywords="/tunnel/v1/compute/claim /tunnel/v1/compute/jobs/{job_id}/progress active_compute_job_id should_cancel PROGRESS">Tunnel Compute Runner Protocol (<code>/tunnel/v1/compute</code>)</h4>
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Method</th>
+                  <th>Path</th>
+                  <th>Auth / Policy</th>
+                  <th>Summary</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr id="endpoint-tunnel-compute-claim" data-search-item data-search-kind="Endpoint" data-search-title="POST /tunnel/v1/compute/claim" data-search-keywords="tunnel compute claim job active_compute_job_id slot draining agt-col">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/tunnel/v1/compute/claim</code></td>
+                  <td><span class="badge badge-warn">Agent Token</span></td>
+                  <td>Claims the next queued compute job matching the node's GPU count, VRAM, and optional <code>--compute-types</code> filter. Sets <code>active_compute_job_id</code> on the node to automatically drain inference routing while the job runs (returns <code>204 No Content</code> when no eligible job is queued).</td>
+                </tr>
+                <tr id="endpoint-tunnel-compute-progress" data-search-item data-search-kind="Endpoint" data-search-title="POST /tunnel/v1/compute/jobs/{job_id}/progress" data-search-keywords="tunnel compute job progress should_cancel cancel PROGRESS status agt-col">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/tunnel/v1/compute/jobs/{job_id}/progress</code></td>
+                  <td><span class="badge badge-warn">Agent Token</span></td>
+                  <td>Reports runner progress (<code>0–100</code> parsed from <code>PROGRESS:&lt;0-100&gt;</code> stdout lines), status updates (<code>running</code>, <code>completed</code>, <code>failed</code>, <code>cancelled</code>), and log/error excerpts. Returns <code>should_cancel: true</code> when an operator cancels the job mid-run so the agent terminates the runner and clears <code>active_compute_job_id</code>.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
           <h4 id="federation-wire-api" data-search-item data-search-kind="Section" data-search-title="Federation Wire Protocol (/federation/v1)" data-search-keywords="/federation/v1/identity /federation/v1/handshake /federation/v1/catalog /federation/v1/chat/completions /federation/v1/completions /federation/v1/embeddings ed25519">Federation Wire Protocol (<code>/federation/v1</code>)</h4>
           <div class="table-wrap">
             <table class="doc-table">
@@ -1771,6 +1832,101 @@ curl -sS -X POST https://hub.example.com/api/v1/compute/jobs \
     "min_vram_gb": 24,
     "config_json": "{\"rank\": 32, \"lr\": 0.00015, \"epochs\": 3}"
   }'</span></code></pre>
+          </div>
+
+          <h3 id="compute-runner" data-section="compute-runner" data-search-item data-search-kind="Section" data-search-title="Opt-In Compute Job Runner (collective-agent)" data-search-keywords="--enable-compute-runner --compute-cmd --compute-workdir --compute-timeout-s --compute-types job.json COLLECTIVE_JOB_ID COLLECTIVE_JOB_TYPE COLLECTIVE_JOB_BASE_MODEL COLLECTIVE_JOB_DATASET_URI COLLECTIVE_JOB_CONFIG_PATH COLLECTIVE_JOB_WORKDIR PROGRESS active_compute_job_id should_cancel /tunnel/v1/compute/claim">
+            Opt-In Compute Job Runner (<code>collective-agent</code>) <a class="anchor-link" href="#compute-runner" aria-label="Permalink to Opt-In Compute Job Runner">#</a>
+          </h3>
+
+          <p>
+            By default, <code>collective-agent</code> serves inference only and <strong>never</strong> executes local compute jobs. Operators who want a GPU host to execute queued <code>lora</code>, <code>qlora</code>, <code>full_finetune</code>, <code>eval</code>, or <code>custom</code> jobs must explicitly opt in with <code>--enable-compute-runner</code> (or <code>COLLECTIVE_COMPUTE_RUNNER=true</code>) and supply a local runner executable via <code>--compute-cmd</code> (<code>COLLECTIVE_COMPUTE_CMD</code>).
+          </p>
+
+          <div class="code-frame">
+            <div class="code-head">
+              <span class="code-lang">bash · enable opt-in compute runner via CLI or install-agent.sh</span>
+              <button type="button" class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><code><span class="tok-c"># Run directly with opt-in compute runner flags</span>
+./bin/collective-agent \
+  --hub https://hub.example.com \
+  --token agt-col-7f3c9b2e... \
+  --backend http://127.0.0.1:11434 \
+  --enable-compute-runner \
+  --compute-cmd /usr/local/bin/run-collective-job \
+  --compute-workdir /var/lib/collective-jobs \
+  --compute-timeout-s 14400 \
+  --compute-types lora,qlora,eval
+
+<span class="tok-c"># Or persist in ~/.config/collective/agent.env (mode 0600) via install-agent.sh</span>
+./scripts/install-agent.sh \
+  --hub https://hub.example.com \
+  --token agt-col-7f3c9b2e... \
+  --backend http://127.0.0.1:11434 \
+  --enable-compute-runner \
+  --compute-cmd /usr/local/bin/run-collective-job \
+  --compute-workdir /var/lib/collective-jobs \
+  --compute-timeout-s 14400 \
+  --compute-types lora,qlora,eval</code></pre>
+          </div>
+
+          <h4>Runner Execution Contract (<code>job.json</code> &amp; Environment Variables)</h4>
+          <p>
+            When <code>collective-agent</code> claims a job via <code>POST /tunnel/v1/compute/claim</code>, it creates an isolated per-job workspace directory, writes the full job descriptor to <code>job.json</code> (and extracts hyperparameter config JSON to <code>COLLECTIVE_JOB_CONFIG_PATH</code>), and spawns <code>--compute-cmd</code> with the following environment variables:
+          </p>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Variable / File</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-search-item data-search-kind="Compute Contract" data-search-title="job.json" data-search-keywords="compute runner workspace job.json descriptor">
+                  <td class="nowrap"><code>$COLLECTIVE_JOB_WORKDIR/job.json</code></td>
+                  <td>Full JSON payload of the claimed job (<code>id</code>, <code>pool_id</code>, <code>name</code>, <code>job_type</code>, <code>base_model</code>, <code>dataset_uri</code>, <code>min_gpus</code>, <code>min_vram_gb</code>, <code>config_json</code>).</td>
+                </tr>
+                <tr data-search-item data-search-kind="Compute Contract" data-search-title="COLLECTIVE_JOB_ID" data-search-keywords="compute runner env job id">
+                  <td class="nowrap"><code>COLLECTIVE_JOB_ID</code></td>
+                  <td>Unique identifier of the claimed compute job (e.g. <code>job_9c4e1a20</code>).</td>
+                </tr>
+                <tr data-search-item data-search-kind="Compute Contract" data-search-title="COLLECTIVE_JOB_TYPE" data-search-keywords="compute runner env job type lora qlora full_finetune eval custom">
+                  <td class="nowrap"><code>COLLECTIVE_JOB_TYPE</code></td>
+                  <td>Job type string (<code>lora</code>, <code>qlora</code>, <code>full_finetune</code>, <code>eval</code>, or <code>custom</code>).</td>
+                </tr>
+                <tr data-search-item data-search-kind="Compute Contract" data-search-title="COLLECTIVE_JOB_BASE_MODEL" data-search-keywords="compute runner env base model">
+                  <td class="nowrap"><code>COLLECTIVE_JOB_BASE_MODEL</code></td>
+                  <td>Base checkpoint identifier or Hugging Face repo slug requested for the run.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Compute Contract" data-search-title="COLLECTIVE_JOB_DATASET_URI" data-search-keywords="compute runner env dataset uri">
+                  <td class="nowrap"><code>COLLECTIVE_JOB_DATASET_URI</code></td>
+                  <td>Dataset URI or path supplied when the job was queued.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Compute Contract" data-search-title="COLLECTIVE_JOB_CONFIG_PATH" data-search-keywords="compute runner env config path hyperparameters json">
+                  <td class="nowrap"><code>COLLECTIVE_JOB_CONFIG_PATH</code></td>
+                  <td>Path to the materialized JSON file containing the job's hyperparameter configuration (<code>config_json</code>).</td>
+                </tr>
+                <tr data-search-item data-search-kind="Compute Contract" data-search-title="COLLECTIVE_JOB_WORKDIR" data-search-keywords="compute runner env workdir workspace">
+                  <td class="nowrap"><code>COLLECTIVE_JOB_WORKDIR</code></td>
+                  <td>Per-job working directory under <code>--compute-workdir</code> where <code>job.json</code>, logs, and checkpoints live.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <ul>
+            <li><strong><code>PROGRESS:&lt;0-100&gt;</code> Stdout Parsing:</strong> Any stdout line from <code>--compute-cmd</code> prefixed with <code>PROGRESS:</code> followed by an integer from <code>0</code> to <code>100</code> (e.g. <code>PROGRESS:42</code>) is parsed by <code>collective-agent</code> and forwarded to the hub via <code>POST /tunnel/v1/compute/jobs/{job_id}/progress</code> so the Web Console updates live progress bars.</li>
+            <li><strong>Automatic Inference Slot Draining (<code>active_compute_job_id</code>):</strong> Upon claiming a job, the hub records <code>active_compute_job_id</code> on the node and excludes that node from new <code>/v1/*</code> inference candidate selection until the compute job finishes or is cancelled, protecting GPU VRAM from OOM contention.</li>
+            <li><strong>Mid-Run Cancellation (<code>should_cancel</code>):</strong> If an operator cancels a running job through <code>PATCH /api/v1/compute/jobs/{id}</code>, the hub sets <code>"should_cancel": true</code> in its next <code>POST /tunnel/v1/compute/jobs/{job_id}/progress</code> response. The agent terminates the child runner process, posts final <code>cancelled</code> status, and releases <code>active_compute_job_id</code> so inference routing resumes automatically.</li>
+          </ul>
+
+          <div class="callout callout-warn">
+            <span class="callout-label"><span class="led led-warn" aria-hidden="true"></span> SAFE OPT-IN DEFAULT &amp; RUNNER ISOLATION</span>
+            <p>
+              <code>collective-agent</code> only executes the exact local executable configured in <code>--compute-cmd</code> — never arbitrary shell strings from the hub. Keep <code>--compute-types</code> restricted to the workloads your wrapper script supports, set <code>--compute-timeout-s</code> to bound runaway training runs, and run your wrapper inside a container or virtualenv with explicit filesystem permissions.
+            </p>
           </div>
 
           <h3 id="federation" data-section="federation" data-search-item data-search-kind="Section" data-search-title="Ed25519 Signed P2P Federation" data-search-keywords="ed25519 public_key_hex peering mutual inbound outbound allow_federated /federation/v1 identity handshake catalog sync tofu nonce replay anti-loop hops priority 50 X-Collective-Fed-Signature">
@@ -2034,7 +2190,7 @@ curl -sS -X POST https://hub.example.com/api/v1/federation/peers/peer_4c81e2a0/s
           </h3>
 
           <p>
-            Running the Collective hub on Railway or Docker requires a <strong>persistent Volume</strong> mounted at <code>/data</code> so your SQLite WAL database (<code>collective.db</code>, <code>-wal</code>, <code>-shm</code> — configured with <code>WAL</code>, <code>busy_timeout</code>, and <code>foreign_keys</code>) and Ed25519 instance identity survive redeploys and restarts. The repository root ships a minimal non-root <code>Dockerfile</code> packaging <code>bin/collective-server</code> and <code>assets/</code> with a built-in <code>HEALTHCHECK</code> against <code>/api/v1/health</code>.
+            Running the Collective hub on Railway or Docker requires a <strong>persistent Volume</strong> mounted at <code>/data</code> so your SQLite WAL database (<code>collective.db</code>, <code>-wal</code>, <code>-shm</code> — configured with <code>WAL</code>, <code>busy_timeout</code>, and <code>foreign_keys</code>) and Ed25519 instance identity survive redeploys and restarts. The repository root ships a multi-stage, multi-arch (<code>linux/amd64</code> + <code>linux/arm64</code>) <code>Dockerfile</code> that compiles Blood from source and runs <code>collective-server</code> as a non-root user with a built-in <code>HEALTHCHECK</code> against <code>/api/v1/health</code>.
           </p>
 
           <ol>
@@ -2074,6 +2230,66 @@ COLLECTIVE_SETUP_TOKEN=COL-XXXX-XXXX-XXXX
             <p>
               Because Collective uses an embedded SQLite 3 WAL database, keep the server at <strong>1 replica</strong> attached to the <code>/data</code> volume and schedule periodic consistent snapshots via <code>GET /api/v1/admin/backup</code> (<code>instance:manage</code>). Scale inference horizontally by adding GPU nodes and outbound <code>collective-agent</code> workers pointing at <code>https://relay.yourdomain.com</code>.
             </p>
+          </div>
+
+          <h3 id="release-builds" data-section="release-builds" data-search-item data-search-kind="Section" data-search-title="Multi-Arch Builds, Release Packaging & 24h Soak Testing" data-search-keywords="Dockerfile multi-arch linux/amd64 linux/arm64 --target artifacts build-release.sh SHA256SUMS.txt soak-test.py 24h ttft p95 ssh-host">
+            Multi-Arch Builds, Release Packaging &amp; 24h Soak Testing <a class="anchor-link" href="#release-builds" aria-label="Permalink to Multi-Arch Builds and Soak Testing">#</a>
+          </h3>
+
+          <p>
+            The root <code>Dockerfile</code> builds <code>collective-server</code>, <code>collective-agent</code>, and <code>assets/collective_ui.wasm</code> completely from source for both <strong><code>linux/amd64</code></strong> and <strong><code>linux/arm64</code></strong> using the Blood <code>0.0.27</code> toolchain (<code>ARG BLOOD_VERSION=0.0.27</code>, <code>ARG TARGETARCH</code>). Its <code>artifacts</code> stage (<code>FROM scratch AS artifacts</code>) exports the compiled binaries directly to your host for release packaging with <code>scripts/build-release.sh</code>.
+          </p>
+
+          <div class="code-frame">
+            <div class="code-head">
+              <span class="code-lang">bash · multi-arch docker builds, artifact extraction &amp; release tarballs</span>
+              <button type="button" class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><code><span class="tok-c"># Build a multi-arch server container image (linux/amd64 + linux/arm64)</span>
+docker buildx build --platform linux/amd64,linux/arm64 -t collective-server .
+
+<span class="tok-c"># Extract linux/arm64 binaries without exporting the runtime filesystem</span>
+docker buildx build --platform linux/arm64 --target artifacts \
+  --output type=local,dest=./out-arm64 .
+
+<span class="tok-c"># Package native amd64 &amp; arm64 release tarballs + dist/SHA256SUMS.txt</span>
+./scripts/build-release.sh --arch amd64 --bin-dir ./bin --assets-dir ./assets --out-dir ./dist
+./scripts/build-release.sh --arch arm64 --bin-dir ./out-arm64 --assets-dir ./assets --out-dir ./dist
+
+<span class="tok-c"># Verify checksums</span>
+(cd dist &amp;&amp; sha256sum -c SHA256SUMS.txt)</code></pre>
+          </div>
+
+          <p>
+            Each archive (<code>dist/collective-v&lt;VERSION&gt;-linux-&lt;ARCH&gt;.tar.gz</code>) bundles <code>collective-server</code>, <code>collective-agent</code>, <code>assets/</code>, <code>collective.toml.example</code>, <code>scripts/install-agent.sh</code>, <code>README.md</code>, and <code>LICENSE</code>, and updates <code>dist/SHA256SUMS.txt</code> across all tarballs in <code>--out-dir</code>.
+          </p>
+
+          <h4>24-Hour Soak &amp; Stability Harness (<code>scripts/soak-test.py</code>)</h4>
+          <p>
+            Before cutting a release or promoting a new hub deployment, validate sustained stability with <code>scripts/soak-test.py</code> (Python 3 stdlib only; never prints API keys). It drives a concurrent mixed workload across <code>GET /api/v1/health</code>, <code>GET /v1/models</code>, <code>GET /federation/v1/identity</code>, non-streaming <code>POST /v1/chat/completions</code>, and streaming SSE <code>POST /v1/chat/completions</code> (<code>max_tokens: 16</code>), tracking <code>ok</code>/<code>429</code>/<code>5xx</code>/<code>conn_err</code> counts, p50/p95/max request latency and streaming TTFT, optional read-only remote hub RSS and open FD deltas over <code>ssh -o BatchMode=yes</code>, and exiting <code>0</code> strictly when <code>5xx == 0</code> and <code>conn_err == 0</code>.
+          </p>
+
+          <div class="code-frame">
+            <div class="code-head">
+              <span class="code-lang">bash · run 24h soak test with key file, remote RSS/FD sampler &amp; JSON summary</span>
+              <button type="button" class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><code><span class="tok-c"># 24h soak reading api_key_secret from a mode-0600 JSON key file (auto-selects first non-embedding model)</span>
+./scripts/soak-test.py \
+  --url https://relay.yourdomain.com \
+  --key-file ~/.config/collective/soak-key.json \
+  --duration 24h \
+  --concurrency 2 \
+  --interval-ms 500 \
+  --ssh-host ops@relay.yourdomain.com \
+  --json-out ./soak-24h-report.json
+
+<span class="tok-c"># Quick 5-minute smoke soak reading the secret from an environment variable</span>
+COLLECTIVE_SOAK_KEY="sk-col-..." ./scripts/soak-test.py \
+  --url http://127.0.0.1:8080 \
+  --api-key-env COLLECTIVE_SOAK_KEY \
+  --model qwen2.5-14b-instruct \
+  --duration 5m</code></pre>
           </div>
         </section>
 

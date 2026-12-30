@@ -43,18 +43,31 @@ chmod +x build.sh
 
 Open **`http://localhost:8080`** in your browser and enter the Founder Setup Token printed in stdout.
 
-### Docker (`collective-server`)
+### Docker (`collective-server`) & Multi-Arch Release Builds
 
-The root `Dockerfile` packages the prebuilt `bin/collective-server` binary and `assets/` on a minimal Ubuntu 24.04 runtime as a non-root user with a `/data` volume and `/api/v1/health` healthcheck:
+The root `Dockerfile` is a multi-stage, multi-architecture (`linux/amd64` + `linux/arm64`) build from source (`ARG TARGETARCH`, `ARG BLOOD_VERSION=0.0.27`). It compiles `collective-server`, `collective-agent`, and `assets/collective_ui.wasm`, exposes an `artifacts` stage (`FROM scratch AS artifacts`) for binary extraction, and ships a minimal non-root Ubuntu 24.04 `runtime` image with a `/data` volume and `/api/v1/health` healthcheck:
 
 ```bash
-./build.sh
+# Build and run for the host architecture
 docker build -t collective-server .
 docker run -d --name collective \
   -p 8080:8080 \
   -v collective-data:/data \
   -e COLLECTIVE_PUBLIC_URL=https://relay.example.com \
   collective-server
+
+# Build multi-arch image or extract arm64 binaries via --target artifacts
+docker buildx build --platform linux/amd64,linux/arm64 -t collective-server .
+docker buildx build --platform linux/arm64 --target artifacts \
+  --output type=local,dest=./out-arm64 .
+```
+
+Package versioned release archives (`dist/collective-v<VERSION>-linux-<ARCH>.tar.gz`) and `dist/SHA256SUMS.txt` with `scripts/build-release.sh`:
+
+```bash
+./scripts/build-release.sh --arch amd64 --bin-dir ./bin --assets-dir ./assets --out-dir ./dist
+./scripts/build-release.sh --arch arm64 --bin-dir ./out-arm64 --assets-dir ./assets --out-dir ./dist
+(cd dist && sha256sum -c SHA256SUMS.txt)
 ```
 
 ### Settings
@@ -137,6 +150,41 @@ Or install as a persistent systemd user service with `scripts/install-agent.sh` 
   --backend-key "$LOCAL_BACKEND_KEY" \
   --type ollama \
   --bin ./bin/collective-agent
+```
+
+#### Opt-In Compute Job Runner
+
+Compute job execution on `collective-agent` is **disabled by default**. To opt a GPU host in to running queued training or evaluation jobs (`lora`, `qlora`, `full_finetune`, `eval`, `custom`), pass `--enable-compute-runner` and `--compute-cmd <PATH>` (plus optional `--compute-workdir <DIR>`, `--compute-timeout-s <SECS>`, and `--compute-types <CSV>`) directly or via `scripts/install-agent.sh`:
+
+```bash
+./scripts/install-agent.sh \
+  --hub https://relay.example.com \
+  --token agt-col-... \
+  --backend http://127.0.0.1:11434 \
+  --enable-compute-runner \
+  --compute-cmd /usr/local/bin/run-collective-job \
+  --compute-workdir /var/lib/collective-jobs \
+  --compute-timeout-s 14400 \
+  --compute-types lora,qlora,eval
+```
+
+- **Tunnel Protocol**: Claims eligible queued jobs via `POST /tunnel/v1/compute/claim` and reports updates via `POST /tunnel/v1/compute/jobs/{job_id}/progress`.
+- **Execution Contract**: Materializes `job.json` in a per-job workspace and exports `COLLECTIVE_JOB_ID`, `COLLECTIVE_JOB_TYPE`, `COLLECTIVE_JOB_BASE_MODEL`, `COLLECTIVE_JOB_DATASET_URI`, `COLLECTIVE_JOB_CONFIG_PATH`, and `COLLECTIVE_JOB_WORKDIR` to `--compute-cmd`.
+- **Progress, Slot Draining & Cancellation**: Stdout lines matching `PROGRESS:<0-100>` update live job progress; claiming a job sets `active_compute_job_id` on the node to automatically drain `/v1/*` inference traffic while training runs; setting `should_cancel` on progress responses cleanly cancels the runner mid-run.
+
+### 24h Soak Testing (`scripts/soak-test.py`)
+
+Validate sustained stability with the stdlib-only `scripts/soak-test.py` harness (never prints API keys). It mixes `GET /api/v1/health`, `GET /v1/models`, `GET /federation/v1/identity`, non-streaming `POST /v1/chat/completions`, and streaming SSE `POST /v1/chat/completions` (`max_tokens: 16`), tracks `ok`/`429`/`5xx`/`conn_err` counts plus p50/p95/max latency and TTFT, optionally samples remote hub RSS/FD deltas over `ssh -o BatchMode=yes`, and exits `0` iff `5xx == 0` and `conn_err == 0`:
+
+```bash
+./scripts/soak-test.py \
+  --url https://relay.example.com \
+  --key-file ~/.config/collective/soak-key.json \
+  --duration 24h \
+  --concurrency 2 \
+  --interval-ms 500 \
+  --ssh-host ops@relay.example.com \
+  --json-out ./soak-24h-report.json
 ```
 
 > **TLS Note**: Per Blood's pre-alpha security notice, run `collective-server` behind Caddy, Nginx, Tailscale Serve, or Cloudflare Tunnel for public internet TLS termination.

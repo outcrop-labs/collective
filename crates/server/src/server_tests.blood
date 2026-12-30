@@ -2709,3 +2709,745 @@ test "v0.2.2 live two-hub federation integration: TOFU handshake, catalog sync, 
         }
     }
 }
+
+priv fn find_node_by_id(nodes: [collective.core.Node], id: str) -> Option<collective.core.Node> {
+    for i in 0u64..nodes.len() {
+        if nodes[i].id == id {
+            return .Some(nodes[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn find_job_by_id(jobs: [collective.core.TrainingJob], id: str) -> Option<collective.core.TrainingJob> {
+    for i in 0u64..jobs.len() {
+        if jobs[i].id == id {
+            return .Some(jobs[i].clone())
+        }
+    }
+    .None
+}
+
+test "v0.3.0 compute runner endpoints: slot-drain claim gate, inference routing bypass, progress/cancel/retry lifecycle, heartbeat race guard, and stale job reaper" {
+    provide { std.sys.Host } {
+        let state = open_runtime_state(ServerLaunchConfig {
+            db_path: ":memory:",
+            default_strategy: "priority",
+            stale_node_seconds: 60,
+        })?
+        defer close_runtime_state(move state)
+
+        provide {
+            http.Client.Stub(.empty()),
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+            CollectiveExchangeWithState(state),
+        } {
+            let srv = http.TestServer.new()?
+
+            let admin = srv.post_json("/api/v1/auth/setup", collective.core.SetupRequest {
+                username: "admin",
+                password: "admin-password-1",
+            }).json<collective.core.AuthResponse>()?
+
+            let api_key = srv.call(http.TestReq.post("/api/v1/keys").bearer(admin.token).json(collective.core.CreateApiKeyRequest {
+                name: "compute-router-key",
+                routing_strategy: "priority",
+            })).json<collective.core.ApiKeyCreated>()?
+
+            // Register direct sibling (priority 100) and primary runner (priority 500, with agent token)
+            // plus a secondary tunnel runner-b for wrong-agent & multi-runner checks.
+            let sib = srv.call(http.TestReq.post("/api/v1/nodes").bearer(admin.token).json(collective.core.CreateNodeRequest {
+                name: "sibling-b",
+                connection_mode: "direct",
+                endpoint_url: "http://sibling.local:8000/sib",
+                backend_type: "vllm",
+                max_concurrency: 4,
+                priority: 100,
+            })).json<collective.core.NodeCreated>()?
+            let _ = srv.call(http.TestReq.post("/api/v1/nodes/${sib.node.id}/models").bearer(admin.token).json(collective.core.UpsertModelRequest {
+                upstream_model_id: "qwen-sib",
+                public_model_id: "qwen-32b",
+                max_concurrency: 4,
+            }))
+
+            let runner_a_tok = "agt-col-runner-a-primary-token"
+            let (runner_a_id, runner_a_m_qwen) = Shared.with_mutex(state) { mut st =>
+                let now = collective.core.now_epoch_s()
+                let na = collective.core.create_node(
+                    mut st.db,
+                    "node_runner_a",
+                    admin.user.id,
+                    collective.core.CreateNodeRequest {
+                        name: "runner-a",
+                        connection_mode: "direct",
+                        endpoint_url: "http://runner-a.local:8000/ra",
+                        backend_type: "vllm",
+                        max_concurrency: 4,
+                        priority: 500,
+                    },
+                    collective.core.hash_token(runner_a_tok),
+                    now,
+                )?
+                let mq = collective.core.upsert_node_model(mut st.db, "mdl_ra_qwen", na.id, collective.core.UpsertModelRequest {
+                    upstream_model_id: "qwen-ra",
+                    public_model_id: "qwen-32b",
+                    max_concurrency: 4,
+                })?
+                let _ = collective.core.upsert_node_model(mut st.db, "mdl_ra_r1", na.id, collective.core.UpsertModelRequest {
+                    upstream_model_id: "r1-ra",
+                    public_model_id: "deepseek-r1-70b",
+                    max_concurrency: 2,
+                })?
+                (na.id, mq.id)
+            }
+
+            let runner_b = srv.call(http.TestReq.post("/api/v1/nodes").bearer(admin.token).json(collective.core.CreateNodeRequest {
+                name: "runner-b",
+                connection_mode: "tunnel",
+                backend_type: "ollama",
+                max_concurrency: 2,
+                priority: 50,
+            })).json<collective.core.NodeCreated>()?
+
+            http.ClientStubCtrl.on_post("/ra/v1/chat/completions", 200, r#"{"id":"ra","choices":[{"message":{"role":"assistant","content":"from-ra"}}],"usage":{"prompt_tokens":4,"completion_tokens":4}}"#)
+            http.ClientStubCtrl.on_post("/sib/v1/chat/completions", 200, r#"{"id":"sib","choices":[{"message":{"role":"assistant","content":"from-sib"}}],"usage":{"prompt_tokens":4,"completion_tokens":4}}"#)
+
+            // 1. Auth & brute-force rate-limit checks on /tunnel/v1/compute/*
+            assert srv.call(http.TestReq.post("/tunnel/v1/compute/claim").body_json(r#"{}"#)).status == 401
+            assert srv.call(http.TestReq.post("/tunnel/v1/compute/claim").bearer("agt-col-bogus").body_json(r#"{}"#)).status == 401
+            assert srv.call(http.TestReq.post("/tunnel/v1/compute/jobs/job_x/progress").body_json(r#"{}"#)).status == 401
+            assert srv.call(http.TestReq.post("/tunnel/v1/compute/jobs/job_x/progress").bearer("agt-col-bogus").body_json(r#"{}"#)).status == 401
+
+            let saw_claim_429: bool = false
+            for _ in 0u64..30u64 {
+                let r_bad = srv.call(http.TestReq.post("/tunnel/v1/compute/claim").bearer("agt-col-brute").body_json(r#"{}"#))
+                if r_bad.status == 429u16 {
+                    assert (r_bad.header("Retry-After") ?? "") != ""
+                    saw_claim_429 = true
+                    break
+                }
+            }
+            assert saw_claim_429
+            Shared.with_mutex(state) { mut st =>
+                st.auth_limiter.clear()
+            }
+
+            // 2. Empty queue -> 204 No Content; baseline inference routes to higher-priority runner-a
+            let r_empty_claim = srv.call(http.TestReq.post("/tunnel/v1/compute/claim").bearer(runner_a_tok).json(collective.core.TunnelComputeClaimRequest {
+                gpu_count: 1,
+                total_vram_gb: 24,
+                supported_types: ["lora", "qlora"],
+            }))
+            assert r_empty_claim.status == 204
+
+            let chat_pre_shared = srv.call(http.TestReq.post("/v1/chat/completions").bearer(api_key.secret_key).body_json(r#"{"model":"qwen-32b","messages":[{"role":"user","content":"hi"}]}"#))
+            assert chat_pre_shared.status == 200
+            assert (chat_pre_shared.header("X-Collective-Node") ?? "") == "runner-a"
+
+            let chat_pre_excl = srv.call(http.TestReq.post("/v1/chat/completions").bearer(api_key.secret_key).body_json(r#"{"model":"deepseek-r1-70b","messages":[{"role":"user","content":"hi"}]}"#))
+            assert chat_pre_excl.status == 200
+            assert (chat_pre_excl.header("X-Collective-Node") ?? "") == "runner-a"
+
+            // 3. Enqueue an oversized job + two eligible jobs; verify SlotTracker active slot blocks claim (204) until drained
+            let job_big = srv.call(http.TestReq.post("/api/v1/compute/jobs").bearer(admin.token).json(collective.core.CreateTrainingJobRequest {
+                name: "huge-80gb-run",
+                job_type: "lora",
+                base_model: "deepseek-r1-70b",
+                min_gpus: 4,
+                min_vram_gb: 80,
+            })).json<collective.core.TrainingJob>()?
+
+            let job_1 = srv.call(http.TestReq.post("/api/v1/compute/jobs").bearer(admin.token).json(collective.core.CreateTrainingJobRequest {
+                name: "oldest-lora-run",
+                job_type: "lora",
+                base_model: "qwen-32b",
+                min_gpus: 1,
+                min_vram_gb: 24,
+            })).json<collective.core.TrainingJob>()?
+
+            let job_2 = srv.call(http.TestReq.post("/api/v1/compute/jobs").bearer(admin.token).json(collective.core.CreateTrainingJobRequest {
+                name: "second-qlora-run",
+                job_type: "qlora",
+                base_model: "qwen-32b",
+                min_gpus: 1,
+                min_vram_gb: 24,
+            })).json<collective.core.TrainingJob>()?
+
+            Shared.with_mutex(state) { mut st =>
+                assert st.slots.try_acquire(runner_a_id, 4, runner_a_m_qwen, 4, "active_inf_slot", 0)
+            }
+            let r_draining_claim = srv.call(http.TestReq.post("/tunnel/v1/compute/claim").bearer(runner_a_tok).json(collective.core.TunnelComputeClaimRequest {
+                gpu_count: 1,
+                total_vram_gb: 24,
+                supported_types: ["lora", "qlora"],
+            }))
+            assert r_draining_claim.status == 204
+
+            // Release the inference slot -> runner-a is now drained (0 active slots) and claims oldest eligible job_1 (200)
+            Shared.with_mutex(state) { mut st =>
+                st.slots.release(runner_a_id, runner_a_m_qwen, "active_inf_slot")
+            }
+            let r_claim_1 = srv.call(http.TestReq.post("/tunnel/v1/compute/claim").bearer(runner_a_tok).json(collective.core.TunnelComputeClaimRequest {
+                gpu_count: 1,
+                total_vram_gb: 24,
+                supported_types: ["lora", "qlora"],
+            }))
+            assert r_claim_1.status == 200
+            let claimed_1 = r_claim_1.json<collective.core.TrainingJob>()?
+            assert claimed_1.id == job_1.id
+            assert claimed_1.id != job_big.id
+            assert claimed_1.status == "running"
+            assert claimed_1.assigned_nodes == [runner_a_id.clone()]
+            assert claimed_1.assigned_node_names == ["runner-a"]
+
+            // Second claim while already holding active_compute_job_id returns 204
+            assert srv.call(http.TestReq.post("/tunnel/v1/compute/claim").bearer(runner_a_tok).json(collective.core.TunnelComputeClaimRequest {
+                gpu_count: 1,
+                total_vram_gb: 24,
+            })).status == 204
+
+            // 4. Heartbeat compute-state race guard:
+            //    An old in-flight heartbeat with active_compute_job_id: "" MUST preserve freshly claimed running job_1!
+            assert srv.call(http.TestReq.post("/tunnel/v1/heartbeat").bearer(runner_a_tok).json(collective.core.TunnelHeartbeatRequest {
+                hostname: "ra-host",
+                backend_type: "vllm",
+                models: [
+                    collective.core.AgentModelReport { upstream_model_id: "qwen-ra", public_model_id: "qwen-32b" },
+                    collective.core.AgentModelReport { upstream_model_id: "r1-ra", public_model_id: "deepseek-r1-70b" },
+                ],
+                compute_runner_enabled: true,
+                active_compute_job_id: "",
+            })).status == 200
+
+            let nodes_after_race = srv.call(http.TestReq.get("/api/v1/nodes").bearer(admin.token)).json<Vec<collective.core.Node>>()?
+            let ra_after_race = find_node_by_id(nodes_after_race.view_of(), runner_a_id)
+                ?? { assert false; sib.node.clone() }
+            assert ra_after_race.compute_runner_enabled
+            assert ra_after_race.active_compute_job_id == job_1.id
+
+            // Rogue/wrong runner-b heartbeat claiming runner-a's running job_1 is rejected (active_compute_job_id cleared to "")
+            assert srv.call(http.TestReq.post("/tunnel/v1/heartbeat").bearer(runner_b.agent_token).json(collective.core.TunnelHeartbeatRequest {
+                hostname: "rb-host",
+                backend_type: "ollama",
+                compute_runner_enabled: true,
+                active_compute_job_id: job_1.id.clone(),
+            })).status == 200
+            let nodes_after_rogue = srv.call(http.TestReq.get("/api/v1/nodes").bearer(admin.token)).json<Vec<collective.core.Node>>()?
+            let rb_after_rogue = find_node_by_id(nodes_after_rogue.view_of(), runner_b.node.id)
+                ?? { assert false; runner_b.node.clone() }
+            assert rb_after_rogue.compute_runner_enabled
+            assert rb_after_rogue.active_compute_job_id == ""
+
+            // 5. While runner-a holds active_compute_job_id:
+            //    - Shared model "qwen-32b" routes around runner-a to healthy sibling-b (200)
+            //    - Exclusive model "deepseek-r1-70b" has no healthy sibling -> returns 503 no_available_node
+            let chat_during_shared = srv.call(http.TestReq.post("/v1/chat/completions").bearer(api_key.secret_key).body_json(r#"{"model":"qwen-32b","messages":[{"role":"user","content":"during job"}]}"#))
+            assert chat_during_shared.status == 200
+            assert (chat_during_shared.header("X-Collective-Node") ?? "") == "sibling-b"
+
+            let chat_during_excl = srv.call(http.TestReq.post("/v1/chat/completions").bearer(api_key.secret_key).body_json(r#"{"model":"deepseek-r1-70b","messages":[{"role":"user","content":"during job"}]}"#))
+            assert chat_during_excl.status == 503
+
+            // 6. Progress updates, wrong-agent 403, running retry guard (400), completion, completed retry guard (400), and routing resume
+            assert srv.call(http.TestReq.post("/tunnel/v1/compute/jobs/${job_1.id}/progress").bearer(runner_b.agent_token).json(collective.core.TunnelComputeProgressRequest {
+                status: "running",
+                progress_pct: 50,
+            })).status == 403
+            assert srv.call(http.TestReq.post("/tunnel/v1/compute/jobs/job_missing/progress").bearer(runner_a_tok).json(collective.core.TunnelComputeProgressRequest {
+                status: "running",
+            })).status == 404
+            assert srv.call(http.TestReq.post("/tunnel/v1/compute/jobs/${job_1.id}/progress").bearer(runner_a_tok).json(collective.core.TunnelComputeProgressRequest {
+                status: "invalid_status",
+            })).status == 400
+
+            let r_prog_1 = srv.call(http.TestReq.post("/tunnel/v1/compute/jobs/${job_1.id}/progress").bearer(runner_a_tok).json(collective.core.TunnelComputeProgressRequest {
+                status: "running",
+                progress_pct: 55,
+                logs_append: "epoch 1 loss=0.42\n",
+            }))
+            assert r_prog_1.status == 200
+            let prog_1 = r_prog_1.json<collective.core.TunnelComputeProgressResponse>()?
+            assert prog_1.ok && prog_1.status == "running" && !prog_1.should_cancel
+
+            let jobs_mid = srv.call(http.TestReq.get("/api/v1/compute/jobs").bearer(admin.token)).json<Vec<collective.core.TrainingJob>>()?
+            let j1_mid = find_job_by_id(jobs_mid.view_of(), job_1.id) ?? { assert false; job_1.clone() }
+            assert j1_mid.progress_pct == 55
+            assert j1_mid.logs_tail == "epoch 1 loss=0.42\n"
+
+            // Cannot reset a running job directly to queued without cancelling first -> 400
+            assert srv.call(http.TestReq.patch("/api/v1/compute/jobs/${job_1.id}").bearer(admin.token).body_json(r#"{"status":"queued"}"#)).status == 400
+
+            // Complete job_1 -> clears active_compute_job_id and resumes inference routing to runner-a!
+            let r_done_1 = srv.call(http.TestReq.post("/tunnel/v1/compute/jobs/${job_1.id}/progress").bearer(runner_a_tok).json(collective.core.TunnelComputeProgressRequest {
+                status: "completed",
+                progress_pct: 100,
+                logs_append: "saved adapter weights\n",
+                exit_code: 0,
+            }))
+            assert r_done_1.status == 200
+            let done_1 = r_done_1.json<collective.core.TunnelComputeProgressResponse>()?
+            assert done_1.ok && done_1.status == "completed" && !done_1.should_cancel
+
+            let nodes_after_done = srv.call(http.TestReq.get("/api/v1/nodes").bearer(admin.token)).json<Vec<collective.core.Node>>()?
+            let ra_after_done = find_node_by_id(nodes_after_done.view_of(), runner_a_id)
+                ?? { assert false; sib.node.clone() }
+            assert ra_after_done.active_compute_job_id == ""
+
+            // Retry on completed job rejected with 400
+            assert srv.call(http.TestReq.patch("/api/v1/compute/jobs/${job_1.id}").bearer(admin.token).body_json(r#"{"status":"queued"}"#)).status == 400
+
+            // Inference resumes routing both shared & exclusive models to runner-a!
+            let chat_post_shared = srv.call(http.TestReq.post("/v1/chat/completions").bearer(api_key.secret_key).body_json(r#"{"model":"qwen-32b","messages":[{"role":"user","content":"resumed"}]}"#))
+            assert chat_post_shared.status == 200
+            assert (chat_post_shared.header("X-Collective-Node") ?? "") == "runner-a"
+
+            let chat_post_excl = srv.call(http.TestReq.post("/v1/chat/completions").bearer(api_key.secret_key).body_json(r#"{"model":"deepseek-r1-70b","messages":[{"role":"user","content":"resumed"}]}"#))
+            assert chat_post_excl.status == 200
+            assert (chat_post_excl.header("X-Collective-Node") ?? "") == "runner-a"
+
+            // 7. Operator cancel -> should_cancel: true -> terminal cancel ack -> heartbeat cancel guard -> retry on cancelled & failed
+            let claimed_2 = srv.call(http.TestReq.post("/tunnel/v1/compute/claim").bearer(runner_a_tok).json(collective.core.TunnelComputeClaimRequest {
+                gpu_count: 1,
+                total_vram_gb: 24,
+                supported_types: ["qlora"],
+            })).json<collective.core.TrainingJob>()?
+            assert claimed_2.id == job_2.id
+
+            assert srv.call(http.TestReq.patch("/api/v1/compute/jobs/${job_2.id}").bearer(admin.token).body_json(r#"{"status":"cancelled"}"#)).status == 200
+
+            // Heartbeat race guard after cancel: agent still reporting cancelled job_2 in heartbeat MUST clear active_compute_job_id to ""
+            assert srv.call(http.TestReq.post("/tunnel/v1/heartbeat").bearer(runner_a_tok).json(collective.core.TunnelHeartbeatRequest {
+                hostname: "ra-host",
+                backend_type: "vllm",
+                models: [
+                    collective.core.AgentModelReport { upstream_model_id: "qwen-ra", public_model_id: "qwen-32b" },
+                    collective.core.AgentModelReport { upstream_model_id: "r1-ra", public_model_id: "deepseek-r1-70b" },
+                ],
+                compute_runner_enabled: true,
+                active_compute_job_id: job_2.id.clone(),
+            })).status == 200
+            let nodes_cancel_hb = srv.call(http.TestReq.get("/api/v1/nodes").bearer(admin.token)).json<Vec<collective.core.Node>>()?
+            let ra_cancel_hb = find_node_by_id(nodes_cancel_hb.view_of(), runner_a_id)
+                ?? { assert false; sib.node.clone() }
+            assert ra_cancel_hb.active_compute_job_id == ""
+
+            // Also verify empty heartbeat clears a stale/cancelled active_compute_job_id in DB
+            Shared.with_mutex(state) { mut st =>
+                collective.core.update_node_compute_state(mut st.db, runner_a_id, true, job_2.id)?
+            }
+            assert srv.call(http.TestReq.post("/tunnel/v1/heartbeat").bearer(runner_a_tok).json(collective.core.TunnelHeartbeatRequest {
+                hostname: "ra-host",
+                backend_type: "vllm",
+                models: [
+                    collective.core.AgentModelReport { upstream_model_id: "qwen-ra", public_model_id: "qwen-32b" },
+                    collective.core.AgentModelReport { upstream_model_id: "r1-ra", public_model_id: "deepseek-r1-70b" },
+                ],
+                compute_runner_enabled: true,
+                active_compute_job_id: "",
+            })).status == 200
+            let nodes_stale_clear = srv.call(http.TestReq.get("/api/v1/nodes").bearer(admin.token)).json<Vec<collective.core.Node>>()?
+            let ra_stale_clear = find_node_by_id(nodes_stale_clear.view_of(), runner_a_id)
+                ?? { assert false; sib.node.clone() }
+            assert ra_stale_clear.active_compute_job_id == ""
+
+            // Simulate runner still holding job_2 until it polls progress, receives should_cancel: true, and sends terminal "cancelled"
+            Shared.with_mutex(state) { mut st =>
+                collective.core.update_node_compute_state(mut st.db, runner_a_id, true, job_2.id)?
+            }
+            let cancel_poll = srv.call(http.TestReq.post("/tunnel/v1/compute/jobs/${job_2.id}/progress").bearer(runner_a_tok).json(collective.core.TunnelComputeProgressRequest {
+                status: "running",
+                progress_pct: 30,
+                logs_append: "checking cancel...\n",
+            })).json<collective.core.TunnelComputeProgressResponse>()?
+            assert cancel_poll.ok && cancel_poll.status == "cancelled" && cancel_poll.should_cancel
+
+            let cancel_ack = srv.call(http.TestReq.post("/tunnel/v1/compute/jobs/${job_2.id}/progress").bearer(runner_a_tok).json(collective.core.TunnelComputeProgressRequest {
+                status: "cancelled",
+                logs_append: "killed child process\n",
+            })).json<collective.core.TunnelComputeProgressResponse>()?
+            assert cancel_ack.ok && cancel_ack.status == "cancelled" && cancel_ack.should_cancel
+
+            let nodes_after_ack = srv.call(http.TestReq.get("/api/v1/nodes").bearer(admin.token)).json<Vec<collective.core.Node>>()?
+            let ra_after_ack = find_node_by_id(nodes_after_ack.view_of(), runner_a_id)
+                ?? { assert false; sib.node.clone() }
+            assert ra_after_ack.active_compute_job_id == ""
+
+            // Retry cancelled job_2 -> 200 (and idempotent retry on already-queued job -> 200)
+            assert srv.call(http.TestReq.patch("/api/v1/compute/jobs/${job_2.id}").bearer(admin.token).body_json(r#"{"status":"queued"}"#)).status == 200
+            assert srv.call(http.TestReq.patch("/api/v1/compute/jobs/${job_2.id}").bearer(admin.token).body_json(r#"{"status":"queued"}"#)).status == 200
+
+            // Re-claim job_2, fail it with non-zero exit_code, verify active_compute_job_id cleared, then retry failed -> queued (200)
+            let reclaimed_2 = srv.call(http.TestReq.post("/tunnel/v1/compute/claim").bearer(runner_a_tok).json(collective.core.TunnelComputeClaimRequest {
+                gpu_count: 1,
+                total_vram_gb: 24,
+                supported_types: ["qlora"],
+            })).json<collective.core.TrainingJob>()?
+            assert reclaimed_2.id == job_2.id && reclaimed_2.progress_pct == 0 && reclaimed_2.logs_tail == ""
+
+            let fail_2 = srv.call(http.TestReq.post("/tunnel/v1/compute/jobs/${job_2.id}/progress").bearer(runner_a_tok).json(collective.core.TunnelComputeProgressRequest {
+                status: "failed",
+                progress_pct: 18,
+                logs_append: "CUDA OOM\n",
+                exit_code: 137,
+                error_message: "CUDA out of memory",
+            })).json<collective.core.TunnelComputeProgressResponse>()?
+            assert fail_2.ok && fail_2.status == "failed" && !fail_2.should_cancel
+
+            assert srv.call(http.TestReq.patch("/api/v1/compute/jobs/${job_2.id}").bearer(admin.token).body_json(r#"{"status":"queued"}"#)).status == 200
+
+            // Verify audit logs recorded job.claim, job.complete, job.cancel, and job.fail
+            let sum = srv.call(http.TestReq.get("/api/v1/admin/summary").bearer(admin.token)).json<collective.core.AdminSummary>()?
+            let saw_aud_claim: bool = false
+            let saw_aud_complete: bool = false
+            let saw_aud_cancel: bool = false
+            let saw_aud_fail: bool = false
+            for i in 0u64..sum.audit_logs.len() {
+                let act = sum.audit_logs[i].action
+                if act == "job.claim" { saw_aud_claim = true }
+                if act == "job.complete" { saw_aud_complete = true }
+                if act == "job.cancel" { saw_aud_cancel = true }
+                if act == "job.fail" { saw_aud_fail = true }
+            }
+            assert saw_aud_claim && saw_aud_complete && saw_aud_cancel && saw_aud_fail
+
+            // 8. Stale compute job reaper (> 180s heartbeat age) in run_maintenance_tick:
+            //    Claim job_2 on runner-a (aged to now - 200s) and job_fresh on runner-b (fresh heartbeat), then run maintenance tick.
+            let job_fresh = srv.call(http.TestReq.post("/api/v1/compute/jobs").bearer(admin.token).json(collective.core.CreateTrainingJobRequest {
+                name: "fresh-runner-b-job",
+                job_type: "lora",
+                base_model: "qwen-32b",
+                min_gpus: 1,
+                min_vram_gb: 16,
+            })).json<collective.core.TrainingJob>()?
+
+            let stale_claimed = srv.call(http.TestReq.post("/tunnel/v1/compute/claim").bearer(runner_a_tok).json(collective.core.TunnelComputeClaimRequest {
+                gpu_count: 1,
+                total_vram_gb: 24,
+                supported_types: ["qlora"],
+            })).json<collective.core.TrainingJob>()?
+            assert stale_claimed.id == job_2.id
+
+            let fresh_claimed = srv.call(http.TestReq.post("/tunnel/v1/compute/claim").bearer(runner_b.agent_token).json(collective.core.TunnelComputeClaimRequest {
+                gpu_count: 1,
+                total_vram_gb: 24,
+                supported_types: ["lora"],
+            })).json<collective.core.TrainingJob>()?
+            assert fresh_claimed.id == job_fresh.id
+
+            Shared.with_mutex(state) { mut st =>
+                let aged_ts = collective.core.now_epoch_s() - 200
+                let _ = collective.core.report_training_job_progress(
+                    mut st.db,
+                    job_2.id,
+                    runner_a_id,
+                    collective.core.TunnelComputeProgressRequest { status: "running", progress_pct: 40 },
+                    aged_ts,
+                )?
+            }
+
+            run_maintenance_tick(state, true)
+
+            let jobs_reaped = srv.call(http.TestReq.get("/api/v1/compute/jobs").bearer(admin.token)).json<Vec<collective.core.TrainingJob>>()?
+            let j2_reaped = find_job_by_id(jobs_reaped.view_of(), job_2.id) ?? { assert false; job_2.clone() }
+            let jf_alive = find_job_by_id(jobs_reaped.view_of(), job_fresh.id) ?? { assert false; job_fresh.clone() }
+            assert j2_reaped.status == "failed"
+            assert j2_reaped.error_message == "compute runner heartbeat timed out"
+            assert jf_alive.status == "running"
+
+            let nodes_reaped = srv.call(http.TestReq.get("/api/v1/nodes").bearer(admin.token)).json<Vec<collective.core.Node>>()?
+            let ra_reaped = find_node_by_id(nodes_reaped.view_of(), runner_a_id) ?? { assert false; sib.node.clone() }
+            let rb_alive = find_node_by_id(nodes_reaped.view_of(), runner_b.node.id) ?? { assert false; runner_b.node.clone() }
+            assert ra_reaped.active_compute_job_id == ""
+            assert rb_alive.active_compute_job_id == job_fresh.id
+        }
+    }
+}
+
+priv fn run_live_tunnel_compute_steps(
+    base: str,
+    auth_token: str,
+    agent_tok_1: str,
+    job_id: str,
+) -> bool needs { http.Client } {
+    let step_res: Result<bool, http.ClientError> = try {
+        // Before claim: tun-runner (priority 500) serves qwen-tun
+        let pre = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base/v1/chat/completions")
+                .with_json_body(r#"{"model":"qwen-tun","messages":[{"role":"user","content":"pre"}]}"#),
+            auth_token,
+        ))?
+        if pre.status != 200u16 || (pre.header("X-Collective-Node") ?? "") != "tun-runner" {
+            return false
+        }
+
+        // Claim compute job on tun-runner
+        let claim = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base/tunnel/v1/compute/claim")
+                .with_json(collective.core.TunnelComputeClaimRequest { gpu_count: 1, total_vram_gb: 24 }),
+            agent_tok_1,
+        ))?
+        if claim.status != 200u16 {
+            return false
+        }
+
+        // During compute job: qwen-tun routes around tun-runner to tun-sibling; r1-tun-only returns 503
+        let during_shared = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base/v1/chat/completions")
+                .with_json_body(r#"{"model":"qwen-tun","messages":[{"role":"user","content":"during"}]}"#),
+            auth_token,
+        ))?
+        if during_shared.status != 200u16 || (during_shared.header("X-Collective-Node") ?? "") != "tun-sibling" {
+            return false
+        }
+
+        let during_excl = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base/v1/chat/completions")
+                .with_json_body(r#"{"model":"r1-tun-only","messages":[{"role":"user","content":"during"}]}"#),
+            auth_token,
+        ))?
+        if during_excl.status != 503u16 {
+            return false
+        }
+
+        // Complete compute job -> tun-runner resumes serving both models!
+        let done = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base/tunnel/v1/compute/jobs/$job_id/progress")
+                .with_json(collective.core.TunnelComputeProgressRequest { status: "completed", progress_pct: 100 }),
+            agent_tok_1,
+        ))?
+        if done.status != 200u16 {
+            return false
+        }
+
+        let post_shared = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base/v1/chat/completions")
+                .with_json_body(r#"{"model":"qwen-tun","messages":[{"role":"user","content":"post"}]}"#),
+            auth_token,
+        ))?
+        let post_excl = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base/v1/chat/completions")
+                .with_json_body(r#"{"model":"r1-tun-only","messages":[{"role":"user","content":"post"}]}"#),
+            auth_token,
+        ))?
+        post_shared.status == 200u16
+            && (post_shared.header("X-Collective-Node") ?? "") == "tun-runner"
+            && post_excl.status == 200u16
+            && (post_excl.header("X-Collective-Node") ?? "") == "tun-runner"
+    }
+    step_res.ok() ?? false
+}
+
+priv fn run_live_tunnel_compute_drain_client(port: u16) -> bool needs { std.tasks.Tasks, http.Client } {
+    let base = "http://127.0.0.1:$port"
+    let inner_res: Result<bool, http.ClientError> = try {
+        let r_set = http.Client.execute(
+            http.ClientRequest.post("$base/api/v1/auth/setup")
+                .with_json(collective.core.SetupRequest { username: "admin", password: "admin-password-1" })
+        )?
+        let auth = match (try std.json.decode_bytes<collective.core.AuthResponse>(r_set.bytes())) {
+            .Ok(a) => a,
+            .Err(_) => return false,
+        }
+
+        let r_t1 = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base/api/v1/nodes")
+                .with_json(collective.core.CreateNodeRequest {
+                    name: "tun-runner",
+                    connection_mode: "tunnel",
+                    priority: 500,
+                }),
+            auth.token,
+        ))?
+        let t1 = match (try std.json.decode_bytes<collective.core.NodeCreated>(r_t1.bytes())) {
+            .Ok(n) => n,
+            .Err(_) => return false,
+        }
+
+        let r_t2 = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base/api/v1/nodes")
+                .with_json(collective.core.CreateNodeRequest {
+                    name: "tun-sibling",
+                    connection_mode: "tunnel",
+                    priority: 100,
+                }),
+            auth.token,
+        ))?
+        let t2 = match (try std.json.decode_bytes<collective.core.NodeCreated>(r_t2.bytes())) {
+            .Ok(n) => n,
+            .Err(_) => return false,
+        }
+
+        let _ = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base/tunnel/v1/heartbeat").with_json(collective.core.TunnelHeartbeatRequest {
+                hostname: "runner-host",
+                models: [
+                    collective.core.AgentModelReport { upstream_model_id: "qwen-tun" },
+                    collective.core.AgentModelReport { upstream_model_id: "r1-tun-only" },
+                ],
+                compute_runner_enabled: true,
+            }),
+            t1.agent_token,
+        ))?
+        let _ = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base/tunnel/v1/heartbeat").with_json(collective.core.TunnelHeartbeatRequest {
+                hostname: "sibling-host",
+                models: [collective.core.AgentModelReport { upstream_model_id: "qwen-tun" }],
+            }),
+            t2.agent_token,
+        ))?
+
+        let r_job = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base/api/v1/compute/jobs")
+                .with_json(collective.core.CreateTrainingJobRequest {
+                    name: "live-tun-lora",
+                    job_type: "lora",
+                    base_model: "r1-tun-only",
+                    min_gpus: 1,
+                    min_vram_gb: 24,
+                }),
+            auth.token,
+        ))?
+        let job = match (try std.json.decode_bytes<collective.core.TrainingJob>(r_job.bytes())) {
+            .Ok(j) => j,
+            .Err(_) => return false,
+        }
+
+        let stop_ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
+        defer stop_ch.close_drain(|move _: bool| {})
+
+        let tok_1 = t1.agent_token.clone()
+        let tok_2 = t2.agent_token.clone()
+
+        let scenario_ok = scope {
+            let t_agents = fork {
+                for _ in 0u64..200u64 {
+                    if stop_ch.try_recv() is .Ok(_) {
+                        break
+                    }
+                    if (try http.Client.execute(attach_bearer(http.ClientRequest.get("$base/tunnel/v1/next"), tok_1))) is .Ok(p1) {
+                        if p1.status == 200u16 {
+                            if (try std.json.decode_bytes<collective.core.TunnelJob>(p1.bytes())) is .Ok(j1) {
+                                let _ = try http.Client.execute(attach_bearer(
+                                    http.ClientRequest.post("$base/tunnel/v1/jobs/${j1.job_id}/chunk")
+                                        .with_json(collective.core.TunnelChunkRequest {
+                                            status: 200,
+                                            data: r#"{"id":"r1","choices":[{"message":{"role":"assistant","content":"runner"}}],"usage":{"prompt_tokens":3,"completion_tokens":3}}"#,
+                                            done: true,
+                                            prompt_tokens: 3,
+                                            completion_tokens: 3,
+                                        }),
+                                    tok_1,
+                                ))
+                            }
+                        }
+                    }
+                    if (try http.Client.execute(attach_bearer(http.ClientRequest.get("$base/tunnel/v1/next"), tok_2))) is .Ok(p2) {
+                        if p2.status == 200u16 {
+                            if (try std.json.decode_bytes<collective.core.TunnelJob>(p2.bytes())) is .Ok(j2) {
+                                let _ = try http.Client.execute(attach_bearer(
+                                    http.ClientRequest.post("$base/tunnel/v1/jobs/${j2.job_id}/chunk")
+                                        .with_json(collective.core.TunnelChunkRequest {
+                                            status: 200,
+                                            data: r#"{"id":"s1","choices":[{"message":{"role":"assistant","content":"sibling"}}],"usage":{"prompt_tokens":3,"completion_tokens":3}}"#,
+                                            done: true,
+                                            prompt_tokens: 3,
+                                            completion_tokens: 3,
+                                        }),
+                                    tok_2,
+                                ))
+                            }
+                        }
+                    }
+                    let _ = try std.tasks.sleep(std.time.millis(10))
+                }
+            }
+
+            let steps_ok = run_live_tunnel_compute_steps(base, auth.token, t1.agent_token, job.id)
+            let _ = stop_ch.try_send(true)
+            std.tasks.Task.join_ok<()>(move t_agents)
+            steps_ok
+        }
+        scenario_ok
+    }
+    inner_res.ok() ?? false
+}
+
+test "v0.3.0 live tunnel compute draining: inference routes around busy tunnel runner and resumes on job completion" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(.empty()),
+        http.SseHub.None,
+    } {
+        if http.WorkerPool.max_workers() < 2u64 { return }
+
+        let state = open_runtime_state(ServerLaunchConfig {
+            db_path: ":memory:",
+            default_strategy: "priority",
+            upstream_timeout_ms: 3000,
+        })?
+        defer close_runtime_state(move state)
+
+        let pool = http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 16u64, retry_after_secs: .Some(1u64) },
+            workers: 2u64,
+            max_response_bytes: 4 * 1024 * 1024u64,
+        })?
+        defer pool.release()
+
+        provide { CollectiveWorkerHandler(state) } {
+            scope {
+                let t_pool = fork { pool.run() }
+                defer pool.close()
+
+                let inner_res: Result<bool, std.sys.IoError> = try {
+                    provide {
+                        http.WorkerLane.FromPool(pool),
+                        http.PipeLane.None,
+                        CollectiveTicker(state),
+                        CollectiveExchangeWithState(state),
+                    } {
+                        let (srv, handle) = http.BoundServer.bind(http.ServerConfig {
+                            addr: http.LOOPBACK,
+                            port: 0u16,
+                            tick_ms: .Some(25u64),
+                            drain_ms: 500u64,
+                        })?
+                        defer handle.release()
+                        let port = srv.port()
+                        let h_cli = handle.share()
+                        defer h_cli.release()
+
+                        let (_, client_ok) = scope {
+                            let t_cli = fork {
+                                let ok: bool = provide {
+                                    tls.Unaudited,
+                                    http.LiteralLookup,
+                                    http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                                } {
+                                    run_live_tunnel_compute_drain_client(port)
+                                }
+                                h_cli.shutdown()
+                                ok
+                            }
+
+                            let s_ok: bool = {
+                                let r: Option<()> = try srv.run()
+                                r is .Some(())
+                            }
+                            let c_ok = std.tasks.Task.join_ok<bool>(move t_cli)
+                            (s_ok, c_ok)
+                        }
+                        client_ok
+                    }
+                }
+
+                pool.close()
+                std.tasks.Task.join_ok<()>(move t_pool)
+                assert (inner_res.ok() ?? false)
+            }
+        }
+    }
+}

@@ -519,3 +519,315 @@ test "probe_all_backends discovers OpenAI + Ollama /api/show models with auth an
         assert (reqs[2u64].headers.get("Authorization") ?? "") == "Bearer sk-probe-key"
     }
 }
+
+test "compute runner CLI and env flag parsing with timeout clamping and CSV normalization" {
+    // Defaults when compute flags/env are omitted
+    let empty_args: Vec<str> = []
+    let def_cfg = parse_agent_args(empty_args.view_of(), "http://hub.local", "agt-col-1", "")
+    assert def_cfg.compute_runner_enabled == false
+    assert def_cfg.compute_cmd == ""
+    assert def_cfg.compute_workdir == "/tmp/collective-jobs"
+    assert def_cfg.compute_timeout_s == 3600
+    assert def_cfg.compute_types.is_empty()
+
+    // Env fallbacks: case-insensitive truthy bool ("YES"), low timeout clamp (3 -> 10), CSV normalization
+    let env_cfg = parse_agent_args(
+        empty_args.view_of(),
+        "http://hub.local",
+        "agt-col-1",
+        "",
+        "",
+        "rig-a",
+        ComputeEnvDefaults {
+            enabled: "  YeS ",
+            cmd: " /usr/local/bin/collective-runner ",
+            workdir: "/var/tmp/jobs///",
+            timeout_s: "3",
+            types: " LoRA, sft , , LORA, Eval ",
+        },
+    )
+    assert env_cfg.compute_runner_enabled == true
+    assert env_cfg.compute_cmd == "/usr/local/bin/collective-runner"
+    assert env_cfg.compute_workdir == "/var/tmp/jobs"
+    assert env_cfg.compute_timeout_s == 10
+    assert env_cfg.compute_types.len() == 3u64
+    assert env_cfg.compute_types[0u64] == "lora"
+    assert env_cfg.compute_types[1u64] == "sft"
+    assert env_cfg.compute_types[2u64] == "eval"
+
+    // Env "1" and "true" also enable; "0"/"false" stay disabled
+    let env_one = parse_agent_args(
+        empty_args.view_of(),
+        "http://hub.local",
+        "agt-col-1",
+        "",
+        "",
+        "rig-a",
+        ComputeEnvDefaults { enabled: "1", timeout_s: "999999" },
+    )
+    assert env_one.compute_runner_enabled == true
+    assert env_one.compute_timeout_s == 86400
+
+    let env_true = parse_agent_args(
+        empty_args.view_of(),
+        "http://hub.local",
+        "agt-col-1",
+        "",
+        "",
+        "rig-a",
+        ComputeEnvDefaults { enabled: "TRUE" },
+    )
+    assert env_true.compute_runner_enabled == true
+
+    let env_false = parse_agent_args(
+        empty_args.view_of(),
+        "http://hub.local",
+        "agt-col-1",
+        "",
+        "",
+        "rig-a",
+        ComputeEnvDefaults { enabled: "false" },
+    )
+    assert env_false.compute_runner_enabled == false
+
+    // CLI flags override env defaults and clamp upper bound
+    let cli_args: Vec<str> = [
+        "--hub", "http://hub.local",
+        "--token", "agt-col-2",
+        "--enable-compute-runner",
+        "--compute-cmd", "/opt/collective/run_job",
+        "--compute-workdir", "/srv/compute-jobs/",
+        "--compute-timeout-s", "120000",
+        "--compute-types", "DPO, Full_Finetune , dpo",
+    ]
+    let cli_cfg = parse_agent_args(
+        cli_args.view_of(),
+        "",
+        "",
+        "",
+        "",
+        "rig-b",
+        ComputeEnvDefaults {
+            enabled: "0",
+            cmd: "/old/cmd",
+            workdir: "/old/dir",
+            timeout_s: "60",
+            types: "lora",
+        },
+    )
+    assert cli_cfg.compute_runner_enabled == true
+    assert cli_cfg.compute_cmd == "/opt/collective/run_job"
+    assert cli_cfg.compute_workdir == "/srv/compute-jobs"
+    assert cli_cfg.compute_timeout_s == 86400
+    assert cli_cfg.compute_types.len() == 2u64
+    assert cli_cfg.compute_types[0u64] == "dpo"
+    assert cli_cfg.compute_types[1u64] == "full_finetune"
+}
+
+test "parse_progress_marker parses structured markers, clamps >100, and ignores invalid lines" {
+    assert parse_progress_marker("PROGRESS:42") == .Some(42)
+    assert parse_progress_marker("  progress: 0  ") == .Some(0)
+    assert parse_progress_marker("COLLECTIVE_PROGRESS=100") == .Some(100)
+    assert parse_progress_marker("collective_progress= 75") == .Some(75)
+    assert parse_progress_marker("PROGRESS:150") == .Some(100)
+    assert parse_progress_marker("COLLECTIVE_PROGRESS=999") == .Some(100)
+
+    assert parse_progress_marker("PROGRESS:-1") == .None
+    assert parse_progress_marker("COLLECTIVE_PROGRESS=-50") == .None
+    assert parse_progress_marker("PROGRESS:abc") == .None
+    assert parse_progress_marker("PROGRESS:42%") == .None
+    assert parse_progress_marker("PROGRESS:") == .None
+    assert parse_progress_marker("COLLECTIVE_PROGRESS=") == .None
+    assert parse_progress_marker("Epoch 3/10 loss=0.142") == .None
+    assert parse_progress_marker("") == .None
+}
+
+test "sanitize_job_dir_name prevents path traversal and enforces safe charset" {
+    assert sanitize_job_dir_name("job_abc-123") == "job_abc-123"
+    assert sanitize_job_dir_name("../../etc/passwd") == "etcpasswd"
+    assert sanitize_job_dir_name("../") == "job"
+    assert sanitize_job_dir_name("   ///...   ") == "job"
+    assert sanitize_job_dir_name("") == "job"
+    assert sanitize_job_dir_name("job 01/sub\\dir;rm -rf") == "job01subdirrm-rf"
+}
+
+test "summarize_training_gpus counts only training-available GPUs and aggregates VRAM GB" {
+    let gpus: Vec<collective.core.AgentGpuReport> = [
+        collective.core.AgentGpuReport {
+            gpu_index: 0,
+            model_name: "AMD Radeon AI PRO R9700",
+            vram_total_mb: 32624,
+            vram_free_mb: 30000,
+            available_for_training: true,
+        },
+        collective.core.AgentGpuReport {
+            gpu_index: 1,
+            model_name: "AMD Radeon AI PRO R9700",
+            vram_total_mb: 32624,
+            vram_free_mb: 28000,
+            available_for_training: true,
+        },
+        collective.core.AgentGpuReport {
+            gpu_index: 2,
+            model_name: "Integrated GPU",
+            vram_total_mb: 2048,
+            vram_free_mb: 2000,
+            available_for_training: false,
+        },
+    ]
+    // (32624 + 32624) = 65248 MB -> 65248 / 1024 = 63 GB (rounded down)
+    let (count, vram_gb) = summarize_training_gpus(gpus.view_of())
+    assert count == 2
+    assert vram_gb == 63
+
+    let empty_gpus: Vec<collective.core.AgentGpuReport> = []
+    let (c0, v0) = summarize_training_gpus(empty_gpus.view_of())
+    assert c0 == 0
+    assert v0 == 0
+}
+
+test "execute_compute_job writes manifest/config, handles spawn failure, exit 0, and non-zero exit" {
+    let workdir = "/tmp/collective-agent-test-compute"
+    let base_job = collective.core.TrainingJob {
+        id: "job_test_ok",
+        pool_id: "pool_1",
+        submitted_by: "usr_1",
+        name: "smoke-lora",
+        job_type: "lora",
+        base_model: "qwen3-8b",
+        dataset_uri: "s3://datasets/smoke.jsonl",
+        config_json: "{\"rank\":16}",
+        min_gpus: 1,
+        min_vram_gb: 24,
+        status: "running",
+        assigned_nodes: ["node_1"],
+        created_at: 1700000000,
+        started_at: 1700000001,
+        finished_at: 0,
+    }
+
+    // 1. Spawn failure (non-existent binary) -> exit_code 127, status "failed"
+    let cfg_missing = AgentConfig {
+        hub_url: "http://hub.local:9000",
+        token: "agt-col-hubtoken",
+        backend_url: "http://127.0.0.1:8080",
+        backend_type: "openai",
+        hostname: "rig-test",
+        poll_ms: 150u64,
+        heartbeat_every_s: 15,
+        compute_runner_enabled: true,
+        compute_cmd: "/nonexistent/collective-compute-binary",
+        compute_workdir: workdir.clone(),
+        compute_timeout_s: 30,
+        compute_types: ["lora"],
+    }
+    let stub_missing = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/tunnel/v1/compute/jobs/job_test_ok/progress" },
+            200u16,
+            "{\"ok\":true,\"status\":\"failed\",\"should_cancel\":false}",
+        ))
+    let routes1: Map<str, BackendTarget> = Map.new()
+    provide { std.sys.Host, http.Client.Stub(move stub_missing) } {
+        execute_compute_job(cfg_missing, mut routes1, base_job)
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let body_str: str = match reqs[0u64].body {
+            .Json { data } => data,
+            _ => "",
+        }
+        let prog = std.json.decode<collective.core.TunnelComputeProgressRequest>(body_str)?
+        assert prog.status == "failed"
+        assert prog.exit_code == 127
+        assert !prog.error_message.is_empty()
+
+        // Verify job.json and config.json were written inside sanitized workdir
+        let cfg_written = std.sys.Fs.read_text("${workdir}/job_test_ok/config.json")?
+        assert cfg_written == "{\"rank\":16}"
+        let manifest_written = std.sys.Fs.read_text("${workdir}/job_test_ok/job.json")?
+        assert manifest_written.contains("\"smoke-lora\"")
+    }
+
+    // 2. Exit 0 via /bin/echo -> verifies direct non-shell args [job.id, job.job_type] & stdout capture
+    let cfg_ok = AgentConfig {
+        hub_url: "http://hub.local:9000",
+        token: "agt-col-hubtoken",
+        backend_url: "http://127.0.0.1:8080",
+        backend_type: "openai",
+        hostname: "rig-test",
+        poll_ms: 150u64,
+        heartbeat_every_s: 15,
+        compute_runner_enabled: true,
+        compute_cmd: "/bin/echo",
+        compute_workdir: workdir.clone(),
+        compute_timeout_s: 30,
+        compute_types: [],
+    }
+    let stub_ok = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/tunnel/v1/compute/jobs/job_test_ok/progress" },
+            200u16,
+            "{\"ok\":true,\"status\":\"completed\",\"should_cancel\":false}",
+        ))
+    let routes2: Map<str, BackendTarget> = Map.new()
+    provide { std.sys.Host, http.Client.Stub(move stub_ok) } {
+        execute_compute_job(cfg_ok, mut routes2, base_job)
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() >= 1u64
+        let last = reqs[reqs.len() - 1u64]
+        let body_str: str = match last.body {
+            .Json { data } => data,
+            _ => "",
+        }
+        let prog = std.json.decode<collective.core.TunnelComputeProgressRequest>(body_str)?
+        assert prog.status == "completed"
+        assert prog.progress_pct == 100
+        assert prog.exit_code == 0
+        assert prog.logs_append.contains("job_test_ok lora")
+    }
+
+    // 3. Non-zero exit via /bin/false -> status "failed", exit_code 1
+    let cfg_fail = AgentConfig {
+        hub_url: "http://hub.local:9000",
+        token: "agt-col-hubtoken",
+        backend_url: "http://127.0.0.1:8080",
+        backend_type: "openai",
+        hostname: "rig-test",
+        poll_ms: 150u64,
+        heartbeat_every_s: 15,
+        compute_runner_enabled: true,
+        compute_cmd: "/bin/false",
+        compute_workdir: workdir.clone(),
+        compute_timeout_s: 30,
+        compute_types: [],
+    }
+    let stub_fail = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/tunnel/v1/compute/jobs/job_test_ok/progress" },
+            200u16,
+            "{\"ok\":true,\"status\":\"failed\",\"should_cancel\":false}",
+        ))
+    let routes3: Map<str, BackendTarget> = Map.new()
+    provide { std.sys.Host, http.Client.Stub(move stub_fail) } {
+        execute_compute_job(cfg_fail, mut routes3, base_job)
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() >= 1u64
+        let last = reqs[reqs.len() - 1u64]
+        let body_str: str = match last.body {
+            .Json { data } => data,
+            _ => "",
+        }
+        let prog = std.json.decode<collective.core.TunnelComputeProgressRequest>(body_str)?
+        assert prog.status == "failed"
+        assert prog.exit_code == 1
+        assert !prog.error_message.is_empty()
+
+        match try std.sys.Fs.remove_tree(workdir) {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
+}

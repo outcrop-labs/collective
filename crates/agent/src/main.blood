@@ -17,6 +17,66 @@ pub struct AgentConfig {
     pub hostname: str
     pub poll_ms: u64
     pub heartbeat_every_s: i64
+    pub compute_runner_enabled: bool = false
+    pub compute_cmd: str = ""
+    pub compute_workdir: str = "/tmp/collective-jobs"
+    pub compute_timeout_s: i64 = 3600
+    pub compute_types: Vec<str> = []
+}
+
+pub struct ComputeEnvDefaults {
+    pub enabled: str = ""
+    pub cmd: str = ""
+    pub workdir: str = ""
+    pub timeout_s: str = ""
+    pub types: str = ""
+}
+
+priv fn parse_env_bool(raw: str) -> bool {
+    let low = std.text.lower(raw.trim())
+    low == "1" || low == "true" || low == "yes"
+}
+
+priv fn clamp_compute_timeout(v: i64) -> i64 {
+    if v < 10 { 10 } else if v > 86400 { 86400 } else { v }
+}
+
+priv fn normalize_compute_workdir(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "/tmp/collective-jobs" }
+    let trimmed = trim_trailing_slashes(t)
+    if trimmed.is_empty() { "/" } else { trimmed }
+}
+
+priv fn append_compute_types_csv(mut out: Vec<str>, raw: str) {
+    let parts = raw.split(",")
+    for i in 0u64..parts.len() {
+        let item = std.text.lower(parts[i].trim())
+        if item.is_empty() { continue }
+        let dup = for k in 0u64..out.len() {
+            if out[k] == item { break true }
+        } else {
+            false
+        }
+        if !dup {
+            out.push(item)
+        }
+    }
+}
+
+priv fn parse_compute_types_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    append_compute_types_csv(mut out, raw)
+    out
+}
+
+priv fn join_str_csv(items: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(items[i])
+    }
+    out.to_str() ?? ""
 }
 
 pub fn trim_trailing_slashes(s: str) -> str {
@@ -96,6 +156,7 @@ pub fn parse_agent_args(
     env_backend: str,
     env_backend_key: str = "",
     default_hostname: str = "collective-rig",
+    compute_env: ComputeEnvDefaults = ComputeEnvDefaults {},
 ) -> AgentConfig {
     let hub = env_hub.clone()
     let tok = env_tok.clone()
@@ -105,6 +166,20 @@ pub fn parse_agent_args(
     let poll_ms: u64 = 150u64
     let hb_every_s: i64 = 15
     let cli_backends: Vec<str> = []
+
+    let compute_runner_enabled = parse_env_bool(compute_env.enabled)
+    let compute_cmd = compute_env.cmd.trim()
+    let compute_workdir = normalize_compute_workdir(compute_env.workdir)
+    let compute_timeout_s: i64 = 3600
+    if !compute_env.timeout_s.trim().is_empty() {
+        let env_t_opt: Option<i64> = try std.num.parse_i64(compute_env.timeout_s.trim())
+        if env_t_opt is .Some(v) {
+            compute_timeout_s = clamp_compute_timeout(v)
+        }
+    }
+    let compute_types = parse_compute_types_csv(compute_env.types)
+    let saw_cli_compute_types = false
+    let cli_compute_types: Vec<str> = []
 
     let i: u64 = 0u64
     while i < args.len() {
@@ -142,9 +217,35 @@ pub fn parse_agent_args(
             let v = v_opt ?? 15
             if v > 0 { hb_every_s = v }
             i += 2u64
+        } else if a == "--enable-compute-runner" {
+            compute_runner_enabled = true
+            i += 1u64
+        } else if a == "--compute-cmd" && i + 1u64 < args.len() {
+            compute_cmd = args[i + 1u64].trim()
+            i += 2u64
+        } else if a == "--compute-workdir" && i + 1u64 < args.len() {
+            let wd = args[i + 1u64].trim()
+            if !wd.is_empty() {
+                compute_workdir = normalize_compute_workdir(wd)
+            }
+            i += 2u64
+        } else if a == "--compute-timeout-s" && i + 1u64 < args.len() {
+            let t_opt: Option<i64> = try std.num.parse_i64(args[i + 1u64].trim())
+            if t_opt is .Some(v) {
+                compute_timeout_s = clamp_compute_timeout(v)
+            }
+            i += 2u64
+        } else if a == "--compute-types" && i + 1u64 < args.len() {
+            saw_cli_compute_types = true
+            append_compute_types_csv(mut cli_compute_types, args[i + 1u64])
+            i += 2u64
         } else {
             i += 1u64
         }
+    }
+
+    if saw_cli_compute_types {
+        compute_types = cli_compute_types
     }
 
     let raw_specs: Vec<str> = if !cli_backends.is_empty() {
@@ -185,6 +286,11 @@ pub fn parse_agent_args(
         hostname: host,
         poll_ms,
         heartbeat_every_s: hb_every_s,
+        compute_runner_enabled,
+        compute_cmd,
+        compute_workdir,
+        compute_timeout_s,
+        compute_types,
     }
 }
 
@@ -1391,23 +1497,43 @@ priv fn decode_utf8_streaming(mut carry: Vec<u8>, chunk: [u8], is_final: bool) -
 }
 
 // ---------------------------------------------------------------------------
-// Heartbeat & Incremental Tunnel Job Execution
+// Heartbeat, GPU Summary & Incremental Tunnel Job Execution
 // ---------------------------------------------------------------------------
+
+/// Summarizes GPUs marked `available_for_training == true`, returning
+/// `(gpu_count, total_vram_gb)` with `total_vram_gb` rounded down (`total_vram_mb / 1024`).
+pub fn summarize_training_gpus(gpus: [collective.core.AgentGpuReport]) -> (i64, i64) {
+    let count: i64 = 0
+    let total_vram_mb: i64 = 0
+    for i in 0u64..gpus.len() {
+        if gpus[i].available_for_training {
+            count += 1
+            if gpus[i].vram_total_mb > 0 {
+                total_vram_mb += gpus[i].vram_total_mb
+            }
+        }
+    }
+    (count, total_vram_mb / 1024)
+}
 
 priv fn send_heartbeat(
     cfg: AgentConfig,
     mut routes: Map<str, BackendTarget>,
-) -> bool needs { http.Client, std.sys.Process, std.sys.Stdio } {
+    active_compute_job_id: str,
+) -> (bool, i64, i64) needs { http.Client, std.sys.Process, std.sys.Stdio } {
     let (models, fresh_routes) = probe_all_backends(cfg)
     if !fresh_routes.is_empty() {
         routes = fresh_routes
     }
     let gpus = probe_local_gpus(cfg.hostname)
+    let (gpu_count, total_vram_gb) = summarize_training_gpus(gpus.view_of())
     let hb_req = collective.core.TunnelHeartbeatRequest {
         hostname: cfg.hostname.clone(),
         backend_type: cfg.backend_type.clone(),
         models,
         gpus,
+        compute_runner_enabled: cfg.compute_runner_enabled,
+        active_compute_job_id: active_compute_job_id.clone(),
     }
     let base = http.ClientRequest.post("${cfg.hub_url}/tunnel/v1/heartbeat")
         .with_json(hb_req)
@@ -1416,20 +1542,20 @@ priv fn send_heartbeat(
         .Ok(r) => r,
         .Err(msg) => {
             std.sys.Stdio.eprintln("collective-agent: heartbeat aborted: $msg")
-            return false
+            return (false, gpu_count, total_vram_gb)
         },
     }
     match try http.Client.execute(req) {
         .Ok(resp) => {
             if resp.status >= 200u16 && resp.status < 300u16 {
-                return true
+                return (true, gpu_count, total_vram_gb)
             }
             std.sys.Stdio.eprintln("collective-agent: heartbeat rejected (HTTP ${resp.status})")
-            false
+            (false, gpu_count, total_vram_gb)
         },
         .Err(e) => {
             std.sys.Stdio.eprintln("collective-agent: heartbeat error: ${e.describe()}")
-            false
+            (false, gpu_count, total_vram_gb)
         },
     }
 }
@@ -1690,17 +1816,530 @@ pub fn execute_tunnel_job(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Opt-in Safe Non-Shell Compute Job Runner
+// ---------------------------------------------------------------------------
+
+/// Parses a structured progress line (`PROGRESS:<int>` or `COLLECTIVE_PROGRESS=<int>`,
+/// case-insensitive prefix). Clamps non-negative values to `0..=100` and returns `.None`
+/// for negative, non-numeric, or unrelated lines.
+pub fn parse_progress_marker(line: str) -> Option<i64> {
+    let t = line.trim()
+    if t.is_empty() { return .None }
+    let up = std.text.upper(t)
+    let rest = if up.starts_with("PROGRESS:") {
+        t[9u64..].trim()
+    } else if up.starts_with("COLLECTIVE_PROGRESS=") {
+        t[20u64..].trim()
+    } else {
+        return .None
+    }
+    if rest.is_empty() { return .None }
+    let v_opt: Option<i64> = try std.num.parse_i64(rest)
+    match v_opt {
+        .Some(v) => {
+            if v < 0 { return .None }
+            if v > 100 { .Some(100) } else { .Some(v) }
+        },
+        .None => .None,
+    }
+}
+
+/// Sanitizes a job ID into a safe single directory component containing only
+/// `[A-Za-z0-9_-]`, falling back to `"job"` when empty. Prevents path traversal.
+pub fn sanitize_job_dir_name(job_id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(job_id.len())
+    for i in 0u64..job_id.len() {
+        let b = job_id.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if ok {
+            out.push_byte(b)
+        }
+    }
+    if out.len() == 0u64 {
+        return "job"
+    }
+    out.to_str() ?? "job"
+}
+
+priv fn ensure_dir_exists(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    match try std.sys.Fs.create_dir(path) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.Exists {
+                return .Ok(())
+            }
+            if e.kind is std.sys.IoKind.NotFound {
+                return match try std.sys.Fs.make_dir_all(path) {
+                    .Ok(_) => .Ok(()),
+                    .Err(e2) => {
+                        if e2.kind is std.sys.IoKind.Exists {
+                            .Ok(())
+                        } else {
+                            .Err(e2.kind.message())
+                        }
+                    },
+                }
+            }
+            .Err(e.kind.message())
+        },
+    }
+}
+
+priv fn push_compute_progress(
+    cfg: AgentConfig,
+    job_id: str,
+    payload: collective.core.TunnelComputeProgressRequest,
+) -> Option<collective.core.TunnelComputeProgressResponse> needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let url = "${cfg.hub_url}/tunnel/v1/compute/jobs/${job_id}/progress"
+    let body_json = std.json.encode(payload)
+    let attempt: i64 = 0
+    while attempt < 2 {
+        let base = http.ClientRequest.post(url)
+            .with_json_body(body_json)
+            .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 10000, total_ms: 15000, idle_ms: 5000 })
+        let req = match attach_required_bearer(move base, cfg.token) {
+            .Ok(r) => r,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("collective-agent: compute progress aborted for $job_id: $msg")
+                return .None
+            },
+        }
+        match try http.Client.execute(req) {
+            .Ok(resp) => {
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    if (try std.json.decode_bytes<collective.core.TunnelComputeProgressResponse>(resp.body)) is .Ok(parsed) {
+                        return .Some(parsed)
+                    }
+                    return .Some(collective.core.TunnelComputeProgressResponse {})
+                }
+                if resp.status == 401u16 || resp.status == 403u16 || resp.status == 404u16 {
+                    std.sys.Stdio.eprintln("collective-agent: compute progress rejected for $job_id (HTTP ${resp.status})")
+                    return .None
+                }
+                if attempt == 0 {
+                    std.sys.Clock.sleep(std.time.millis(150))
+                } else {
+                    std.sys.Stdio.eprintln("collective-agent: compute progress failed for $job_id (HTTP ${resp.status})")
+                }
+            },
+            .Err(e) => {
+                if attempt == 0 {
+                    std.sys.Clock.sleep(std.time.millis(150))
+                } else {
+                    std.sys.Stdio.eprintln("collective-agent: compute progress error for $job_id: ${e.describe()}")
+                }
+            },
+        }
+        attempt += 1
+    }
+    .None
+}
+
+priv fn poll_compute_claim(
+    cfg: AgentConfig,
+    gpu_count: i64,
+    total_vram_gb: i64,
+) -> Option<collective.core.TrainingJob> needs { http.Client, std.sys.Stdio } {
+    let claim_req = collective.core.TunnelComputeClaimRequest {
+        gpu_count,
+        total_vram_gb,
+        supported_types: cfg.compute_types.clone(),
+    }
+    let base = http.ClientRequest.post("${cfg.hub_url}/tunnel/v1/compute/claim")
+        .with_json(claim_req)
+        .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 10000, total_ms: 15000, idle_ms: 5000 })
+    let req = match attach_required_bearer(move base, cfg.token) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("collective-agent: compute claim aborted: $msg")
+            return .None
+        },
+    }
+    match try http.Client.execute(req) {
+        .Ok(resp) => {
+            if resp.status == 200u16 {
+                if (try std.json.decode_bytes<collective.core.TrainingJob>(resp.body)) is .Ok(job) {
+                    return .Some(job)
+                }
+            }
+            .None
+        },
+        .Err(_) => .None,
+    }
+}
+
+priv fn exit_to_code_and_err(exit: std.sys.Exit) -> (i64, str) {
+    match exit {
+        .Code { code } => {
+            let c = code.to_i64()
+            if c == 0 {
+                (0, "")
+            } else {
+                (c, "compute runner exited with status $c")
+            }
+        },
+        .Signal { number } => {
+            let sig = number.to_i64()
+            (128 + sig, "compute runner terminated by signal $sig")
+        },
+        .Unknown => (1, "compute runner exited with unknown status"),
+    }
+}
+
+priv fn is_compute_override_key(key: str) -> bool {
+    key == "COLLECTIVE_JOB_ID"
+        || key == "COLLECTIVE_JOB_NAME"
+        || key == "COLLECTIVE_JOB_TYPE"
+        || key == "COLLECTIVE_BASE_MODEL"
+        || key == "COLLECTIVE_DATASET_URI"
+        || key == "COLLECTIVE_CONFIG_JSON"
+        || key == "COLLECTIVE_CONFIG_PATH"
+        || key == "COLLECTIVE_JOB_MANIFEST"
+        || key == "COLLECTIVE_JOB_WORKDIR"
+        || key == "COLLECTIVE_MIN_GPUS"
+        || key == "COLLECTIVE_MIN_VRAM_GB"
+}
+
+priv fn consume_compute_output(
+    chunk: [u8],
+    mut line_carry: std.bytes.Bytes,
+    mut log_delta: std.bytes.Bytes,
+    mut progress_pct: i64,
+    mut progress_changed: bool,
+    is_final: bool,
+) {
+    if !chunk.is_empty() {
+        let max_delta: u64 = 65536u64
+        if log_delta.len() < max_delta {
+            let space = max_delta - log_delta.len()
+            let take = if chunk.len() <= space { chunk.len() } else { space }
+            log_delta.push_bytes(chunk[0..take])
+        }
+
+        let start: u64 = 0u64
+        for i in 0u64..chunk.len() {
+            if chunk[i] == 10u8 {
+                if i > start {
+                    line_carry.push_bytes(chunk[start..i])
+                }
+                if line_carry.len() > 0u64 {
+                    let line = std.text.from_utf8_lossy(line_carry.view_of())
+                    line_carry.clear()
+                    if parse_progress_marker(line) is .Some(p) {
+                        if p != progress_pct {
+                            progress_pct = p
+                            progress_changed = true
+                        }
+                    }
+                }
+                start = i + 1u64
+            }
+        }
+        if start < chunk.len() {
+            let rem = chunk.len() - start
+            if line_carry.len() + rem > 65536u64 {
+                line_carry.clear()
+            } else {
+                line_carry.push_bytes(chunk[start..chunk.len()])
+            }
+        }
+    }
+    if is_final && line_carry.len() > 0u64 {
+        let line = std.text.from_utf8_lossy(line_carry.view_of())
+        line_carry.clear()
+        if parse_progress_marker(line) is .Some(p) {
+            if p != progress_pct {
+                progress_pct = p
+                progress_changed = true
+            }
+        }
+    }
+}
+
+/// Executes a claimed `TrainingJob` directly via `std.sys.spawn_io` (no shell),
+/// streaming stdout/stderr logs and `PROGRESS:` markers back to the hub, maintaining
+/// active-job heartbeats, and honoring operator cancellation and timeouts.
+pub fn execute_compute_job(
+    cfg: AgentConfig,
+    mut routes: Map<str, BackendTarget>,
+    job: collective.core.TrainingJob,
+) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let job_id = job.id.clone()
+    let workdir_root = normalize_compute_workdir(cfg.compute_workdir)
+    let safe_id = sanitize_job_dir_name(job_id)
+    let job_dir = "${workdir_root}/${safe_id}"
+
+    if ensure_dir_exists(workdir_root) is .Err(msg) {
+        let _ = push_compute_progress(cfg, job_id, collective.core.TunnelComputeProgressRequest {
+            status: "failed",
+            progress_pct: -1,
+            logs_append: "",
+            exit_code: 1,
+            error_message: "failed to create compute workdir: $msg",
+        })
+        return
+    }
+    if ensure_dir_exists(job_dir) is .Err(msg) {
+        let _ = push_compute_progress(cfg, job_id, collective.core.TunnelComputeProgressRequest {
+            status: "failed",
+            progress_pct: -1,
+            logs_append: "",
+            exit_code: 1,
+            error_message: "failed to create job dir: $msg",
+        })
+        return
+    }
+
+    let manifest_path = "${job_dir}/job.json"
+    let config_path = "${job_dir}/config.json"
+    let manifest_json = std.json.encode(job)
+    if (try std.sys.write_text(manifest_path, manifest_json)) is .Err(e) {
+        let _ = push_compute_progress(cfg, job_id, collective.core.TunnelComputeProgressRequest {
+            status: "failed",
+            progress_pct: -1,
+            logs_append: "",
+            exit_code: 1,
+            error_message: "failed to write job.json: ${e.kind.message()}",
+        })
+        return
+    }
+    if (try std.sys.write_text(config_path, job.config_json)) is .Err(e) {
+        let _ = push_compute_progress(cfg, job_id, collective.core.TunnelComputeProgressRequest {
+            status: "failed",
+            progress_pct: -1,
+            logs_append: "",
+            exit_code: 1,
+            error_message: "failed to write config.json: ${e.kind.message()}",
+        })
+        return
+    }
+
+    let env_entries = std.sys.Env.vars_bytes()
+    let child_env: Vec<str> = []
+    for i in 0u64..env_entries.len() {
+        let k = std.text.from_utf8_lossy(env_entries[i].key.view_of())
+        if !is_compute_override_key(k) {
+            let v = std.text.from_utf8_lossy(env_entries[i].value.view_of())
+            child_env.push("${k}=${v}")
+        }
+    }
+    child_env.push("COLLECTIVE_JOB_ID=${job.id}")
+    child_env.push("COLLECTIVE_JOB_NAME=${job.name}")
+    child_env.push("COLLECTIVE_JOB_TYPE=${job.job_type}")
+    child_env.push("COLLECTIVE_BASE_MODEL=${job.base_model}")
+    child_env.push("COLLECTIVE_DATASET_URI=${job.dataset_uri}")
+    child_env.push("COLLECTIVE_CONFIG_JSON=${job.config_json}")
+    child_env.push("COLLECTIVE_CONFIG_PATH=${config_path}")
+    child_env.push("COLLECTIVE_JOB_MANIFEST=${manifest_path}")
+    child_env.push("COLLECTIVE_JOB_WORKDIR=${job_dir}")
+    child_env.push("COLLECTIVE_MIN_GPUS=${job.min_gpus}")
+    child_env.push("COLLECTIVE_MIN_VRAM_GB=${job.min_vram_gb}")
+
+    let cmd = std.sys.Command {
+        program: cfg.compute_cmd.clone(),
+        args: [job.id.clone(), job.job_type.clone()],
+        cwd: job_dir.clone(),
+        env: .Some(child_env),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0u64,
+    }
+
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
+        .Ok(c) => c,
+        .Err(e) => {
+            let _ = push_compute_progress(cfg, job_id, collective.core.TunnelComputeProgressRequest {
+                status: "failed",
+                progress_pct: -1,
+                logs_append: "",
+                exit_code: 127,
+                error_message: "failed to spawn compute runner (${cfg.compute_cmd}): ${e.kind.message()}",
+            })
+            return
+        },
+    }
+    child.close_stdin()
+
+    let started_at = collective.core.now_epoch_s()
+    let last_progress_push_at = started_at
+    let next_hb_at = started_at + cfg.heartbeat_every_s
+    let progress_pct: i64 = -1
+    let progress_changed = false
+    let stdout_carry = std.bytes.Bytes.with_capacity(256u64)
+    let stderr_carry = std.bytes.Bytes.with_capacity(256u64)
+    let log_delta = std.bytes.Bytes.with_capacity(4096u64)
+    let out_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let err_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let empty_slice: Vec<u8> = []
+    let slice_ns: u64 = 100_000_000u64
+
+    loop {
+        out_buf.clear()
+        let out_n: u64 = match try child.read_stdout_within(mut out_buf, slice_ns) {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+        if out_buf.len() > 0u64 {
+            consume_compute_output(out_buf.view_of(), mut stdout_carry, mut log_delta, mut progress_pct, mut progress_changed, false)
+        }
+
+        err_buf.clear()
+        let err_n: u64 = match try child.read_stderr_within(mut err_buf, slice_ns) {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+        if err_buf.len() > 0u64 {
+            consume_compute_output(err_buf.view_of(), mut stderr_carry, mut log_delta, mut progress_pct, mut progress_changed, false)
+        }
+
+        let exited: Option<std.sys.Exit> = match try child.try_wait() {
+            .Ok(opt) => opt,
+            .Err(_) => .None,
+        }
+        if exited is .Some(exit) {
+            let drain_iter: i64 = 0
+            while drain_iter < 64 {
+                out_buf.clear()
+                err_buf.clear()
+                let dn1: u64 = match try child.read_stdout_within(mut out_buf, 20_000_000u64) {
+                    .Ok(n) => n,
+                    .Err(_) => 0u64,
+                }
+                if out_buf.len() > 0u64 {
+                    consume_compute_output(out_buf.view_of(), mut stdout_carry, mut log_delta, mut progress_pct, mut progress_changed, false)
+                }
+                let dn2: u64 = match try child.read_stderr_within(mut err_buf, 20_000_000u64) {
+                    .Ok(n) => n,
+                    .Err(_) => 0u64,
+                }
+                if err_buf.len() > 0u64 {
+                    consume_compute_output(err_buf.view_of(), mut stderr_carry, mut log_delta, mut progress_pct, mut progress_changed, false)
+                }
+                if dn1 == 0u64 && dn2 == 0u64 { break }
+                drain_iter += 1
+            }
+            consume_compute_output(empty_slice.view_of(), mut stdout_carry, mut log_delta, mut progress_pct, mut progress_changed, true)
+            consume_compute_output(empty_slice.view_of(), mut stderr_carry, mut log_delta, mut progress_pct, mut progress_changed, true)
+
+            let (exit_code, err_msg) = exit_to_code_and_err(exit)
+            let final_logs = if log_delta.len() > 0u64 {
+                std.text.from_utf8_lossy(log_delta.view_of())
+            } else {
+                ""
+            }
+            if exit_code == 0 {
+                let _ = push_compute_progress(cfg, job_id, collective.core.TunnelComputeProgressRequest {
+                    status: "completed",
+                    progress_pct: 100,
+                    logs_append: final_logs,
+                    exit_code: 0,
+                    error_message: "",
+                })
+            } else {
+                let _ = push_compute_progress(cfg, job_id, collective.core.TunnelComputeProgressRequest {
+                    status: "failed",
+                    progress_pct,
+                    logs_append: final_logs,
+                    exit_code,
+                    error_message: err_msg,
+                })
+            }
+            match try child.close_exit() {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            return
+        }
+
+        let now_s = collective.core.now_epoch_s()
+        if now_s - started_at > cfg.compute_timeout_s {
+            child.abort()
+            consume_compute_output(empty_slice.view_of(), mut stdout_carry, mut log_delta, mut progress_pct, mut progress_changed, true)
+            consume_compute_output(empty_slice.view_of(), mut stderr_carry, mut log_delta, mut progress_pct, mut progress_changed, true)
+            let final_logs = if log_delta.len() > 0u64 {
+                std.text.from_utf8_lossy(log_delta.view_of())
+            } else {
+                ""
+            }
+            let _ = push_compute_progress(cfg, job_id, collective.core.TunnelComputeProgressRequest {
+                status: "failed",
+                progress_pct,
+                logs_append: final_logs,
+                exit_code: 124,
+                error_message: "compute job timed out",
+            })
+            return
+        }
+
+        if (now_s - last_progress_push_at) >= 2 || progress_changed || log_delta.len() >= 2048u64 {
+            let logs_str = if log_delta.len() > 0u64 {
+                std.text.from_utf8_lossy(log_delta.view_of())
+            } else {
+                ""
+            }
+            log_delta.clear()
+            progress_changed = false
+            last_progress_push_at = now_s
+            if push_compute_progress(cfg, job_id, collective.core.TunnelComputeProgressRequest {
+                status: "running",
+                progress_pct,
+                logs_append: logs_str,
+                exit_code: 0,
+                error_message: "",
+            }) is .Some(resp) {
+                if resp.should_cancel {
+                    child.abort()
+                    let _ = push_compute_progress(cfg, job_id, collective.core.TunnelComputeProgressRequest {
+                        status: "cancelled",
+                        progress_pct,
+                        logs_append: "",
+                        exit_code: 0,
+                        error_message: "cancelled by operator",
+                    })
+                    return
+                }
+            }
+        }
+
+        if now_s >= next_hb_at {
+            let _ = send_heartbeat(cfg, mut routes, job_id)
+            next_hb_at = now_s + cfg.heartbeat_every_s
+        }
+
+        if out_n == 0u64 && err_n == 0u64 {
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+}
+
 priv fn run_agent() -> u8 needs { std.sys.Host, http.Client } {
     let args = std.os.args()
     let env_hub = std.sys.Env.var("COLLECTIVE_HUB") ?? ""
     let env_tok = std.sys.Env.var("COLLECTIVE_AGENT_TOKEN") ?? ""
     let env_backend = std.sys.Env.var("COLLECTIVE_BACKEND") ?? ""
     let env_backend_key = std.sys.Env.var("COLLECTIVE_BACKEND_KEY") ?? ""
+    let compute_env = ComputeEnvDefaults {
+        enabled: std.sys.Env.var("COLLECTIVE_COMPUTE_RUNNER") ?? "",
+        cmd: std.sys.Env.var("COLLECTIVE_COMPUTE_CMD") ?? "",
+        workdir: std.sys.Env.var("COLLECTIVE_COMPUTE_WORKDIR") ?? "",
+        timeout_s: std.sys.Env.var("COLLECTIVE_COMPUTE_TIMEOUT_S") ?? "",
+        types: std.sys.Env.var("COLLECTIVE_COMPUTE_TYPES") ?? "",
+    }
     let os_host = detect_os_hostname()
-    let cfg = parse_agent_args(args.view_of(), env_hub, env_tok, env_backend, env_backend_key, os_host)
+    let cfg = parse_agent_args(args.view_of(), env_hub, env_tok, env_backend, env_backend_key, os_host, compute_env)
 
     if cfg.hub_url.is_empty() || cfg.token.is_empty() {
-        std.sys.Stdio.eprintln("Usage: collective-agent --hub <URL> --token <agt-col-...> [--backend [type=]URL ...] [--backend-key <KEY>] [--type openai|ollama|vllm|llamacpp] [--hostname <NAME>]")
+        std.sys.Stdio.eprintln("Usage: collective-agent --hub <URL> --token <agt-col-...> [--backend [type=]URL ...] [--backend-key <KEY>] [--type openai|ollama|vllm|llamacpp] [--hostname <NAME>] [--enable-compute-runner --compute-cmd <PATH> [--compute-workdir <DIR>] [--compute-timeout-s <SECS>] [--compute-types <CSV>]]")
+        return 2u8
+    }
+
+    if cfg.compute_runner_enabled && cfg.compute_cmd.trim().is_empty() {
+        std.sys.Stdio.eprintln("collective-agent: --enable-compute-runner requires --compute-cmd <PATH> (or COLLECTIVE_COMPUTE_CMD)")
         return 2u8
     }
 
@@ -1727,11 +2366,26 @@ priv fn run_agent() -> u8 needs { std.sys.Host, http.Client } {
         let auth_tag = if be.api_key.is_empty() { "" } else { " [auth]" }
         let _ = try std.sys.Stdio.write_out("  BACKEND : ${be.url} (${be.backend_type})$auth_tag\n")
     }
+    if cfg.compute_runner_enabled {
+        let types_label = if cfg.compute_types.is_empty() { "all" } else { join_str_csv(cfg.compute_types.view_of()) }
+        match try std.sys.Stdio.write_out("  COMPUTE : enabled [cmd=${cfg.compute_cmd}, types=$types_label]\n") {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    } else {
+        match try std.sys.Stdio.write_out("  COMPUTE : disabled\n") {
+            .Ok(_) => {},
+            .Err(_) => {},
+        }
+    }
     let _ = try std.sys.Stdio.write_out("============================================================\n")
 
     let routes: Map<str, BackendTarget> = Map.new()
     let next_hb_at: i64 = 0
     let hb_backoff_s: i64 = 5
+    let last_gpu_count: i64 = 0
+    let last_total_vram_gb: i64 = 0
+    let next_claim_at: i64 = 0
     let poll_err_streak: i64 = 0
     let last_poll_log_s: i64 = 0
 
@@ -1739,7 +2393,10 @@ priv fn run_agent() -> u8 needs { std.sys.Host, http.Client } {
         if !running { break }
         let now_s = collective.core.now_epoch_s()
         if now_s >= next_hb_at {
-            if send_heartbeat(cfg, mut routes) {
+            let (hb_ok, gc, vg) = send_heartbeat(cfg, mut routes, "")
+            last_gpu_count = gc
+            last_total_vram_gb = vg
+            if hb_ok {
                 hb_backoff_s = next_heartbeat_backoff_s(hb_backoff_s, true)
                 next_hb_at = now_s + cfg.heartbeat_every_s
             } else {
@@ -1770,6 +2427,25 @@ priv fn run_agent() -> u8 needs { std.sys.Host, http.Client } {
                     }
                 } else if resp.status == 204u16 {
                     poll_err_streak = 0
+                    if cfg.compute_runner_enabled && !cfg.compute_cmd.is_empty() && now_s >= next_claim_at {
+                        next_claim_at = now_s + 3
+                        if poll_compute_claim(cfg, last_gpu_count, last_total_vram_gb) is .Some(cjob) {
+                            execute_compute_job(cfg, mut routes, cjob)
+                            let after_s = collective.core.now_epoch_s()
+                            let (post_ok, pgc, pvg) = send_heartbeat(cfg, mut routes, "")
+                            last_gpu_count = pgc
+                            last_total_vram_gb = pvg
+                            if post_ok {
+                                hb_backoff_s = next_heartbeat_backoff_s(hb_backoff_s, true)
+                                next_hb_at = after_s + cfg.heartbeat_every_s
+                            } else {
+                                next_hb_at = after_s + hb_backoff_s
+                                hb_backoff_s = next_heartbeat_backoff_s(hb_backoff_s, false)
+                            }
+                            next_claim_at = after_s + 3
+                            continue(true)
+                        }
+                    }
                 } else if resp.status == 401u16 || resp.status == 403u16 {
                     poll_err_streak += 1
                     if poll_err_streak == 1 || (now_s - last_poll_log_s) >= 30 {

@@ -117,6 +117,10 @@ pub fn run_maintenance_tick(state: Shared<Mutex<RuntimeState>>, force: bool = fa
         }
         st.last_reap_ms = wall_ms
         let _ = try collective.core.reap_stale_tunnel_nodes(mut st.db, wall_s, st.stale_node_seconds)
+        match (try collective.core.reap_stale_compute_jobs(mut st.db, wall_s, 180)) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
         let max_idle_ms = if st.upstream_timeout_ms > 0 { st.upstream_timeout_ms + 10_000 } else { 130_000 }
         st.broker.reap_stale(wall_ms, max_idle_ms)
         let _ = try collective.core.prune_expired_sessions(mut st.db, wall_s)
@@ -208,6 +212,8 @@ priv const R_OAI_EMBEDDINGS: u32 = 83u32
 priv const R_TUNNEL_HEARTBEAT: u32 = 90u32
 priv const R_TUNNEL_NEXT: u32 = 91u32
 priv const R_TUNNEL_CHUNK: u32 = 92u32
+priv const R_TUNNEL_COMPUTE_CLAIM: u32 = 93u32
+priv const R_TUNNEL_COMPUTE_PROGRESS: u32 = 94u32
 
 priv const R_UI_INDEX: u32 = 100u32
 priv const R_UI_ASSET: u32 = 101u32
@@ -1696,6 +1702,8 @@ priv fn register_collective_routes(mut b: http.RouterBuilder) needs { http.Worke
     b.add(.Post, "/tunnel/v1/heartbeat", R_TUNNEL_HEARTBEAT)?
     b.add(.Get, "/tunnel/v1/next", R_TUNNEL_NEXT)?
     b.add(.Post, "/tunnel/v1/jobs/{job_id}/chunk", R_TUNNEL_CHUNK)?
+    b.add(.Post, "/tunnel/v1/compute/claim", R_TUNNEL_COMPUTE_CLAIM)?
+    b.add(.Post, "/tunnel/v1/compute/jobs/{job_id}/progress", R_TUNNEL_COMPUTE_PROGRESS)?
 
     b.add(.Get, "/", R_UI_INDEX)?
     b.add(.Get, "/assets/{file}", R_UI_ASSET)?
@@ -3156,17 +3164,16 @@ priv fn collective_handle(
             let now = collective.core.now_epoch_s()
             let res: Result<(), collective.core.StoreError> = try {
                 Shared.with_mutex(state) { mut st =>
-                    let all_jobs = collective.core.list_training_jobs(mut st.db)?
-                    let matched: Option<collective.core.TrainingJob> = .None
-                    for i in 0u64..all_jobs.len() {
-                        if all_jobs[i].id == jid {
-                            matched = .Some(all_jobs[i].clone())
-                            break
-                        }
-                    }
-                    let job = matched ?? fail collective.core.StoreError.NotFound { entity: "training_job" }
+                    let job = collective.core.get_training_job(mut st.db, jid)?
+                        ?? fail collective.core.StoreError.NotFound { entity: "training_job" }
                     if job.submitted_by != user.id && user.role != "admin" {
                         fail collective.core.StoreError.Forbidden { detail: "only the job submitter or an admin can update this job" }
+                    }
+                    if next_status == "queued"
+                        && job.status != "failed"
+                        && job.status != "cancelled"
+                        && job.status != "queued" {
+                        fail collective.core.StoreError.BadInput { detail: "only failed, cancelled, or queued jobs can be reset to queued" }
                     }
                     collective.core.update_training_job_status(mut st.db, jid, next_status, now)?
                     write_audit(mut st.db, user.id, "job.update", jid, "{\"status\":${std.json.encode(next_status)}}", now)
@@ -3411,6 +3418,40 @@ priv fn collective_handle(
                     collective.core.touch_node_heartbeat(mut st.db, node.id, "online", body.backend_type, now)?
                     collective.core.sync_discovered_node_models(mut st.db, node.id, body.models.view_of(), node.max_concurrency, true)?
                     collective.core.replace_node_gpus(mut st.db, node.id, body.gpus.view_of(), now)?
+
+                    let reported_job_id = body.active_compute_job_id.trim()
+                    let cur_active = match collective.core.get_node(mut st.db, node.id)? {
+                        .Some(cur_n) => cur_n.active_compute_job_id.trim(),
+                        .None => node.active_compute_job_id.trim(),
+                    }
+                    let synced_job_id: str = if !reported_job_id.is_empty() {
+                        match collective.core.get_training_job(mut st.db, reported_job_id)? {
+                            .Some(j) => {
+                                let is_assigned = for i in 0u64..j.assigned_nodes.len() {
+                                    if j.assigned_nodes[i] == node.id {
+                                        break true
+                                    }
+                                } else {
+                                    false
+                                }
+                                if j.status == "running" && is_assigned {
+                                    reported_job_id
+                                } else {
+                                    ""
+                                }
+                            },
+                            .None => "",
+                        }
+                    } else if !cur_active.is_empty() {
+                        match collective.core.get_training_job(mut st.db, cur_active)? {
+                            .Some(j) => if j.status == "running" { cur_active } else { "" },
+                            .None => "",
+                        }
+                    } else {
+                        ""
+                    }
+                    collective.core.update_node_compute_state(mut st.db, node.id, body.compute_runner_enabled, synced_job_id)?
+
                     collective.core.TunnelHeartbeatResponse {
                         node_id: node.id,
                         node_name: node.name,
@@ -3420,6 +3461,97 @@ priv fn collective_handle(
             }
             match res {
                 .Ok(hb) => .Reply(http.Response.json(200, hb)),
+                .Err(e) => .Reply(store_err_response(e)),
+            }
+        },
+
+        R_TUNNEL_COMPUTE_CLAIM => {
+            let node = match auth_tunnel_node(state, req) {
+                .Ok(n) => n,
+                .Err(r) => return .Reply(r),
+            }
+            let body = match decode_body<collective.core.TunnelComputeClaimRequest>(req) {
+                .Ok(v) => v,
+                .Err(r) => return .Reply(r),
+            }
+            let now = collective.core.now_epoch_s()
+            let res: Result<Option<collective.core.TrainingJob>, collective.core.StoreError> = try {
+                Shared.with_mutex(state) { mut st =>
+                    if st.slots.node_active(node.id) > 0 {
+                        .None
+                    } else {
+                        let claimed = collective.core.claim_next_training_job(mut st.db, node, body, now)?
+                        if claimed is .Some(job) {
+                            write_audit(
+                                mut st.db,
+                                node.owner_user_id,
+                                "job.claim",
+                                job.id,
+                                "{\"node_id\":${std.json.encode(node.id)},\"node_name\":${std.json.encode(node.name)}}",
+                                now,
+                            )
+                        }
+                        claimed
+                    }
+                }
+            }
+            match res {
+                .Ok(.Some(job)) => .Reply(http.Response.json(200, job)),
+                .Ok(.None) => .Reply(http.Response.no_content()),
+                .Err(e) => .Reply(store_err_response(e)),
+            }
+        },
+
+        R_TUNNEL_COMPUTE_PROGRESS => {
+            let node = match auth_tunnel_node(state, req) {
+                .Ok(n) => n,
+                .Err(r) => return .Reply(r),
+            }
+            let job_id = req.param(0) ?? return .Reply(http.Response.error_json(400, "bad_input", "missing job_id"))
+            let body = match decode_body<collective.core.TunnelComputeProgressRequest>(req) {
+                .Ok(v) => v,
+                .Err(r) => return .Reply(r),
+            }
+            let req_status = body.status.trim()
+            let exit_code = body.exit_code
+            let err_msg = body.error_message.clone()
+            let now = collective.core.now_epoch_s()
+            let res: Result<collective.core.TunnelComputeProgressResponse, collective.core.StoreError> = try {
+                Shared.with_mutex(state) { mut st =>
+                    let prog = collective.core.report_training_job_progress(mut st.db, job_id, node.id, body, now)?
+                    if req_status == "completed" {
+                        write_audit(
+                            mut st.db,
+                            node.owner_user_id,
+                            "job.complete",
+                            job_id,
+                            "{\"node_id\":${std.json.encode(node.id)},\"node_name\":${std.json.encode(node.name)},\"exit_code\":$exit_code}",
+                            now,
+                        )
+                    } else if req_status == "failed" {
+                        write_audit(
+                            mut st.db,
+                            node.owner_user_id,
+                            "job.fail",
+                            job_id,
+                            "{\"node_id\":${std.json.encode(node.id)},\"node_name\":${std.json.encode(node.name)},\"exit_code\":$exit_code,\"error_message\":${std.json.encode(err_msg)}}",
+                            now,
+                        )
+                    } else if req_status == "cancelled" {
+                        write_audit(
+                            mut st.db,
+                            node.owner_user_id,
+                            "job.cancel",
+                            job_id,
+                            "{\"node_id\":${std.json.encode(node.id)},\"node_name\":${std.json.encode(node.name)}}",
+                            now,
+                        )
+                    }
+                    prog
+                }
+            }
+            match res {
+                .Ok(prog) => .Reply(http.Response.json(200, prog)),
                 .Err(e) => .Reply(store_err_response(e)),
             }
         },

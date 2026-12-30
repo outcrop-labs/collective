@@ -9,7 +9,7 @@ test "ui renders headerless toolbars, standard vs advanced disclosure, modals, a
     let _ = apply_response(mut s, UiApiResponse {
         tag: "instance",
         status: 200,
-        body: r#"{"instance_id":"i1","name":"Outcrop <West>","slug":"outcrop-west","public_url":"http://localhost:8787","ed25519_pub_hex":"deadbeef","org":"Outcrop Labs","version":"0.3.0-alpha","setup_required":true}"#,
+        body: r#"{"instance_id":"i1","name":"Outcrop <West>","slug":"outcrop-west","public_url":"http://localhost:8787","ed25519_pub_hex":"deadbeef","org":"Outcrop Labs","version":"0.3.0","setup_required":true}"#,
     })
     let auth_html = render_app(s)
     assert auth_html.contains("Initialize node")
@@ -244,7 +244,7 @@ test "settings show one personal section at a time even for administrators" {
             assert html.contains("Shift+A")
         } else {
             assert html.contains("About Collective")
-            assert html.contains("v0.3.0-alpha")
+            assert html.contains("v0.3.0")
             assert html.contains("class=\"about-credit muted\"")
             assert html.contains("MIT + NO CLAUDE (MITNC-1.0)")
             assert html.contains("SEIZE THE MEANS OF COMPUTE")
@@ -743,6 +743,94 @@ test "Compute lists pools and includes the requested pool in training jobs" {
     fields.insert("pool_id", "pool-1")
     let create = apply_event(mut s, UiEvent { kind: "submit", name: "create_job", fields })
     assert create[0].body.contains("\"pool_id\":\"pool-1\"")
+}
+
+test "Runner nodes show Compute capability and drain status in the list and inspector" {
+    let s = UiState.new()
+    s.me = .Some(User { role: "admin" })
+    s.tab = "nodes"
+    let _ = apply_response(mut s, UiApiResponse {
+        tag: "nodes", status: 200,
+        body: r#"[{"id":"n1","name":"Birch","status":"online","connection_mode":"tunnel","compute_runner_enabled":true,"active_compute_job_id":"job1"}]"#,
+    })
+    let table = render_app(s)
+    assert table.contains("Tunnel</span><span class=\"pill\">Compute</span>")
+    assert table.contains("led-warn\" aria-hidden=\"true\"></span>Draining (Compute)")
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "select_node", arg: "n1" })
+    let drawer = render_app(s)
+    assert drawer.contains("Status</span><span class=\"status-pill\"><span class=\"led led-warn\" aria-hidden=\"true\"></span>Draining (Compute)")
+    assert drawer.contains("tunnel &middot; openai</span><span class=\"pill\">Compute</span>")
+    assert !drawer.contains("Telemetry") && !drawer.contains("telemetry")
+    s.nodes = [Node { id: "n1", status: "online" }]
+    let idle = render_app(s)
+    assert !idle.contains("Draining (Compute)") && !idle.contains(">Compute</span>")
+}
+
+test "Job queue shows workers, progress, failures and permission-aware actions" {
+    let s = UiState.new()
+    s.me = .Some(User { role: "member" })
+    s.tab = "compute"
+    let _ = apply_response(mut s, UiApiResponse {
+        tag: "jobs", status: 200,
+        body: r#"[{"id":"run","name":"Adapter","job_type":"lora","base_model":"team/model","status":"running","progress_pct":62,"assigned_nodes":["hidden-id"],"assigned_node_names":["Birch","Aspen <2>"]},{"id":"done","status":"completed","progress_pct":100,"assigned_nodes":["node-3"]},{"id":"err","status":"failed","exit_code":137,"error_message":"Out of memory"},{"id":"stop","status":"cancelled"},{"id":"wait","status":"queued"}]"#,
+    })
+    let html = render_app(s)
+    assert html.contains("Adapter") && html.contains("lora") && html.contains("team/model")
+    assert html.contains("Birch") && html.contains("Aspen &lt;2&gt;") && !html.contains("hidden-id")
+    assert html.contains("node-3") && html.contains("Unassigned")
+    assert html.contains("bar-fill warn\" style=\"width:62%\"") && html.contains(">62%</span>")
+    assert html.contains("bar-fill ok\" style=\"width:100%\"")
+    assert html.contains("Exit code 137") && html.contains("Out of memory")
+    assert html.contains("data-action=\"select_job\" data-arg=\"done\"")
+    assert html.contains("data-action=\"cancel_job\" data-arg=\"run\"") && html.contains("data-action=\"cancel_job\" data-arg=\"wait\"")
+    assert html.contains("data-action=\"retry_job\" data-arg=\"err\"") && html.contains("data-action=\"retry_job\" data-arg=\"stop\"")
+    assert !html.contains("data-action=\"retry_job\" data-arg=\"done\"")
+    assert !html.contains("Telemetry") && !html.contains("telemetry") && !html.contains("Outcrop Labs")
+    s.me = .Some(User { role: "guest" })
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "select_job", arg: "wait" })
+    let guest = render_app(s)
+    assert guest.contains("No runner output yet") && guest.contains("data-action=\"select_job\"")
+    assert !guest.contains("data-action=\"cancel_job\"") && !guest.contains("data-action=\"retry_job\"")
+}
+
+test "Job log drawer escapes runner text, follows refreshed jobs and closes on navigation" {
+    let s = UiState.new()
+    s.me = .Some(User { role: "admin" })
+    s.tab = "compute"
+    s.jobs = [TrainingJob {
+        id: "job/1", name: "Run <1>", status: "failed", progress_pct: 34, exit_code: 1,
+        logs_tail: "line 1\n</pre><script>\"&\"</script>", error_message: "Missing <file>",
+    }]
+    assert !render_app(s).contains("line 1")
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "select_job", arg: "job/1" })
+    assert s.selected_job_id == "job/1"
+    let html = render_app(s)
+    assert html.contains("data-drawer=\"job:job/1\"") && html.contains("class=\"shell\" inert")
+    assert html.contains("class=\"drawer-title\">Run &lt;1&gt;") && html.contains("class=\"log-viewer\"")
+    assert html.contains("line 1\n&lt;/pre&gt;&lt;script&gt;&quot;&amp;&quot;&lt;/script&gt;</pre>")
+    assert !html.contains("<script>") && !html.contains("<file>")
+    assert html.contains("class=\"job-error\">Missing &lt;file&gt;") && html.contains(">34%</span>")
+    assert html.contains("data-action=\"copy\" data-arg=\"line 1\n&lt;/pre&gt;") && html.contains("Copy logs")
+    assert html.contains("data-action=\"refresh\"") && html.contains("data-action=\"close_drawer\"")
+    assert !html.contains("Telemetry") && !html.contains("telemetry")
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "close_drawer" })
+    assert s.selected_job_id.is_empty() && !render_app(s).contains("log-viewer")
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "select_job", arg: "job/1" })
+    let _ = apply_response(mut s, UiApiResponse { tag: "jobs", status: 200, body: "[]" })
+    let stale = render_app(s)
+    assert !stale.contains("class=\"shell\" inert") && !stale.contains("log-viewer")
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "nav", arg: "nodes" })
+    assert s.selected_job_id.is_empty()
+}
+
+test "Job retry requeues through the encoded status endpoint" {
+    let s = UiState.new()
+    s.me = .Some(User { role: "admin" })
+    let retry = apply_event(mut s, UiEvent { kind: "action", name: "retry_job", arg: "job/1" })
+    assert retry.len() == 1 && retry[0].tag == "mut_ok" && retry[0].method == "PATCH"
+    assert retry[0].url == "/api/v1/compute/jobs/job%2F1" && retry[0].body == "{\"status\":\"queued\"}"
+    let cancel = apply_event(mut s, UiEvent { kind: "action", name: "cancel_job", arg: "job/1" })
+    assert cancel[0].body == "{\"status\":\"cancelled\"}"
 }
 
 test "Node inspector edits direct nodes and model capabilities with encoded URLs" {

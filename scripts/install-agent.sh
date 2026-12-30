@@ -13,12 +13,17 @@ Required:
   --token <TOKEN>       Node enrollment token (must begin with agt-col-)
 
 Options:
-  --backend <URL>       Local inference backend URL (repeatable; default: http://127.0.0.1:11434)
-  --backend-key <KEY>   Bearer API key for authenticated local backends
-  --type <TYPE>         Backend type hint (openai, ollama, vllm, llamacpp)
-  --hostname <NAME>     Node hostname reported to hub (default: system hostname)
-  --bin <PATH_OR_URL>   Path to local collective-agent binary or http(s):// download URL
-  -h, --help            Show this help message
+  --backend <URL>           Local inference backend URL (repeatable; default: http://127.0.0.1:11434)
+  --backend-key <KEY>       Bearer API key for authenticated local backends
+  --type <TYPE>             Backend type hint (openai, ollama, vllm, llamacpp)
+  --hostname <NAME>         Node hostname reported to hub (default: system hostname)
+  --bin <PATH_OR_URL>       Path to local collective-agent binary or http(s):// download URL
+  --enable-compute-runner   Opt in to executing queued compute/training jobs on this rig (default: disabled)
+  --compute-cmd <PATH>      Path to local compute runner executable (required with --enable-compute-runner)
+  --compute-workdir <DIR>   Base working directory for compute job workspaces (optional)
+  --compute-timeout-s <SEC> Maximum runtime per compute job in seconds (positive integer, optional)
+  --compute-types <CSV>     Comma-separated allowed job types, e.g. lora,qlora,eval (optional)
+  -h, --help                Show this help message
 
 Example:
   ./scripts/install-agent.sh \
@@ -28,6 +33,17 @@ Example:
     --backend http://127.0.0.1:8000 \
     --type ollama \
     --bin ./bin/collective-agent
+
+Example (with opt-in compute runner):
+  ./scripts/install-agent.sh \
+    --hub https://relay.example.com \
+    --token agt-col-... \
+    --backend http://127.0.0.1:11434 \
+    --enable-compute-runner \
+    --compute-cmd /usr/local/bin/run-collective-job \
+    --compute-workdir /var/lib/collective-jobs \
+    --compute-timeout-s 14400 \
+    --compute-types lora,qlora,eval
 EOF
 }
 
@@ -66,6 +82,11 @@ BACKEND_TYPE=""
 NODE_HOSTNAME=""
 BIN_SOURCE=""
 BACKENDS=()
+ENABLE_COMPUTE_RUNNER="0"
+COMPUTE_CMD=""
+COMPUTE_WORKDIR=""
+COMPUTE_TIMEOUT_S=""
+COMPUTE_TYPES=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -132,6 +153,46 @@ while [[ $# -gt 0 ]]; do
       BIN_SOURCE="${1#*=}"
       shift
       ;;
+    --enable-compute-runner)
+      ENABLE_COMPUTE_RUNNER="1"
+      shift
+      ;;
+    --compute-cmd)
+      require_arg "$@"
+      COMPUTE_CMD="$2"
+      shift 2
+      ;;
+    --compute-cmd=*)
+      COMPUTE_CMD="${1#*=}"
+      shift
+      ;;
+    --compute-workdir)
+      require_arg "$@"
+      COMPUTE_WORKDIR="$2"
+      shift 2
+      ;;
+    --compute-workdir=*)
+      COMPUTE_WORKDIR="${1#*=}"
+      shift
+      ;;
+    --compute-timeout-s)
+      require_arg "$@"
+      COMPUTE_TIMEOUT_S="$2"
+      shift 2
+      ;;
+    --compute-timeout-s=*)
+      COMPUTE_TIMEOUT_S="${1#*=}"
+      shift
+      ;;
+    --compute-types)
+      require_arg "$@"
+      COMPUTE_TYPES="$2"
+      shift 2
+      ;;
+    --compute-types=*)
+      COMPUTE_TYPES="${1#*=}"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -162,6 +223,21 @@ reject_newlines "--token" "$AGENT_TOKEN"
 reject_newlines "--backend-key" "$BACKEND_KEY"
 reject_newlines "--type" "$BACKEND_TYPE"
 reject_newlines "--hostname" "$NODE_HOSTNAME"
+reject_newlines "--compute-cmd" "$COMPUTE_CMD"
+reject_newlines "--compute-workdir" "$COMPUTE_WORKDIR"
+reject_newlines "--compute-timeout-s" "$COMPUTE_TIMEOUT_S"
+reject_newlines "--compute-types" "$COMPUTE_TYPES"
+
+if [[ "$ENABLE_COMPUTE_RUNNER" == "1" ]]; then
+  [[ -n "$COMPUTE_CMD" ]] || die "--compute-cmd is required when --enable-compute-runner is set"
+  if [[ -n "$COMPUTE_TIMEOUT_S" ]]; then
+    [[ "$COMPUTE_TIMEOUT_S" =~ ^[1-9][0-9]*$ ]] || die "--compute-timeout-s must be a positive integer"
+  fi
+else
+  if [[ -n "${COMPUTE_CMD}${COMPUTE_WORKDIR}${COMPUTE_TIMEOUT_S}${COMPUTE_TYPES}" ]]; then
+    die "--compute-* options require --enable-compute-runner"
+  fi
+fi
 
 if [[ ${#BACKENDS[@]} -eq 0 ]]; then
   if [[ -n "${COLLECTIVE_BACKEND:-}" ]]; then
@@ -255,6 +331,19 @@ esac
     if [[ -n "$BACKEND_KEY" ]]; then
       printf 'COLLECTIVE_BACKEND_KEY=%s\n' "$(quote_env "$BACKEND_KEY")"
     fi
+    if [[ "$ENABLE_COMPUTE_RUNNER" == "1" ]]; then
+      printf 'COLLECTIVE_COMPUTE_RUNNER=true\n'
+      printf 'COLLECTIVE_COMPUTE_CMD=%s\n' "$(quote_env "$COMPUTE_CMD")"
+      if [[ -n "$COMPUTE_WORKDIR" ]]; then
+        printf 'COLLECTIVE_COMPUTE_WORKDIR=%s\n' "$(quote_env "$COMPUTE_WORKDIR")"
+      fi
+      if [[ -n "$COMPUTE_TIMEOUT_S" ]]; then
+        printf 'COLLECTIVE_COMPUTE_TIMEOUT_S=%s\n' "$(quote_env "$COMPUTE_TIMEOUT_S")"
+      fi
+      if [[ -n "$COMPUTE_TYPES" ]]; then
+        printf 'COLLECTIVE_COMPUTE_TYPES=%s\n' "$(quote_env "$COMPUTE_TYPES")"
+      fi
+    fi
   } > "${ENV_FILE}.tmp"
   chmod 0600 "${ENV_FILE}.tmp"
   mv -f "${ENV_FILE}.tmp" "$ENV_FILE"
@@ -314,6 +403,11 @@ printf '  Service : %s\n' "$UNIT_FILE"
 printf '  Hub     : %s\n' "$HUB_URL"
 printf '  Backend : %s\n' "$BACKEND_CSV"
 printf '  Host    : %s\n' "$NODE_HOSTNAME"
+if [[ "$ENABLE_COMPUTE_RUNNER" == "1" ]]; then
+  printf '  Compute : enabled (cmd=%s)\n' "$COMPUTE_CMD"
+else
+  printf '  Compute : disabled (opt-in via --enable-compute-runner)\n'
+fi
 printf '  Linger  : %s\n' "$LINGER_STATUS"
 printf 'Check status: systemctl --user status collective-agent.service\n'
 printf 'Stream logs : journalctl --user -u collective-agent.service -f\n'

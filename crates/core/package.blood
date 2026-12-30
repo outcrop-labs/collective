@@ -1,6 +1,6 @@
 Package {
     name: "collective.core"
-    version: "0.3.0-alpha"
+    version: "0.3.0"
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "ratelimit", source: .Blood }

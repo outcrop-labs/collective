@@ -1,8 +1,8 @@
 namespace collective.core
 
-pub const VERSION: str = "0.3.0-alpha"
+pub const VERSION: str = "0.3.0"
 pub const ORG: str = "Outcrop Labs"
 
 test "core version" {
-    assert VERSION == "0.3.0-alpha"
+    assert VERSION == "0.3.0"
 }

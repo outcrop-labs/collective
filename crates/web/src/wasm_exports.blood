@@ -427,6 +427,7 @@ priv fn managed_node(s: UiState, id: str) -> Option<Node> {
 
 priv fn clear_drawers(mut s: UiState) {
     s.selected_node_id = ""
+    s.selected_job_id = ""
     s.selected_model_id = ""
     s.selected_user_id = ""
     s.selected_key_id = ""
@@ -617,6 +618,9 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
         } else if ev.name == "select_node" {
             clear_drawers(mut s)
             s.selected_node_id = ev.arg.clone()
+        } else if ev.name == "select_job" {
+            clear_drawers(mut s)
+            s.selected_job_id = ev.arg.clone()
         } else if ev.name == "select_model" {
             clear_drawers(mut s)
             s.selected_model_id = ev.arg.clone()
@@ -700,8 +704,9 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
         } else if ev.name == "revoke_user_sessions" {
             s.busy = true
             cmds.push(fetch_cmd("user_sessions_revoked", "POST", "/api/v1/users/${path_segment(ev.arg)}/revoke-sessions"))
-        } else if ev.name == "cancel_job" {
-            cmds.push(fetch_cmd("mut_ok", "PATCH", "/api/v1/compute/jobs/${path_segment(ev.arg)}", std.json.encode(JobStatusPayload { status: "cancelled" })))
+        } else if ev.name == "cancel_job" || ev.name == "retry_job" {
+            let status = if ev.name == "retry_job" { "queued" } else { "cancelled" }
+            cmds.push(fetch_cmd("mut_ok", "PATCH", "/api/v1/compute/jobs/${path_segment(ev.arg)}", std.json.encode(JobStatusPayload { status })))
         } else if ev.name == "sync_peer" {
             // Responses share a single tag. Keep one sync in flight at a time.
             if me_has_perm(s, "federation:manage") && s.syncing_peer_id.is_empty() && !ev.arg.is_empty() {

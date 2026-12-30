@@ -1795,3 +1795,492 @@ test "parse_collective_toml parses [federation] section and enforces bounds" {
     }
     assert std.json.decode<FederationSyncResult>(std.json.encode(sync_res.clone()))? == sync_res
 }
+
+test "compute job claiming: GPU/VRAM/type/private-pool matching, atomic non-double-claim, and disabled node rejection" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        // DTO serde defaults & round-trip checks
+        let hb_min = std.json.decode<TunnelHeartbeatRequest>(r#"{}"#)?
+        assert !hb_min.compute_runner_enabled
+        assert hb_min.active_compute_job_id == ""
+        let claim_min = std.json.decode<TunnelComputeClaimRequest>(r#"{}"#)?
+        assert claim_min == TunnelComputeClaimRequest { gpu_count: 0, total_vram_gb: 0, supported_types: [] }
+        let prog_min = std.json.decode<TunnelComputeProgressRequest>(r#"{}"#)?
+        assert prog_min == TunnelComputeProgressRequest { status: "", progress_pct: -1, logs_append: "", exit_code: 0, error_message: "" }
+        let prog_resp = TunnelComputeProgressResponse {}
+        assert std.json.decode<TunnelComputeProgressResponse>(std.json.encode(prog_resp.clone()))? == prog_resp
+
+        let alice = create_user(mut db, "u_alice", "alice", "Alice", "member", "pw", "", 1000)?
+        let bob = create_user(mut db, "u_bob", "bob", "Bob", "member", "pw", "", 1001)?
+
+        let alice_priv_pool = create_compute_pool(mut db, "pool_alice_priv", alice.id, CreatePoolRequest {
+            name: "Alice Private Lab",
+            visibility: "private",
+        }, 1005)?
+        let shared_pool = create_compute_pool(mut db, "pool_shared", alice.id, CreatePoolRequest {
+            name: "Shared Collective Pool",
+            visibility: "collective",
+        }, 1006)?
+
+        let bob_node = create_node(mut db, "node_bob", bob.id, CreateNodeRequest {
+            name: "bob-spark-rig",
+            connection_mode: "tunnel",
+        }, "hash_bob_tok", 1010)?
+        touch_node_heartbeat(mut db, bob_node.id, "online", "vllm", 1010)?
+
+        let alice_node = create_node(mut db, "node_alice", alice.id, CreateNodeRequest {
+            name: "alice-h100-rig",
+            connection_mode: "tunnel",
+        }, "hash_alice_tok", 1011)?
+        touch_node_heartbeat(mut db, alice_node.id, "online", "vllm", 1011)?
+
+        // Queue jobs in chronological order to verify filtering + FIFO ordering:
+        // 1) Too many GPUs (4 > 2)
+        let _j_heavy_gpu = create_training_job(mut db, "job_4gpu", alice.id, CreateTrainingJobRequest {
+            pool_id: shared_pool.id.clone(), name: "4gpu-job", job_type: "lora", base_model: "qwen", min_gpus: 4, min_vram_gb: 32,
+        }, 1020)?
+        // 2) Too much VRAM (160 > 80)
+        let _j_heavy_vram = create_training_job(mut db, "job_160gb", alice.id, CreateTrainingJobRequest {
+            pool_id: shared_pool.id.clone(), name: "160gb-job", job_type: "lora", base_model: "qwen", min_gpus: 1, min_vram_gb: 160,
+        }, 1021)?
+        // 3) Unsupported type ("merge" when runner only supports ["lora", "qlora"])
+        let _j_merge = create_training_job(mut db, "job_merge", alice.id, CreateTrainingJobRequest {
+            pool_id: shared_pool.id.clone(), name: "merge-job", job_type: "merge", base_model: "qwen", min_gpus: 1, min_vram_gb: 24,
+        }, 1022)?
+        // 4) Private pool owned by Alice (Bob's node must NOT claim; Alice's node CAN claim)
+        let j_priv = create_training_job(mut db, "job_alice_priv", alice.id, CreateTrainingJobRequest {
+            pool_id: alice_priv_pool.id.clone(), name: "alice-private-lora", job_type: "lora", base_model: "qwen", min_gpus: 1, min_vram_gb: 24,
+        }, 1023)?
+        // 5) Shared pool qlora job (oldest eligible for Bob!)
+        let j_shared = create_training_job(mut db, "job_shared_qlora", alice.id, CreateTrainingJobRequest {
+            pool_id: shared_pool.id.clone(), name: "shared-qlora", job_type: "qlora", base_model: "qwen", min_gpus: 2, min_vram_gb: 48,
+        }, 1024)?
+        // 6) Unpooled job (newer than j_shared)
+        let j_unpooled = create_training_job(mut db, "job_unpooled", bob.id, CreateTrainingJobRequest {
+            pool_id: "", name: "unpooled-eval", job_type: "eval", base_model: "qwen", min_gpus: 1, min_vram_gb: 16,
+        }, 1025)?
+
+        // Disabled node cannot claim even if passed a stale in-memory Node with enabled = true
+        let _ = update_node(mut db, bob_node.id, UpdateNodeRequest { enabled: .Some(false) })?
+        assert claim_next_training_job(mut db, bob_node, TunnelComputeClaimRequest {
+            gpu_count: 2, total_vram_gb: 80, supported_types: ["lora", "qlora"],
+        }, 1030)? is .None
+
+        // Re-enable Bob's node -> claims j_shared (skipping 4gpu, 160gb, merge, and Alice's private pool)
+        let _ = update_node(mut db, bob_node.id, UpdateNodeRequest { enabled: .Some(true) })?
+        let claimed_bob = claim_next_training_job(mut db, bob_node, TunnelComputeClaimRequest {
+            gpu_count: 2, total_vram_gb: 80, supported_types: ["lora", "qlora"],
+        }, 1035)? ?? fail StoreError.NotFound { entity: "training_job" }
+
+        assert claimed_bob.id == j_shared.id
+        assert claimed_bob.status == "running"
+        assert claimed_bob.submitted_username == "alice"
+        assert claimed_bob.started_at == 1035
+        assert claimed_bob.last_heartbeat_at == 1035
+        assert claimed_bob.assigned_nodes == [bob_node.id.clone()]
+        assert claimed_bob.assigned_node_names == ["bob-spark-rig"]
+
+        // Hydrated node state across all Node readers
+        let bob_by_id = get_node(mut db, bob_node.id)? ?? fail StoreError.NotFound { entity: "node" }
+        assert bob_by_id.compute_runner_enabled
+        assert bob_by_id.active_compute_job_id == j_shared.id
+        let bob_by_tok = get_node_by_agent_token_hash(mut db, "hash_bob_tok")? ?? fail StoreError.NotFound { entity: "node" }
+        assert bob_by_tok.compute_runner_enabled
+        assert bob_by_tok.active_compute_job_id == j_shared.id
+
+        // Atomic non-double-claim: Bob's node already has active_compute_job_id != "" in DB,
+        // so passing stale bob_node (where active_compute_job_id was "") still returns .None!
+        assert claim_next_training_job(mut db, bob_node, TunnelComputeClaimRequest {
+            gpu_count: 8, total_vram_gb: 512, supported_types: [],
+        }, 1036)? is .None
+
+        // Alice's node with supported_types = ["lora", "eval"] skips j_merge and claims her private pool job
+        let claimed_alice = claim_next_training_job(mut db, alice_node, TunnelComputeClaimRequest {
+            gpu_count: 2, total_vram_gb: 80, supported_types: ["lora", "eval"],
+        }, 1040)? ?? fail StoreError.NotFound { entity: "training_job" }
+        assert claimed_alice.id == j_priv.id
+        assert claimed_alice.assigned_node_names == ["alice-h100-rig"]
+
+        // Complete Alice's job via update_node_compute_state("", ...) -> Alice's node can now claim with supported_types = [] (matches oldest remaining: j_merge)
+        update_node_compute_state(mut db, alice_node.id, true, "")?
+        let alice_cleared = get_node(mut db, alice_node.id)? ?? fail StoreError.NotFound { entity: "node" }
+        assert alice_cleared.compute_runner_enabled
+        assert alice_cleared.active_compute_job_id == ""
+
+        let claimed_any_type = claim_next_training_job(mut db, alice_cleared, TunnelComputeClaimRequest {
+            gpu_count: 1, total_vram_gb: 24, supported_types: [],
+        }, 1045)? ?? fail StoreError.NotFound { entity: "training_job" }
+        assert claimed_any_type.id == "job_merge"
+
+        // get_training_job returns .None for missing ID and hydrated job for valid ID
+        assert get_training_job(mut db, "job_missing")? is .None
+        let fetched_unpooled = get_training_job(mut db, j_unpooled.id)? ?? fail StoreError.NotFound { entity: "training_job" }
+        assert fetched_unpooled.status == "queued"
+        assert fetched_unpooled.submitted_username == "bob"
+    }
+}
+
+test "inference draining around active compute jobs and automatic resume after completion" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        let admin = create_user(mut db, "u_adm", "admin", "Admin", "admin", "pw", "", 1000)?
+        let n_busy = create_node(mut db, "n_busy", admin.id, CreateNodeRequest {
+            name: "compute-rig-1",
+            connection_mode: "direct",
+            endpoint_url: "http://10.0.0.10:8000",
+            priority: 500,
+        }, "", 1000)?
+        let _ = upsert_node_model(mut db, "m_busy_only", n_busy.id, UpsertModelRequest {
+            upstream_model_id: "deepseek-r1-70b",
+            public_model_id: "deepseek-r1",
+            max_concurrency: 4,
+        })?
+        let _ = upsert_node_model(mut db, "m_busy_shared", n_busy.id, UpsertModelRequest {
+            upstream_model_id: "qwen-32b",
+            public_model_id: "qwen-32b",
+            max_concurrency: 4,
+        })?
+
+        let n_idle = create_node(mut db, "n_idle", admin.id, CreateNodeRequest {
+            name: "inference-rig-2",
+            connection_mode: "direct",
+            endpoint_url: "http://10.0.0.11:8000",
+            priority: 100,
+        }, "", 1000)?
+        let _ = upsert_node_model(mut db, "m_idle_shared", n_idle.id, UpsertModelRequest {
+            upstream_model_id: "qwen-32b",
+            public_model_id: "qwen-32b",
+            max_concurrency: 4,
+        })?
+
+        let slots = SlotTracker.new()
+
+        // Before claiming a compute job, n_busy (priority 500) wins both models
+        let views0 = list_all_routable_node_views(mut db, 1010, 60, 300)?
+        let c0 = select_candidates_v2(views0.view_of(), slots, "qwen-32b", [], [], admin.id, "priority", [], [], true, "/v1/chat/completions", 1010, 60, 0u64)
+        assert c0.len() == 2
+        assert c0[0].node_id == "n_busy"
+        let r0 = select_candidates_v2(views0.view_of(), slots, "deepseek-r1", [], [], admin.id, "priority", [], [], true, "/v1/chat/completions", 1010, 60, 0u64)
+        assert r0.len() == 1
+        assert r0[0].node_id == "n_busy"
+
+        // Claim a compute job on n_busy -> n_busy automatically drains out of inference routing
+        let job = create_training_job(mut db, "job_drain", admin.id, CreateTrainingJobRequest {
+            name: "r1-lora", job_type: "lora", base_model: "deepseek-r1", min_gpus: 1, min_vram_gb: 24,
+        }, 1015)?
+        let claimed = claim_next_training_job(mut db, n_busy, TunnelComputeClaimRequest {
+            gpu_count: 1, total_vram_gb: 80,
+        }, 1020)? ?? fail StoreError.NotFound { entity: "training_job" }
+        assert claimed.id == job.id
+
+        let views_busy = list_all_routable_node_views(mut db, 1025, 60, 300)?
+        let c_busy = select_candidates_v2(views_busy.view_of(), slots, "qwen-32b", [], [], admin.id, "priority", [], [], true, "/v1/chat/completions", 1025, 60, 0u64)
+        assert c_busy.len() == 1
+        assert c_busy[0].node_id == "n_idle"
+
+        let r_busy = select_candidates_v2(views_busy.view_of(), slots, "deepseek-r1", [], [], admin.id, "priority", [], [], true, "/v1/chat/completions", 1025, 60, 0u64)
+        assert r_busy.len() == 0
+        assert classify_no_candidate(views_busy.view_of(), slots, "deepseek-r1", [], [], admin.id, [], [], true, "/v1/chat/completions", 1025, 60) == "no_available_node"
+
+        // Complete the compute job -> n_busy clears active_compute_job_id and resumes serving inference!
+        let done_resp = report_training_job_progress(mut db, job.id, n_busy.id, TunnelComputeProgressRequest {
+            status: "completed",
+            progress_pct: 95,
+            logs_append: "training complete\n",
+            exit_code: 0,
+        }, 1050)?
+        assert done_resp == TunnelComputeProgressResponse { ok: true, status: "completed", should_cancel: false }
+
+        let views_resumed = list_all_routable_node_views(mut db, 1055, 60, 300)?
+        let c_resumed = select_candidates_v2(views_resumed.view_of(), slots, "qwen-32b", [], [], admin.id, "priority", [], [], true, "/v1/chat/completions", 1055, 60, 0u64)
+        assert c_resumed.len() == 2
+        assert c_resumed[0].node_id == "n_busy"
+        let r_resumed = select_candidates_v2(views_resumed.view_of(), slots, "deepseek-r1", [], [], admin.id, "priority", [], [], true, "/v1/chat/completions", 1055, 60, 0u64)
+        assert r_resumed.len() == 1
+        assert r_resumed[0].node_id == "n_busy"
+    }
+}
+
+test "compute progress updates, 16 KiB UTF-8-safe log tail truncation, cancellation ack, retry reset, and stale reaper" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        let admin = create_user(mut db, "u_adm", "admin", "Admin", "admin", "pw", "", 1000)?
+        let node_a = create_node(mut db, "n_a", admin.id, CreateNodeRequest {
+            name: "runner-alpha", connection_mode: "tunnel",
+        }, "tok_a", 1000)?
+        let node_b = create_node(mut db, "n_b", admin.id, CreateNodeRequest {
+            name: "runner-beta", connection_mode: "tunnel",
+        }, "tok_b", 1000)?
+
+        let job = create_training_job(mut db, "job_prog", admin.id, CreateTrainingJobRequest {
+            name: "utf8-log-lora", job_type: "lora", base_model: "qwen-32b", min_gpus: 1, min_vram_gb: 24,
+        }, 1010)?
+        let _ = claim_next_training_job(mut db, node_a, TunnelComputeClaimRequest {
+            gpu_count: 1, total_vram_gb: 48,
+        }, 1020)? ?? fail StoreError.NotFound { entity: "training_job" }
+
+        // Missing job -> NotFound; wrong node -> Forbidden; invalid status -> BadInput
+        assert (try report_training_job_progress(mut db, "job_nonexistent", node_a.id, TunnelComputeProgressRequest {}, 1025)) is .Err(StoreError.NotFound { .. })
+        assert (try report_training_job_progress(mut db, job.id, node_b.id, TunnelComputeProgressRequest {}, 1025)) is .Err(StoreError.Forbidden { .. })
+        assert (try report_training_job_progress(mut db, job.id, node_a.id, TunnelComputeProgressRequest { status: "exploding" }, 1025)) is .Err(StoreError.BadInput { .. })
+
+        // Clamping & preserving progress_pct
+        let r1 = report_training_job_progress(mut db, job.id, node_a.id, TunnelComputeProgressRequest {
+            status: "running", progress_pct: 42, logs_append: "epoch 1\n",
+        }, 1030)?
+        assert r1 == TunnelComputeProgressResponse { ok: true, status: "running", should_cancel: false }
+        let j1 = get_training_job(mut db, job.id)? ?? fail StoreError.NotFound { entity: "training_job" }
+        assert j1.progress_pct == 42
+        assert j1.logs_tail == "epoch 1\n"
+        assert j1.last_heartbeat_at == 1030
+
+        // progress_pct = -1 preserves 42; progress_pct = 999 clamps to 100
+        let _ = report_training_job_progress(mut db, job.id, node_a.id, TunnelComputeProgressRequest {
+            progress_pct: -1, logs_append: "step 2\n",
+        }, 1035)?
+        assert (get_training_job(mut db, job.id)? ?? fail StoreError.NotFound { entity: "training_job" }).progress_pct == 42
+
+        let _ = report_training_job_progress(mut db, job.id, node_a.id, TunnelComputeProgressRequest {
+            progress_pct: 999,
+        }, 1036)?
+        assert (get_training_job(mut db, job.id)? ?? fail StoreError.NotFound { entity: "training_job" }).progress_pct == 100
+
+        // 16 KiB (16384 bytes) UTF-8-safe log tail truncation across a 4-byte emoji boundary!
+        // Current logs_tail is "epoch 1\nstep 2\n" (15 bytes).
+        // Append "🔥" (4 bytes) + 16382 bytes of 'x' -> total appended is 16386 bytes,
+        // so raw.len() - 16384 lands at byte index 2 INSIDE the 4-byte "🔥" sequence!
+        // UTF-8-safe truncation must skip the 2 continuation bytes and yield exact 16382 'x's + suffix.
+        let chunk_buf = std.bytes.Bytes.with_capacity(16400u64)
+        chunk_buf.push_str("🔥")
+        for _k in 0u64..16376u64 {
+            chunk_buf.push_byte('x')
+        }
+        chunk_buf.push_str("-TAIL!")
+        // Total in chunk_buf = 4 + 16376 + 6 = 16386 bytes; cut at 16386 - 16384 = 2 (mid-emoji) -> advances to 4 -> 16382 bytes!
+        let big_chunk = chunk_buf.to_str()?
+        let _ = report_training_job_progress(mut db, job.id, node_a.id, TunnelComputeProgressRequest {
+            progress_pct: 55, logs_append: big_chunk,
+        }, 1040)?
+
+        let j_trunc = get_training_job(mut db, job.id)? ?? fail StoreError.NotFound { entity: "training_job" }
+        let tail_raw: [u8] = j_trunc.logs_tail
+        assert tail_raw.len() <= 16384u64
+        assert tail_raw.len() == 16382u64
+        assert j_trunc.logs_tail.starts_with("xxxx")
+        assert j_trunc.logs_tail.ends_with("-TAIL!")
+        // Verify JSON round-trip of truncated UTF-8 string
+        let j_rt = std.json.decode<TrainingJob>(std.json.encode(j_trunc.clone()))?
+        assert j_rt.logs_tail == j_trunc.logs_tail
+
+        // Operator cancels the job -> update_training_job_status sets finished_at and clears active_compute_job_id
+        update_training_job_status(mut db, job.id, "cancelled", 1045)?
+        assert (get_node(mut db, node_a.id)? ?? fail StoreError.NotFound { entity: "node" }).active_compute_job_id == ""
+
+        // Simulate in-flight heartbeat from node_a still reporting job.id before receiving cancel signal
+        update_node_compute_state(mut db, node_a.id, true, job.id)?
+        assert (get_node(mut db, node_a.id)? ?? fail StoreError.NotFound { entity: "node" }).active_compute_job_id == job.id
+
+        // Runner reports running progress -> receives should_cancel: true; node stays busy until terminal ack
+        let cancel_sig = report_training_job_progress(mut db, job.id, node_a.id, TunnelComputeProgressRequest {
+            status: "running", progress_pct: 60, logs_append: "\ncaught cancel signal",
+        }, 1048)?
+        assert cancel_sig == TunnelComputeProgressResponse { ok: true, status: "cancelled", should_cancel: true }
+        assert (get_node(mut db, node_a.id)? ?? fail StoreError.NotFound { entity: "node" }).active_compute_job_id == job.id
+        let j_cancelling = get_training_job(mut db, job.id)? ?? fail StoreError.NotFound { entity: "training_job" }
+        assert j_cancelling.logs_tail.ends_with("\ncaught cancel signal")
+        assert j_cancelling.last_heartbeat_at == 1048
+
+        // Runner acknowledges cancellation with terminal status -> clears active_compute_job_id!
+        let cancel_ack = report_training_job_progress(mut db, job.id, node_a.id, TunnelComputeProgressRequest {
+            status: "cancelled", logs_append: "\nsubprocess reaped",
+        }, 1050)?
+        assert cancel_ack == TunnelComputeProgressResponse { ok: true, status: "cancelled", should_cancel: true }
+        assert (get_node(mut db, node_a.id)? ?? fail StoreError.NotFound { entity: "node" }).active_compute_job_id == ""
+
+        // Retry flow: reset cancelled/failed job back to "queued", fail it with exit_code & error_message, then retry again!
+        update_training_job_status(mut db, job.id, "queued", 1060)?
+        let j_retried1 = get_training_job(mut db, job.id)? ?? fail StoreError.NotFound { entity: "training_job" }
+        assert j_retried1.status == "queued"
+        assert j_retried1.progress_pct == 0
+        assert j_retried1.logs_tail == ""
+        assert j_retried1.exit_code == 0
+        assert j_retried1.error_message == ""
+        assert j_retried1.assigned_nodes.len() == 0
+        assert j_retried1.assigned_node_names.len() == 0
+        assert j_retried1.started_at == 0
+        assert j_retried1.finished_at == 0
+        assert j_retried1.last_heartbeat_at == 0
+
+        // Claim on node_b and fail with OOM
+        let _ = claim_next_training_job(mut db, node_b, TunnelComputeClaimRequest {
+            gpu_count: 1, total_vram_gb: 48,
+        }, 1070)? ?? fail StoreError.NotFound { entity: "training_job" }
+        let fail_resp = report_training_job_progress(mut db, job.id, node_b.id, TunnelComputeProgressRequest {
+            status: "failed", progress_pct: 33, logs_append: "CUDA OOM\n", exit_code: 137, error_message: "CUDA out of memory",
+        }, 1080)?
+        assert fail_resp == TunnelComputeProgressResponse { ok: true, status: "failed", should_cancel: false }
+        assert (get_node(mut db, node_b.id)? ?? fail StoreError.NotFound { entity: "node" }).active_compute_job_id == ""
+
+        let j_failed = get_training_job(mut db, job.id)? ?? fail StoreError.NotFound { entity: "training_job" }
+        assert j_failed.status == "failed"
+        assert j_failed.progress_pct == 33
+        assert j_failed.logs_tail == "CUDA OOM\n"
+        assert j_failed.exit_code == 137
+        assert j_failed.error_message == "CUDA out of memory"
+        assert j_failed.finished_at == 1080
+
+        // Retry failed -> queued resets all runtime fields cleanly
+        update_training_job_status(mut db, job.id, "queued", 1090)?
+        let j_retried2 = get_training_job(mut db, job.id)? ?? fail StoreError.NotFound { entity: "training_job" }
+        assert j_retried2.status == "queued"
+        assert j_retried2.progress_pct == 0
+        assert j_retried2.logs_tail == ""
+        assert j_retried2.exit_code == 0
+        assert j_retried2.error_message == ""
+        assert j_retried2.assigned_nodes.len() == 0
+        assert j_retried2.started_at == 0
+        assert j_retried2.finished_at == 0
+        assert j_retried2.last_heartbeat_at == 0
+
+        // Stale compute job reaper: claim job on node_a at 1100 and a fresh job2 on node_b at 1190
+        let job2 = create_training_job(mut db, "job_fresh", admin.id, CreateTrainingJobRequest {
+            name: "fresh-lora", job_type: "lora", base_model: "qwen-32b", min_gpus: 1, min_vram_gb: 24,
+        }, 1095)?
+        let c_stale = claim_next_training_job(mut db, node_a, TunnelComputeClaimRequest {
+            gpu_count: 1, total_vram_gb: 48,
+        }, 1100)? ?? fail StoreError.NotFound { entity: "training_job" }
+        assert c_stale.id == job.id
+        let c_fresh = claim_next_training_job(mut db, node_b, TunnelComputeClaimRequest {
+            gpu_count: 1, total_vram_gb: 48,
+        }, 1190)? ?? fail StoreError.NotFound { entity: "training_job" }
+        assert c_fresh.id == job2.id
+
+        assert reap_stale_compute_jobs(mut db, 1250, 0)? == 0
+        let reaped = reap_stale_compute_jobs(mut db, 1250, 120)?
+        assert reaped == 1
+
+        let reaped_job = get_training_job(mut db, job.id)? ?? fail StoreError.NotFound { entity: "training_job" }
+        assert reaped_job.status == "failed"
+        assert reaped_job.finished_at == 1250
+        assert reaped_job.error_message == "compute runner heartbeat timed out"
+        assert (get_node(mut db, node_a.id)? ?? fail StoreError.NotFound { entity: "node" }).active_compute_job_id == ""
+
+        let healthy_job = get_training_job(mut db, job2.id)? ?? fail StoreError.NotFound { entity: "training_job" }
+        assert healthy_job.status == "running"
+        assert (get_node(mut db, node_b.id)? ?? fail StoreError.NotFound { entity: "node" }).active_compute_job_id == job2.id
+    }
+}
+
+test "legacy sqlite migration adds Sprint 4A nodes and training_jobs compute columns" {
+    provide { std.sys.Host } {
+        let tmp_path = "/tmp/collective-test-legacy-compute-migration.db"
+        let wal_path = "/tmp/collective-test-legacy-compute-migration.db-wal"
+        let shm_path = "/tmp/collective-test-legacy-compute-migration.db-shm"
+        let _ = try std.sys.Fs.remove(tmp_path)
+        let _ = try std.sys.Fs.remove(wal_path)
+        let _ = try std.sys.Fs.remove(shm_path)
+        defer {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            let _ = try std.sys.Fs.remove(wal_path)
+            let _ = try std.sys.Fs.remove(shm_path)
+        }
+
+        {
+            let raw_db = bsqlite.Database.open_rw(tmp_path)?
+            defer bsqlite.Database.close(move raw_db)
+            let _ = raw_db.exec("""
+                CREATE TABLE users (
+                    id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    invited_by TEXT NOT NULL DEFAULT '',
+                    disabled INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE nodes (
+                    id TEXT PRIMARY KEY,
+                    owner_user_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    connection_mode TEXT NOT NULL,
+                    endpoint_url TEXT NOT NULL DEFAULT '',
+                    backend_type TEXT NOT NULL DEFAULT 'openai',
+                    upstream_api_key TEXT NOT NULL DEFAULT '',
+                    agent_token_hash TEXT NOT NULL DEFAULT '',
+                    max_concurrency INTEGER NOT NULL DEFAULT 4,
+                    priority INTEGER NOT NULL DEFAULT 100,
+                    weight INTEGER NOT NULL DEFAULT 100,
+                    visibility TEXT NOT NULL DEFAULT 'collective',
+                    status TEXT NOT NULL DEFAULT 'online',
+                    last_heartbeat_at INTEGER NOT NULL DEFAULT 0,
+                    avg_latency_ms INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE training_jobs (
+                    id TEXT PRIMARY KEY,
+                    pool_id TEXT NOT NULL DEFAULT '',
+                    submitted_by TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    job_type TEXT NOT NULL DEFAULT 'lora',
+                    base_model TEXT NOT NULL,
+                    dataset_uri TEXT NOT NULL DEFAULT '',
+                    config_json TEXT NOT NULL DEFAULT '{}',
+                    min_gpus INTEGER NOT NULL DEFAULT 1,
+                    min_vram_gb INTEGER NOT NULL DEFAULT 24,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    assigned_nodes_json TEXT NOT NULL DEFAULT '[]',
+                    created_at INTEGER NOT NULL,
+                    started_at INTEGER NOT NULL DEFAULT 0,
+                    finished_at INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO users (id, username, display_name, role, password_hash, created_at)
+                VALUES ('u_old', 'old_runner', 'Old Runner', 'admin', 'pw', 100);
+                INSERT INTO nodes (id, owner_user_id, name, connection_mode, status, last_heartbeat_at, enabled, created_at)
+                VALUES ('n_old', 'u_old', 'legacy-gpu-box', 'tunnel', 'online', 500, 1, 100);
+                INSERT INTO training_jobs (id, submitted_by, name, job_type, base_model, min_gpus, min_vram_gb, status, created_at)
+                VALUES ('j_old', 'u_old', 'legacy-lora', 'lora', 'llama-3-8b', 1, 16, 'queued', 200);
+            """)?
+        }
+
+        let db = open_db(tmp_path)?
+        defer bsqlite.Database.close(move db)
+        migrate(mut db)?
+
+        let n = get_node(mut db, "n_old")? ?? fail StoreError.NotFound { entity: "node" }
+        assert !n.compute_runner_enabled
+        assert n.active_compute_job_id == ""
+
+        let j = get_training_job(mut db, "j_old")? ?? fail StoreError.NotFound { entity: "training_job" }
+        assert j.status == "queued"
+        assert j.submitted_username == "old_runner"
+        assert j.progress_pct == 0
+        assert j.logs_tail == ""
+        assert j.exit_code == 0
+        assert j.error_message == ""
+        assert j.last_heartbeat_at == 0
+        assert j.assigned_node_names.len() == 0
+
+        // Claiming & completing legacy queued job works seamlessly after migration
+        let claimed = claim_next_training_job(mut db, n, TunnelComputeClaimRequest {
+            gpu_count: 1, total_vram_gb: 24,
+        }, 600)? ?? fail StoreError.NotFound { entity: "training_job" }
+        assert claimed.id == "j_old"
+        assert claimed.assigned_node_names == ["legacy-gpu-box"]
+
+        let done = report_training_job_progress(mut db, "j_old", "n_old", TunnelComputeProgressRequest {
+            status: "completed", logs_append: "migrated ok\n",
+        }, 650)?
+        assert done.status == "completed"
+        let j_done = get_training_job(mut db, "j_old")? ?? fail StoreError.NotFound { entity: "training_job" }
+        assert j_done.progress_pct == 100
+        assert j_done.logs_tail == "migrated ok\n"
+    }
+}

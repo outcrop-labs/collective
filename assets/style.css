@@ -511,7 +511,7 @@ select { text-overflow: ellipsis; }
 }
 .reveal-title { text-wrap: balance; font-weight: 600; margin: 4px 0 12px; }
 .reveal-head { align-items: flex-start; }
-.code-well, .code-block {
+.code-well, .code-block, .log-viewer {
   background-color: var(--well);
   border: 1px solid var(--line);
   font-size: 13px;
@@ -581,6 +581,26 @@ body:has(.backdrop) { overflow: hidden; }
 .pool-list .item-row { flex-wrap: wrap; padding-block: 12px; }
 .pool-list .row-actions { max-width: 100%; margin-left: auto; }
 .pool-list p:not(:empty) { margin-top: 4px; }
+
+/* Compute jobs */
+.job-queue td, [data-scroll-id="tbl-nodes"] td:is(:first-child, [data-label="Owner"]) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.job-detail { display: grid; justify-items: start; gap: 4px; }
+.job-queue .row-actions { justify-content: flex-start; }
+.job-workers { gap: 4px; }
+.job-workers .pill { color: var(--secondary); font-weight: 500; }
+.job-progress { gap: 8px; width: 100%; min-width: 104px; max-width: 160px; }
+.job-progress .mono { min-width: 4ch; text-align: right; }
+.job-exit { background: var(--tint); color: var(--highlight); }
+.log-viewer {
+  font-family: var(--mono);
+  max-height: 48dvh;
+  overflow: auto;
+  tab-size: 4;
+}
+
 .model-features { gap: 4px; margin-top: 8px; }
 .model-features:empty { display: none; }
 .model-features .pill { color: var(--secondary); font: 500 13px/20px var(--sans); }
@@ -643,7 +663,7 @@ input[readonly] { color: var(--secondary); background: var(--raised); }
 .peer-tags { gap: 4px; }
 .peer-tags:empty { display: none; }
 .peer-model .pill { color: var(--secondary); font-weight: 500; }
-.peer-error {
+.peer-error, .job-error {
   grid-column: 1 / -1;
   padding: 8px 12px;
   background: var(--tint);
@@ -1265,6 +1285,15 @@ kbd {
   .table tr:not(:has(.col-right, .status-pill)) td:first-child { flex-basis: 100%; }
   .table td:has(.status-pill):not(:last-child) { order: 1; margin-left: auto; }
   .table td.col-num { text-align: left; }
+
+  .job-queue tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 16px;
+  }
+  .job-queue td:has(.status-pill):not(:last-child) { order: -1; margin-left: 0; }
+  .job-queue td.col-right { order: 1; }
+  .job-queue .row-actions { flex-wrap: wrap; }
 
   /* Keep the model and status paired. Node names get their own line so the
      timing and token columns stay together even on a narrow screen. */

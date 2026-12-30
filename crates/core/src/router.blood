@@ -213,6 +213,7 @@ pub fn select_candidates_v2(
             let nv = nodes[ni]
             let n = nv.node
             if !n.enabled || n.status != "online" { continue }
+            if !n.active_compute_job_id.is_empty() { continue }
             if is_tunnel_stale(n, now_s, stale_s) { continue }
             if n.visibility == "private" && n.owner_user_id != caller_user_id { continue }
             if !allow_federated && is_federated_node(n) { continue }
@@ -355,6 +356,7 @@ pub fn classify_no_candidate(
                 any_enabled_serves = true
 
                 if n.status != "online" { continue }
+                if !n.active_compute_job_id.is_empty() { continue }
                 if is_tunnel_stale(n, now_s, stale_s) { continue }
                 if !allow_federated && is_federated_node(n) { continue }
                 if !key_allows_node(allowed_nodes, n.id, n.name) { continue }

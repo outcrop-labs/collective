@@ -986,6 +986,17 @@ priv fn render_keys(s: UiState, mut out: std.bytes.Bytes) {
 }
 
 // Nodes
+priv fn node_status(n: Node) -> str {
+    let draining = !n.active_compute_job_id.is_empty()
+    let dot = if draining { "warn" } else if !n.enabled { "idle" } else if n.status == "online" { "ok" } else { "warn" }
+    let label = if draining { "Draining (Compute)" } else if !n.enabled { "Disabled" } else if n.status == "online" { "Online" } else { "Offline" }
+    "<span class=\"status-pill\">${led(dot)}$label</span>"
+}
+
+priv fn compute_badge(n: Node) -> str {
+    if n.compute_runner_enabled { "<span class=\"pill\">Compute</span>" } else { "" }
+}
+
 priv fn render_nodes(s: UiState, mut out: std.bytes.Bytes) {
     let can_nodes = me_has_perm(s, "nodes:manage") || me_has_perm(s, "nodes:manage_all")
     let online: u64 = 0
@@ -1033,21 +1044,16 @@ priv fn render_nodes(s: UiState, mut out: std.bytes.Bytes) {
 
         for i in 0u64..s.nodes.len() {
             let n = s.nodes[i]
-            let is_on = n.status == "online" && n.enabled
-            let dot = if is_on { "ok" } else if !n.enabled { "idle" } else { "warn" }
-            let st_txt = if !n.enabled { "Disabled" } else if n.status == "online" { "Online" } else { "Offline" }
             let mode_lbl = if n.connection_mode == "tunnel" { "Tunnel" } else { "Direct" }
             out.push_str("<tr class=\"clickable\" data-action=\"select_node\" data-arg=\"${esc(n.id)}\">")
             out.push_str("<td><div class=\"primary\">${esc(n.name)}</div><div class=\"mono muted\">${esc(n.backend_type)}</div></td>")
             out.push_str("<td data-label=\"Owner\" class=\"muted\">${esc(n.owner_username)}</td>")
-            out.push_str("<td data-label=\"Mode\"><span class=\"pill\">$mode_lbl</span></td>")
+            out.push_str("<td data-label=\"Mode\"><div class=\"pill-wrap\"><span class=\"pill\">$mode_lbl</span>${compute_badge(n)}</div></td>")
             out.push_str("<td data-label=\"Models\" class=\"mono col-num\">${n.models.len()}</td>")
             if s.advanced_mode {
                 out.push_str("<td data-label=\"Slots\" class=\"mono col-num\">${n.active_slots} / ${n.max_concurrency}</td><td data-label=\"Latency\" class=\"mono muted col-num\">${n.avg_latency_ms} ms</td><td data-label=\"Priority\" class=\"mono muted col-num\">${n.priority}</td>")
             }
-            out.push_str("<td><span class=\"status-pill\">")
-            out.push_str(led(dot))
-            out.push_str("$st_txt</span></td><td class=\"col-right\">")
+            out.push_str("<td>${node_status(n)}</td><td class=\"col-right\">")
             out.push_str(icon_button("select_node", n.id, "inspect", "Inspect node"))
             out.push_str("</td></tr>")
         }
@@ -1059,6 +1065,46 @@ priv fn render_nodes(s: UiState, mut out: std.bytes.Bytes) {
 priv fn gpu_vendor(g: NodeGpu) -> str {
     if g.vendor.is_empty() { return "" }
     "<span class=\"pill\" title=\"${esc(g.gpu_uuid)}\">${esc(g.vendor)}</span> "
+}
+
+priv fn render_job_workers(j: TrainingJob, mut out: std.bytes.Bytes) {
+    let workers = if j.assigned_node_names.is_empty() { j.assigned_nodes } else { j.assigned_node_names }
+    if workers.is_empty() {
+        out.push_str("<span class=\"muted\">Unassigned</span>")
+        return
+    }
+    out.push_str("<div class=\"pill-wrap job-workers\">")
+    for i in 0u64..workers.len() {
+        out.push_str("<span class=\"pill\">${esc(workers[i])}</span>")
+    }
+    out.push_str("</div>")
+}
+
+priv fn job_signal(status: str) -> str {
+    if status == "completed" { "ok" } else if status == "failed" || status == "cancelled" { "err" } else { "warn" }
+}
+
+priv fn job_status(j: TrainingJob) -> str {
+    "<span class=\"status-pill\">${led(job_signal(j.status))}${esc(j.status)}</span>"
+}
+
+priv fn job_progress(j: TrainingJob) -> str {
+    let pct = if j.progress_pct < 0 { 0 } else if j.progress_pct > 100 { 100 } else { j.progress_pct }
+    """
+    <div class="inline-meter job-progress">
+      <div class="bar bar-inline" role="progressbar" aria-label="Job progress" aria-valuenow="$pct"><div class="bar-fill ${job_signal(j.status)}" style="width:$pct%"></div></div>
+      <span class="mono">$pct%</span>
+    </div>
+    """
+}
+
+priv fn render_job_action(j: TrainingJob, can_compute: bool, mut out: std.bytes.Bytes) {
+    if !can_compute { return }
+    if j.status == "queued" || j.status == "running" {
+        out.push_str("<button type=\"button\" class=\"btn btn-ghost btn-xs\" data-action=\"cancel_job\" data-arg=\"${esc(j.id)}\">Cancel</button>")
+    } else if j.status == "failed" || j.status == "cancelled" {
+        out.push_str("<button type=\"button\" class=\"btn btn-ghost btn-xs\" data-action=\"retry_job\" data-arg=\"${esc(j.id)}\">Retry</button>")
+    }
 }
 
 priv fn render_compute(s: UiState, mut out: std.bytes.Bytes) {
@@ -1146,25 +1192,29 @@ priv fn render_compute(s: UiState, mut out: std.bytes.Bytes) {
     if s.jobs.is_empty() {
         out.push_str("<div class=\"empty-row\"><span>No training jobs queued</span></div>")
     } else {
-        out.push_str("<div class=\"table-card\" data-scroll-id=\"tbl-jobs\"><table class=\"table\"><thead><tr><th>Job</th><th>Recipe</th><th>Base model</th>")
+        out.push_str("<div class=\"table-card\" data-scroll-id=\"tbl-jobs\"><table class=\"table job-queue\"><thead><tr><th>Job &amp; workers</th><th>Recipe &amp; base model</th>")
         if s.advanced_mode {
             out.push_str("<th class=\"col-num\">Resources</th><th>Submitted by</th>")
         }
         out.push_str("<th>Status</th><th class=\"col-right\" aria-label=\"Actions\"></th></tr></thead><tbody>")
         for i in 0u64..s.jobs.len() {
             let j = s.jobs[i]
-            let dot = if j.status == "completed" { "ok" } else if j.status == "failed" || j.status == "cancelled" { "err" } else { "warn" }
-            out.push_str("<tr><td class=\"primary\">${esc(j.name)}</td><td data-label=\"Recipe\"><span class=\"pill\">${esc(j.job_type)}</span></td><td data-label=\"Base model\" class=\"mono muted\">${esc(j.base_model)}</td>")
+            out.push_str("<tr><td><div class=\"job-detail\"><strong>${esc(j.name)}</strong>")
+            render_job_workers(j, mut out)
+            out.push_str("</div></td><td data-label=\"Recipe &amp; base model\"><div class=\"job-detail\"><span>${esc(j.job_type)}</span><span class=\"mono muted\">${esc(j.base_model)}</span></div></td>")
             if s.advanced_mode {
                 out.push_str("<td data-label=\"Resources\" class=\"mono muted col-num\">${j.min_gpus} GPU &middot; ${j.min_vram_gb} GB</td><td data-label=\"Submitted by\" class=\"muted\">${esc(j.submitted_username)}</td>")
             }
-            out.push_str("<td><span class=\"status-pill\">")
-            out.push_str(led(dot))
-            out.push_str("${esc(j.status)}</span></td><td class=\"col-right\">")
-            if can_compute && (j.status == "queued" || j.status == "running") {
-                out.push_str(icon_button("cancel_job", j.id, "revoke", "Cancel job"))
+            out.push_str("<td><div class=\"job-detail\">${job_status(j)}")
+            if j.status == "running" || j.status == "completed" {
+                out.push_str(job_progress(j))
+            } else if j.status == "failed" {
+                out.push_str("<span class=\"pill job-exit mono\" title=\"${esc(j.error_message)}\">Exit code ${j.exit_code}</span>")
             }
-            out.push_str("</td></tr>")
+            out.push_str("</div></td><td class=\"col-right\"><div class=\"row-actions\">")
+            out.push_str("<button type=\"button\" class=\"btn btn-secondary btn-xs\" data-action=\"select_job\" data-arg=\"${esc(j.id)}\" aria-label=\"Logs for ${esc(j.name)}\">${icon_svg("inspect")} Logs</button>")
+            render_job_action(j, can_compute, mut out)
+            out.push_str("</div></td></tr>")
         }
         out.push_str("</tbody></table></div>")
     }
@@ -1615,7 +1665,60 @@ priv fn render_drawer_backdrop(s: UiState, mut out: std.bytes.Bytes) {
     if s.modal.is_empty() { render_toast(s, mut out) }
 }
 
-priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) -> bool {
+priv fn selected_job_index(s: UiState) -> Option<u64> {
+    if !s.selected_job_id.is_empty() {
+        for i in 0u64..s.jobs.len() {
+            if s.jobs[i].id == s.selected_job_id { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn render_job_drawer(s: UiState, j: TrainingJob, mut out: std.bytes.Bytes) {
+    render_drawer_backdrop(s, mut out)
+    out.push_str("""
+    <aside class="drawer drawer-wide" role="dialog" aria-modal="true" aria-labelledby="drawer-heading">
+      <div class="drawer-head">
+        <div><div class="drawer-plate mono">Job logs</div><h2 id="drawer-heading" class="drawer-title">${esc(j.name)}</h2></div>
+        ${icon_button("close_drawer", "", "close", "Close inspector")}
+      </div>
+      <div class="drawer-body" data-scroll-id="inspector-drawer">
+        <div class="meta-grid">
+          <div class="meta-cell"><span class="eyebrow">Status</span>${job_status(j)}</div>
+          <div class="meta-cell"><span class="eyebrow">Progress</span>${job_progress(j)}</div>
+          <div class="meta-cell"><span class="eyebrow">Recipe</span><span>${esc(j.job_type)}</span></div>
+          <div class="meta-cell"><span class="eyebrow">Base model</span><span class="mono">${esc(j.base_model)}</span></div>
+          <div class="meta-cell"><span class="eyebrow">Assigned workers</span>
+    """)
+    render_job_workers(j, mut out)
+    let exit_code = if j.status == "queued" || j.status == "running" { "—" } else { "${j.exit_code}" }
+    out.push_str("</div><div class=\"meta-cell\"><span class=\"eyebrow\">Exit code</span><span class=\"mono\">$exit_code</span></div></div>")
+    if !j.error_message.is_empty() {
+        out.push_str("<div class=\"job-error\">${esc(j.error_message)}</div>")
+    }
+    let logs = if j.logs_tail.is_empty() { "No runner output yet" } else { esc(j.logs_tail) }
+    let disabled = if j.logs_tail.is_empty() { " disabled" } else { "" }
+    out.push_str("""
+        <div class="drawer-block">
+          <div class="section-head">
+            <span class="eyebrow">Runner output</span>
+            <button type="button" class="btn btn-ghost btn-xs" data-action="copy" data-arg="$logs"$disabled>${icon_svg("copy")} Copy logs</button>
+          </div>
+          <pre class="log-viewer" tabindex="0" data-scroll-id="job-logs" data-autoscroll="bottom">$logs</pre>
+        </div>
+      </div>
+      <div class="drawer-foot">
+        <button type="button" class="btn btn-secondary btn-sm" data-action="refresh">${icon_svg("refresh")} Refresh</button>
+    """)
+    render_job_action(j, me_has_perm(s, "compute:manage"), mut out)
+    out.push_str("</div></aside></div>")
+}
+
+priv fn render_drawer(s: UiState, job_index: Option<u64>, mut out: std.bytes.Bytes) -> bool {
+    if job_index is .Some(i) {
+        render_job_drawer(s, s.jobs[i], mut out)
+        return true
+    }
     if !s.selected_user_id.is_empty() {
         let found: Option<User> = .None
         for i in 0u64..s.users.len() {
@@ -1871,7 +1974,6 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) -> bool {
         }
         if found is .Some(n) {
             let can_manage = user_can_manage_node(s, n)
-            let dot = if n.status == "online" && n.enabled { "ok" } else { "idle" }
             let toggle_lbl = if n.enabled { "Disable node" } else { "Enable node" }
             let toggle_arg = if n.enabled { "${n.id}|0" } else { "${n.id}|1" }
             render_drawer_backdrop(s, mut out)
@@ -1880,9 +1982,8 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) -> bool {
             out.push_str("<div class=\"drawer-body\" data-scroll-id=\"inspector-drawer\">")
 
             out.push_str("<div class=\"meta-grid\">")
-            let st_cap = if !n.enabled { "Disabled" } else if n.status == "online" { "Online" } else { "Offline" }
-            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Status</span><div class=\"status-pill\">${led(dot)}$st_cap</div></div>")
-            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Connection</span><div class=\"mono\">${esc(n.connection_mode)} &middot; ${esc(n.backend_type)}</div></div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Status</span>${node_status(n)}</div>")
+            out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Connection</span><div class=\"pill-wrap\"><span class=\"mono\">${esc(n.connection_mode)} &middot; ${esc(n.backend_type)}</span>${compute_badge(n)}</div></div>")
             out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Owner</span><div>${esc(n.owner_username)}</div></div>")
             out.push_str("<div class=\"meta-cell\"><span class=\"eyebrow\">Concurrency</span><div class=\"mono\">${n.active_slots} / ${n.max_concurrency} slots</div></div>")
             out.push_str("</div>")
@@ -2613,7 +2714,10 @@ pub fn render_app(s: UiState) -> str {
     let out = std.bytes.Bytes.with_capacity(16384)
     let is_authed = s.me is .Some(_)
     let screen = if is_authed { "app" } else { "auth" }
-    let drawer_id = if !s.selected_node_id.is_empty() {
+    let job_index = selected_job_index(s)
+    let drawer_id = if job_index is .Some(_) {
+        "job:${s.selected_job_id}"
+    } else if !s.selected_node_id.is_empty() {
         "node:${s.selected_node_id}"
     } else if !s.selected_model_id.is_empty() {
         "model:${s.selected_model_id}"
@@ -2698,7 +2802,7 @@ pub fn render_app(s: UiState) -> str {
             out.push_str("</div></main>")
 
             out.push_str("</div>")
-            let has_drawer = render_drawer(s, mut out)
+            let has_drawer = render_drawer(s, job_index, mut out)
             render_modal(s, mut out)
             if !has_drawer || !s.modal.is_empty() { render_toast(s, mut out) }
         }

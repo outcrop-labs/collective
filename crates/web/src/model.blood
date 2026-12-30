@@ -10,7 +10,7 @@ pub struct InstanceInfo {
     pub public_url: str = ""
     pub ed25519_pub_hex: str = ""
     pub org: str = "Outcrop Labs"
-    pub version: str = "0.3.0-alpha"
+    pub version: str = "0.3.0"
     pub setup_required: bool = false
 }
 
@@ -121,6 +121,8 @@ pub struct Node {
     pub enabled: bool = true
     pub created_at: i64 = 0
     pub active_slots: i64 = 0
+    pub compute_runner_enabled: bool = false
+    pub active_compute_job_id: str = ""
     pub models: Vec<NodeModel> = []
     pub gpus: Vec<NodeGpu> = []
 }
@@ -223,6 +225,12 @@ pub struct TrainingJob {
     pub min_vram_gb: i64 = 24
     pub status: str = "queued"
     pub assigned_nodes: Vec<str> = []
+    pub assigned_node_names: Vec<str> = []
+    pub progress_pct: i64 = 0
+    pub logs_tail: str = ""
+    pub exit_code: i64 = 0
+    pub error_message: str = ""
+    pub last_heartbeat_at: i64 = 0
     pub created_at: i64 = 0
     pub started_at: i64 = 0
     pub finished_at: i64 = 0
@@ -515,6 +523,7 @@ pub struct UiState {
 
     /// Active right slide-over drawer selection
     pub selected_node_id: str
+    pub selected_job_id: str
     pub selected_model_id: str
     pub selected_user_id: str
     pub selected_key_id: str
@@ -582,6 +591,7 @@ pub fn UiState.new() -> UiState {
         modal_arg: "",
         show_form_advanced: false,
         selected_node_id: "",
+        selected_job_id: "",
         selected_model_id: "",
         selected_user_id: "",
         selected_key_id: "",
