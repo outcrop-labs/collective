@@ -4,12 +4,24 @@ pub struct ParsedOpenAiRequest {
     pub model: str
     pub stream: bool
     pub fallback_models: Vec<str>
+    pub max_tokens: i64
+    pub max_completion_tokens: i64
+}
+
+pub fn effective_requested_max_tokens(parsed: ParsedOpenAiRequest) -> i64 {
+    if parsed.max_completion_tokens > parsed.max_tokens {
+        parsed.max_completion_tokens
+    } else {
+        parsed.max_tokens
+    }
 }
 
 pub fn parse_openai_request(body: [u8]) -> ParsedOpenAiRequest fails { std.json.Bad } {
     let cur = std.json.Cursor.new(body)
     let model = cur.str_or("model", "")?
     let stream = cur.bool_or("stream", false)?
+    let max_tokens = cur.i64_or("max_tokens", 0)?
+    let max_completion_tokens = cur.i64_or("max_completion_tokens", 0)?
     let fallbacks: Vec<str> = []
     if cur.opt_field("models")? is .Some(arr_cur) {
         let iter = arr_cur
@@ -23,6 +35,8 @@ pub fn parse_openai_request(body: [u8]) -> ParsedOpenAiRequest fails { std.json.
         model,
         stream,
         fallback_models: fallbacks,
+        max_tokens,
+        max_completion_tokens,
     }
 }
 

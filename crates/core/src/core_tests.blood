@@ -234,3 +234,306 @@ test "session counts exclude expired tokens and password changes are atomic" {
         assert session_status(mut db, "u2", 100)?.active_sessions == 1
     }
 }
+
+test "12-scope RBAC defaults, disabled users, custom overrides, and admin access" {
+    assert all_user_permissions().len() == 12
+
+    let admin = User {
+        id: "u_a", username: "admin", display_name: "Admin",
+        role: "admin", invited_by: "", disabled: false, created_at: 1,
+    }
+    let member = User {
+        id: "u_m", username: "member", display_name: "Member",
+        role: "member", invited_by: "", disabled: false, created_at: 1,
+    }
+    let guest = User {
+        id: "u_g", username: "guest", display_name: "Guest",
+        role: "guest", invited_by: "", disabled: false, created_at: 1,
+    }
+    let unknown = User {
+        id: "u_x", username: "mystery", display_name: "Mystery",
+        role: "observer", invited_by: "", disabled: false, created_at: 1,
+    }
+    let disabled_admin = User {
+        id: "u_d", username: "disabled", display_name: "Disabled",
+        role: "admin", invited_by: "", disabled: true, created_at: 1,
+    }
+    let custom_user = User {
+        id: "u_c", username: "custom", display_name: "Custom",
+        role: "guest", invited_by: "", disabled: false, created_at: 1,
+        custom_permissions: true,
+        permissions: ["models:read", "usage:read_all", "bogus:scope", "models:read"],
+    }
+
+    // Admin has all 12 scopes
+    assert effective_user_permissions("admin", false, []).len() == 12
+    assert user_has_perm(admin, "users:manage")
+    assert user_has_perm(admin, "invites:manage")
+    assert user_has_perm(admin, "instance:manage")
+    assert user_has_perm(admin, "federation:manage")
+    assert !user_has_perm(admin, "not:a_scope")
+    assert user_has_admin_access(admin)
+
+    // Member has exactly 5 default scopes and no admin console access
+    let m_eff = effective_user_permissions("member", false, [])
+    assert m_eff.len() == 5
+    assert user_has_perm(member, "inference:use")
+    assert user_has_perm(member, "models:read")
+    assert user_has_perm(member, "keys:manage")
+    assert user_has_perm(member, "nodes:manage")
+    assert !user_has_perm(member, "invites:manage")
+    assert user_has_perm(member, "compute:manage")
+    assert !user_has_perm(member, "keys:manage_all")
+    assert !user_has_perm(member, "users:manage")
+    assert !user_has_perm(member, "federation:manage")
+    assert !user_has_admin_access(member)
+
+    let inviter = User {
+        id: "u_i", username: "inviter", display_name: "Inviter",
+        role: "member", invited_by: "", disabled: false, created_at: 1,
+        custom_permissions: true, permissions: ["invites:manage"],
+    }
+    assert user_has_admin_access(inviter)
+    assert user_has_perm(inviter, "invites:manage")
+    assert !user_has_perm(inviter, "users:manage")
+    assert !user_has_perm(inviter, "usage:read_all")
+
+    // Guest has exactly 2 default scopes
+    let g_eff = effective_user_permissions("guest", false, [])
+    assert g_eff.len() == 2
+    assert user_has_perm(guest, "inference:use")
+    assert user_has_perm(guest, "models:read")
+    assert !user_has_perm(guest, "keys:manage")
+    assert !user_has_admin_access(guest)
+
+    // Unknown role gets []
+    assert effective_user_permissions("observer", false, []).len() == 0
+    assert !user_has_perm(unknown, "inference:use")
+    assert !user_has_admin_access(unknown)
+
+    // Disabled admin gets no permissions and no admin access
+    assert user_effective_permissions(disabled_admin).len() == 0
+    assert !user_has_perm(disabled_admin, "users:manage")
+    assert !user_has_perm(disabled_admin, "inference:use")
+    assert !user_has_admin_access(disabled_admin)
+
+    // Custom permissions override role defaults and filter invalid/duplicate scopes
+    let c_eff = user_effective_permissions(custom_user)
+    assert c_eff.len() == 2
+    assert user_has_perm(custom_user, "models:read")
+    assert user_has_perm(custom_user, "usage:read_all")
+    assert !user_has_perm(custom_user, "inference:use")
+    assert !user_has_perm(custom_user, "bogus:scope")
+    assert user_has_admin_access(custom_user)
+}
+
+test "fine-grained key policy helpers and router filtering" {
+    // blocked_models always overrides allowed_models (including *)
+    assert key_allows_model(["*"], ["llama-*"], "qwen-32b")
+    assert !key_allows_model(["*"], ["llama-*"], "llama-70b")
+    assert !key_allows_model(["qwen-*"], ["qwen-32b"], "qwen-32b")
+    assert key_allows_model(["qwen-*"], ["qwen-32b"], "qwen-72b")
+    assert !key_allows_model(["qwen-*"], [], "deepseek-r1")
+
+    // IP allowlist exact & wildcard matching
+    assert key_allows_ip([], "")
+    assert !key_allows_ip(["10.0.0.1"], "")
+    assert key_allows_ip(["10.0.0.1"], "10.0.0.1")
+    assert !key_allows_ip(["10.0.0.1"], "10.0.0.2")
+    assert key_allows_ip(["192.168.1.*"], "192.168.1.42")
+    assert !key_allows_ip(["192.168.1.*"], "192.168.2.42")
+    assert key_allows_ip(["*"], "203.0.113.5")
+
+    // Node allowlist by ID or name + federated node filtering in select_candidates
+    let local_node = Node {
+        id: "node_local", owner_user_id: "u1", name: "spark-local",
+        connection_mode: "direct", endpoint_url: "http://10.0.0.1:8000", backend_type: "vllm",
+        max_concurrency: 4, priority: 100, weight: 100, visibility: "collective",
+        status: "online", last_heartbeat_at: 1000, avg_latency_ms: 100, enabled: true, created_at: 1000,
+        models: [
+            NodeModel {
+                id: "m_l1", node_id: "node_local", upstream_model_id: "qwen-32b", public_model_id: "qwen-32b",
+                max_concurrency: 4, context_length: 32768, supports_streaming: true, supports_tools: true, enabled: true,
+            },
+            NodeModel {
+                id: "m_l2", node_id: "node_local", upstream_model_id: "llama-70b", public_model_id: "llama-70b",
+                max_concurrency: 4, context_length: 32768, supports_streaming: true, supports_tools: true, enabled: true,
+            },
+        ],
+    }
+    let fed_node = Node {
+        id: "node_fed", owner_user_id: "u1", name: "peer-north",
+        connection_mode: "federated", endpoint_url: "http://peer.example:8000", backend_type: "openai",
+        max_concurrency: 4, priority: 200, weight: 100, visibility: "federated",
+        status: "online", last_heartbeat_at: 1000, avg_latency_ms: 50, enabled: true, created_at: 1000,
+        models: [
+            NodeModel {
+                id: "m_f1", node_id: "node_fed", upstream_model_id: "qwen-32b", public_model_id: "qwen-32b",
+                max_concurrency: 4, context_length: 32768, supports_streaming: true, supports_tools: true, enabled: true,
+            },
+        ],
+    }
+    let views: Vec<NodeSecretView> = [
+        NodeSecretView { node: local_node, upstream_api_key: "" },
+        NodeSecretView { node: fed_node, upstream_api_key: "" },
+    ]
+    let slots = SlotTracker.new()
+
+    // With allow_federated = true, fed_node wins on priority
+    let c_all = select_candidates(views.view_of(), slots, "qwen-32b", [], [], "u2", "priority", [], [], true)
+    assert c_all.len() == 2
+    assert c_all[0].node_id == "node_fed"
+
+    // With allow_federated = false, fed_node is skipped
+    let c_no_fed = select_candidates(views.view_of(), slots, "qwen-32b", [], [], "u2", "priority", [], [], false)
+    assert c_no_fed.len() == 1
+    assert c_no_fed[0].node_id == "node_local"
+
+    // With allowed_nodes by name or ID
+    let c_by_name = select_candidates(views.view_of(), slots, "qwen-32b", [], [], "u2", "priority", [], ["spark-local"], true)
+    assert c_by_name.len() == 1
+    assert c_by_name[0].node_id == "node_local"
+
+    let c_by_id = select_candidates(views.view_of(), slots, "qwen-32b", [], [], "u2", "priority", [], ["node_fed"], true)
+    assert c_by_id.len() == 1
+    assert c_by_id[0].node_id == "node_fed"
+
+    // Blocked fallback model is excluded
+    let c_blocked_fb = select_candidates(views.view_of(), slots, "qwen-32b", ["llama-70b"], ["*"], "u2", "priority", ["llama-*"], [], true)
+    assert c_blocked_fb.len() == 2
+    for i in 0u64..c_blocked_fb.len() {
+        assert c_blocked_fb[i].public_model_id == "qwen-32b"
+    }
+}
+
+test "idempotent sqlite migration from legacy schema and bucketed usage tracking" {
+    provide { std.sys.Host } {
+        let tmp_path = "/tmp/collective-test-legacy-migration.db"
+        let _ = try std.sys.Fs.remove(tmp_path)
+        defer { let _ = try std.sys.Fs.remove(tmp_path) }
+
+        // Create legacy DB with pre-RBAC schema
+        {
+            let raw_db = bsqlite.Database.open_rw(tmp_path)?
+            defer bsqlite.Database.close(move raw_db)
+            let _ = raw_db.exec("""
+                CREATE TABLE users (
+                    id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    invited_by TEXT NOT NULL DEFAULT '',
+                    disabled INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE invites (
+                    code TEXT PRIMARY KEY,
+                    role TEXT NOT NULL,
+                    created_by TEXT NOT NULL,
+                    max_uses INTEGER NOT NULL DEFAULT 1,
+                    uses INTEGER NOT NULL DEFAULT 0,
+                    expires_at INTEGER NOT NULL DEFAULT 0,
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE api_keys (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    key_prefix TEXT NOT NULL,
+                    key_hash TEXT NOT NULL UNIQUE,
+                    allowed_models_json TEXT NOT NULL DEFAULT '[]',
+                    routing_strategy TEXT NOT NULL DEFAULT 'balanced',
+                    fallback_models_json TEXT NOT NULL DEFAULT '[]',
+                    rpm_limit INTEGER NOT NULL DEFAULT 60,
+                    tpm_limit INTEGER NOT NULL DEFAULT 200000,
+                    monthly_token_limit INTEGER NOT NULL DEFAULT 0,
+                    tokens_used_month INTEGER NOT NULL DEFAULT 0,
+                    max_concurrency INTEGER NOT NULL DEFAULT 4,
+                    expires_at INTEGER NOT NULL DEFAULT 0,
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    last_used_at INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+                INSERT INTO users (id, username, display_name, role, password_hash, invited_by, disabled, created_at)
+                VALUES ('u_legacy', 'legacy_admin', 'Legacy Admin', 'admin', 'hash', '', 0, 100);
+                INSERT INTO invites (code, role, created_by, max_uses, uses, expires_at, revoked, created_at)
+                VALUES ('COL-LEG-0001', 'member', 'legacy_admin', 5, 0, 0, 0, 100);
+                INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, tokens_used_month, created_at)
+                VALUES ('k_legacy', 'u_legacy', 'old-key', 'sk-col-old', 'hash_old', 250, 100);
+            """)?
+        }
+
+        // Open via open_db (runs migrate) and run migrate a second time to verify idempotency
+        let db = open_db(tmp_path)?
+        defer bsqlite.Database.close(move db)
+        migrate(mut db)?
+
+        let day1: i64 = 1700000000
+        let u = get_user_by_id_at(mut db, "u_legacy", day1)? ?? fail StoreError.NotFound { entity: "user" }
+        assert u.username == "legacy_admin"
+        assert !u.custom_permissions
+        assert u.effective_permissions.len() == 12
+        assert u.key_count == 1
+        assert u.tokens_used_month == 0
+
+        let invs = list_invites(mut db)?
+        assert invs.len() == 1
+        assert invs[0].permissions.len() == 0
+
+        let k = get_api_key_by_id_at(mut db, "k_legacy", day1)? ?? fail StoreError.NotFound { entity: "api_key" }
+        assert k.owner_username == "legacy_admin"
+        assert k.scopes.len() == 4
+        assert k.allow_streaming
+        assert k.allow_federated
+        assert k.tokens_used_month == 250
+        assert k.tokens_used_day == 0
+
+        // Record usage on day 1 and verify rollover on day 2 and next month
+        record_api_key_usage(mut db, "k_legacy", 100, day1)?
+        record_user_usage(mut db, "u_legacy", 100, day1)?
+        let k_d1 = get_api_key_by_id_at(mut db, "k_legacy", day1)? ?? fail StoreError.NotFound { entity: "api_key" }
+        assert k_d1.tokens_used_day == 100
+        assert k_d1.tokens_used_month == 350
+        let u_m1 = get_user_by_id_at(mut db, "u_legacy", day1)? ?? fail StoreError.NotFound { entity: "user" }
+        assert u_m1.tokens_used_month == 100
+
+        let day2: i64 = day1 + 86400
+        let k_d2 = get_api_key_by_id_at(mut db, "k_legacy", day2)? ?? fail StoreError.NotFound { entity: "api_key" }
+        assert k_d2.tokens_used_day == 0
+        assert k_d2.tokens_used_month == 350
+
+        let next_month: i64 = day1 + 2592000
+        let k_m2 = get_api_key_by_id_at(mut db, "k_legacy", next_month)? ?? fail StoreError.NotFound { entity: "api_key" }
+        assert k_m2.tokens_used_day == 0
+        assert k_m2.tokens_used_month == 0
+        let u_m2 = get_user_by_id_at(mut db, "u_legacy", next_month)? ?? fail StoreError.NotFound { entity: "user" }
+        assert u_m2.tokens_used_month == 0
+
+        // Audit log round-trip on migrated DB
+        record_audit_log(mut db, "aud_1", "u_legacy", "user.update", "u_legacy", "{\"ok\":true}", day1)?
+        let summary = get_admin_summary(mut db, day1)?
+        assert summary.total_users == 1
+        assert summary.total_keys == 1
+        assert summary.audit_logs.len() == 1
+        assert summary.audit_logs[0].actor_username == "legacy_admin"
+    }
+}
+
+test "CreateApiKeyRequest serde defaults preserve backward compatibility" {
+    let minimal = std.json.decode<CreateApiKeyRequest>(r#"{"name":"basic-key"}"#)?
+    assert minimal.name == "basic-key"
+    assert minimal.scopes.len() == 4
+    assert minimal.allow_streaming
+    assert minimal.allow_federated
+    assert minimal.daily_token_limit == 0
+    assert minimal.max_tokens_per_request == 0
+
+    let locked = std.json.decode<CreateApiKeyRequest>(r#"{"name":"locked-key","scopes":[],"allow_streaming":false,"allow_federated":false,"blocked_models":["gpt-*"]}"#)?
+    assert locked.scopes.len() == 0
+    assert !locked.allow_streaming
+    assert !locked.allow_federated
+    assert locked.blocked_models.len() == 1
+    assert locked.blocked_models[0] == "gpt-*"
+}

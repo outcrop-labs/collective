@@ -108,20 +108,7 @@ pub struct NodeSecretView {
 }
 
 pub fn is_model_allowed(allowed: [str], model_id: str) -> bool {
-    if allowed.len() == 0 { return true }
-    for i in 0u64..allowed.len() {
-        let pat = allowed[i]
-        if pat == "*" || pat == model_id {
-            return true
-        }
-        if pat.ends_with("*") {
-            let prefix = pat[0..pat.len() - 1]
-            if model_id.starts_with(prefix) {
-                return true
-            }
-        }
-    }
-    false
+    key_allows_model(allowed, [], model_id)
 }
 
 pub fn score_candidate(
@@ -159,14 +146,17 @@ pub fn select_candidates(
     allowed_models: [str],
     caller_user_id: str,
     strategy: str,
+    blocked_models: [str] = [],
+    allowed_nodes: [str] = [],
+    allow_federated: bool = true,
 ) -> Vec<RouteCandidate> {
     let target_models: Vec<str> = []
-    if requested_model.len() > 0 && is_model_allowed(allowed_models, requested_model) {
+    if requested_model.len() > 0 && key_allows_model(allowed_models, blocked_models, requested_model) {
         target_models.push(requested_model.clone())
     }
     for i in 0u64..fallback_models.len() {
         let fm = fallback_models[i]
-        if fm != requested_model && is_model_allowed(allowed_models, fm) {
+        if fm != requested_model && key_allows_model(allowed_models, blocked_models, fm) {
             target_models.push(fm.clone())
         }
     }
@@ -180,6 +170,8 @@ pub fn select_candidates(
             let n = nv.node
             if !n.enabled || n.status != "online" { continue }
             if n.visibility == "private" && n.owner_user_id != caller_user_id { continue }
+            if !allow_federated && is_federated_node(n) { continue }
+            if !key_allows_node(allowed_nodes, n.id, n.name) { continue }
             let n_active = slots.node_active(n.id)
             if n.max_concurrency > 0 && n_active >= n.max_concurrency { continue }
 

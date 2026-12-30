@@ -1,0 +1,60 @@
+{
+	admin off
+	auto_https off
+}
+
+:{$PORT:8080} {
+	bind 0.0.0.0
+	root * /srv/docs
+
+	handle /healthz {
+		header Content-Type "text/plain; charset=utf-8"
+		header Cache-Control "no-store"
+		respond "ok" 200
+	}
+
+	handle {
+		encode zstd gzip
+
+		header {
+			X-Content-Type-Options "nosniff"
+			X-Frame-Options "SAMEORIGIN"
+			Referrer-Policy "strict-origin-when-cross-origin"
+			Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		}
+
+		@html {
+			path / *.html
+		}
+		header @html {
+			?Content-Type "text/html; charset=utf-8"
+			Cache-Control "public, max-age=300, must-revalidate"
+		}
+
+		@css {
+			path *.css
+		}
+		header @css {
+			?Content-Type "text/css; charset=utf-8"
+			Cache-Control "public, max-age=86400, stale-while-revalidate=604800"
+		}
+
+		@js {
+			path *.js
+		}
+		header @js {
+			?Content-Type "application/javascript; charset=utf-8"
+			Cache-Control "public, max-age=86400, stale-while-revalidate=604800"
+		}
+
+		@svg {
+			path *.svg
+		}
+		header @svg {
+			?Content-Type "image/svg+xml"
+			Cache-Control "public, max-age=604800, immutable"
+		}
+
+		file_server
+	}
+}

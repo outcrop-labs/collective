@@ -10,6 +10,46 @@ priv fn field_i64(fields: Map<str, str>, key: str, fallback: i64) -> i64 {
     (try std.num.parse_i64(raw)).ok() ?? fallback
 }
 
+priv fn field_bool(fields: Map<str, str>, key: str, fallback: bool) -> bool {
+    match fields.lookup(key) {
+        .Some(v) => v == "1" || v == "true" || v == "on",
+        .None => fallback,
+    }
+}
+
+priv fn collect_user_perms(fields: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if field_bool(fields, "perm_inference_use", false) { out.push("inference:use") }
+    if field_bool(fields, "perm_models_read", false) { out.push("models:read") }
+    if field_bool(fields, "perm_keys_manage", false) { out.push("keys:manage") }
+    if field_bool(fields, "perm_keys_manage_all", false) { out.push("keys:manage_all") }
+    if field_bool(fields, "perm_nodes_manage", false) { out.push("nodes:manage") }
+    if field_bool(fields, "perm_nodes_manage_all", false) { out.push("nodes:manage_all") }
+    if field_bool(fields, "perm_invites_manage", false) { out.push("invites:manage") }
+    if field_bool(fields, "perm_compute_manage", false) { out.push("compute:manage") }
+    if field_bool(fields, "perm_federation_manage", false) { out.push("federation:manage") }
+    if field_bool(fields, "perm_users_manage", false) { out.push("users:manage") }
+    if field_bool(fields, "perm_usage_read_all", false) { out.push("usage:read_all") }
+    if field_bool(fields, "perm_instance_manage", false) { out.push("instance:manage") }
+    out
+}
+
+priv fn collect_key_scopes(fields: Map<str, str>) -> Vec<str> {
+    let has_any = fields.lookup("scope_chat") is .Some(_)
+        || fields.lookup("scope_completions") is .Some(_)
+        || fields.lookup("scope_embeddings") is .Some(_)
+        || fields.lookup("scope_models") is .Some(_)
+    if !has_any {
+        return ["chat", "completions", "embeddings", "models"]
+    }
+    let out: Vec<str> = []
+    if field_bool(fields, "scope_chat", false) { out.push("chat") }
+    if field_bool(fields, "scope_completions", false) { out.push("completions") }
+    if field_bool(fields, "scope_embeddings", false) { out.push("embeddings") }
+    if field_bool(fields, "scope_models", false) { out.push("models") }
+    out
+}
+
 priv fn split_csv(raw: str) -> Vec<str> {
     let out: Vec<str> = []
     if raw.trim().is_empty() { return out }
@@ -55,15 +95,39 @@ priv fn set_toast(mut s: UiState, mut cmds: Vec<UiCommand>, kind: str, msg: str)
     cmds.push(UiCommand { kind: "toast_timer", tag: "${s.toast_seq}" })
 }
 
-/// Tab-scoped data sync so we don't fire 10 redundant GETs and never clobber an open modal form.
-priv fn queue_sync_for_tab(tab: str, mut cmds: Vec<UiCommand>) {
+priv fn queue_admin_sync(s: UiState, mut cmds: Vec<UiCommand>) {
+    if !me_has_admin_access(s) { return }
+    if s.admin_subtab == "users" {
+        if me_has_perm(s, "users:manage") || me_has_perm(s, "usage:read_all") {
+            cmds.push(fetch_cmd("users", "GET", "/api/v1/users"))
+        }
+        if me_has_perm(s, "invites:manage") {
+            cmds.push(fetch_cmd("invites", "GET", "/api/v1/invites"))
+        }
+    } else if s.admin_subtab == "keys" {
+        if me_has_perm(s, "keys:manage_all") {
+            cmds.push(fetch_cmd("keys", "GET", "/api/v1/keys"))
+        }
+    } else if s.admin_subtab == "instance" {
+        cmds.push(fetch_cmd("instance", "GET", "/api/v1/instance"))
+    } else {
+        cmds.push(fetch_cmd("admin_summary", "GET", "/api/v1/admin/summary"))
+    }
+}
+
+/// Tab-scoped data sync so we don't fire redundant GETs or unauthorized calls.
+priv fn queue_sync_for_tab(s: UiState, tab: str, mut cmds: Vec<UiCommand>) {
+    if tab == "nodes" {
+        cmds.push(fetch_cmd("nodes", "GET", "/api/v1/nodes"))
+        return
+    }
+    if tab == "admin" {
+        queue_admin_sync(s, mut cmds)
+        return
+    }
     cmds.push(fetch_cmd("overview", "GET", "/api/v1/overview"))
     if tab == "models" || tab == "playground" {
         cmds.push(fetch_cmd("catalog", "GET", "/api/v1/catalog"))
-    } else if tab == "nodes" {
-        cmds.push(fetch_cmd("nodes", "GET", "/api/v1/nodes"))
-        cmds.push(fetch_cmd("users", "GET", "/api/v1/users"))
-        cmds.push(fetch_cmd("invites", "GET", "/api/v1/invites"))
     } else if tab == "keys" {
         cmds.push(fetch_cmd("keys", "GET", "/api/v1/keys"))
     } else if tab == "compute" {
@@ -126,6 +190,39 @@ priv struct InvitePayload {
     pub role: str
     pub max_uses: i64
     pub expires_in_hours: i64 = 168
+    pub permissions: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct AdminCreateUserPayload {
+    pub username: str
+    pub password: str
+    pub display_name: str
+    pub role: str
+    pub custom_permissions: bool
+    pub permissions: Vec<str>
+    pub monthly_token_limit: i64
+}
+
+@derive(std.Json)
+priv struct AdminUpdateUserPayload {
+    pub username: str
+    pub display_name: str
+    pub role: str
+    pub disabled: bool
+    pub custom_permissions: bool
+    pub permissions: Vec<str>
+    pub monthly_token_limit: i64
+}
+
+@derive(std.Json, Copy)
+priv struct ResetUsagePayload {
+    pub reset_usage: bool
+}
+
+@derive(std.Json)
+priv struct AdminResetPasswordPayload {
+    pub new_password: str
 }
 
 @derive(std.Json)
@@ -157,13 +254,46 @@ priv struct ModelPayload {
 @derive(std.Json)
 priv struct KeyPayload {
     pub name: str
+    pub description: str
+    pub scopes: Vec<str>
     pub allowed_models: Vec<str>
+    pub blocked_models: Vec<str>
+    pub allowed_nodes: Vec<str>
+    pub allow_streaming: bool
+    pub allow_federated: bool
+    pub max_tokens_per_request: i64
     pub routing_strategy: str
     pub fallback_models: Vec<str>
     pub rpm_limit: i64
     pub tpm_limit: i64
+    pub daily_token_limit: i64
     pub monthly_token_limit: i64
     pub max_concurrency: i64
+    pub allowed_ips: Vec<str>
+    pub expires_in_days: i64
+}
+
+@derive(std.Json)
+priv struct UpdateKeyPayload {
+    pub name: str
+    pub description: str
+    pub scopes: Vec<str>
+    pub allowed_models: Vec<str>
+    pub blocked_models: Vec<str>
+    pub allowed_nodes: Vec<str>
+    pub allow_streaming: bool
+    pub allow_federated: bool
+    pub max_tokens_per_request: i64
+    pub routing_strategy: str
+    pub fallback_models: Vec<str>
+    pub rpm_limit: i64
+    pub tpm_limit: i64
+    pub daily_token_limit: i64
+    pub monthly_token_limit: i64
+    pub max_concurrency: i64
+    pub allowed_ips: Vec<str>
+    pub expires_at: i64
+    pub revoked: bool
 }
 
 @derive(std.Json, Copy)
@@ -226,6 +356,13 @@ priv fn reset_playground_params(mut s: UiState) {
     s.pg_system = s.pg_defaults.system.clone()
 }
 
+priv fn clear_drawers(mut s: UiState) {
+    s.selected_node_id = ""
+    s.selected_model_id = ""
+    s.selected_user_id = ""
+    s.selected_key_id = ""
+}
+
 priv fn clear_account(mut s: UiState, mut cmds: Vec<UiCommand>) {
     let fresh = UiState.new()
     fresh.origin = s.origin.clone()
@@ -234,6 +371,37 @@ priv fn clear_account(mut s: UiState, mut cmds: Vec<UiCommand>) {
     fresh.toast_seq = s.toast_seq
     s = fresh
     cmds.push(UiCommand { kind: "clear_token" })
+}
+
+priv fn upsert_user_in_state(mut s: UiState, u: User) {
+    let found = false
+    for i in 0u64..s.users.len() {
+        if s.users[i].id == u.id {
+            s.users[i] = u.clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        s.users.push(u.clone())
+    }
+    if s.me is .Some(cur) && cur.id == u.id {
+        s.me = .Some(u.clone())
+    }
+}
+
+priv fn upsert_key_in_state(mut s: UiState, k: ApiKey) {
+    let found = false
+    for i in 0u64..s.keys.len() {
+        if s.keys[i].id == k.id {
+            s.keys[i] = k.clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        s.keys.push(k.clone())
+    }
 }
 
 pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
@@ -248,7 +416,7 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
         cmds.push(fetch_cmd("instance", "GET", "/api/v1/instance"))
         if !s.token.is_empty() {
             cmds.push(fetch_cmd("me", "GET", "/api/v1/auth/me"))
-            queue_sync_for_tab(s.tab, mut cmds)
+            queue_sync_for_tab(s, s.tab, mut cmds)
             cmds.push(fetch_cmd("catalog", "GET", "/api/v1/catalog"))
         }
         return cmds
@@ -263,6 +431,18 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
     if ev.kind == "input" || ev.kind == "change" {
         if ev.name == "model_filter" {
             s.model_filter = ev.value.clone()
+        } else if ev.name == "admin_audit_filter" {
+            s.admin_audit_filter = ev.value.clone()
+        } else if ev.name == "admin_user_filter" {
+            s.admin_user_filter = ev.value.clone()
+        } else if ev.name == "admin_user_role_filter" {
+            s.admin_user_role_filter = ev.value.clone()
+        } else if ev.name == "admin_user_status_filter" {
+            s.admin_user_status_filter = ev.value.clone()
+        } else if ev.name == "admin_key_filter" {
+            s.admin_key_filter = ev.value.clone()
+        } else if ev.name == "admin_key_status_filter" {
+            s.admin_key_status_filter = ev.value.clone()
         } else if ev.name == "new_node_mode" {
             s.new_node_mode = if ev.value == "direct" { "direct" } else { "tunnel" }
         } else if ev.name == "pg_model" {
@@ -304,13 +484,20 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
     if ev.kind == "action" {
         if ev.name == "nav" {
             s.tab = ev.arg.clone()
-            s.selected_node_id = ""
-            s.selected_model_id = ""
+            clear_drawers(mut s)
             if s.me is .Some(_) {
-                queue_sync_for_tab(s.tab, mut cmds)
+                queue_sync_for_tab(s, s.tab, mut cmds)
             }
-        } else if ev.name == "nodes_subtab" {
-            s.nodes_subtab = ev.arg.clone()
+        } else if ev.name == "settings_subtab" && s.tab == "settings" {
+            s.settings_subtab = ev.arg.clone()
+            if ev.arg == "security" && s.me is .Some(_) {
+                cmds.push(fetch_cmd("sessions", "GET", "/api/v1/auth/sessions"))
+            }
+        } else if ev.name == "admin_subtab" && me_has_admin_access(s) {
+            s.tab = "admin"
+            s.admin_subtab = ev.arg.clone()
+            clear_drawers(mut s)
+            queue_admin_sync(s, mut cmds)
         } else if ev.name == "auth_mode" {
             s.auth_mode = ev.arg.clone()
         } else if ev.name == "set_mode" {
@@ -339,14 +526,19 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
         } else if ev.name == "toggle_form_advanced" {
             s.show_form_advanced = !s.show_form_advanced
         } else if ev.name == "select_node" {
-            s.selected_model_id = ""
+            clear_drawers(mut s)
             s.selected_node_id = ev.arg.clone()
         } else if ev.name == "select_model" {
-            s.selected_node_id = ""
+            clear_drawers(mut s)
             s.selected_model_id = ev.arg.clone()
+        } else if ev.name == "select_user" {
+            clear_drawers(mut s)
+            s.selected_user_id = ev.arg.clone()
+        } else if ev.name == "select_key" {
+            clear_drawers(mut s)
+            s.selected_key_id = ev.arg.clone()
         } else if ev.name == "close_drawer" {
-            s.selected_node_id = ""
-            s.selected_model_id = ""
+            clear_drawers(mut s)
         } else if ev.name == "toggle_pg_params" {
             s.pg_show_params = !s.pg_show_params
         } else if ev.name == "clear_toast" {
@@ -355,15 +547,18 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
             }
         } else if ev.name == "dismiss_key_reveal" {
             s.revealed_secret_key = ""
+            s.revealed_secret_key_label = ""
         } else if ev.name == "dismiss_agent_reveal" {
             s.revealed_agent_token = ""
             s.revealed_agent_node_name = ""
+        } else if ev.name == "dismiss_invite_reveal" {
+            s.revealed_invite_code = ""
         } else if ev.name == "copy" {
             cmds.push(UiCommand { kind: "copy", text: ev.arg.clone() })
             set_toast(mut s, mut cmds, "ok", "Copied to clipboard")
         } else if ev.name == "refresh" {
             if s.modal.is_empty() {
-                queue_sync_for_tab(s.tab, mut cmds)
+                queue_sync_for_tab(s, s.tab, mut cmds)
             }
         } else if ev.name == "logout" {
             cmds.push(fetch_cmd("logout", "POST", "/api/v1/auth/logout"))
@@ -375,7 +570,7 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
             cmds.push(fetch_cmd("sessions", "GET", "/api/v1/auth/sessions"))
         } else if ev.name == "open_playground_model" {
             s.pg_model = ev.arg.clone()
-            s.selected_model_id = ""
+            clear_drawers(mut s)
             s.tab = "playground"
             cmds.push(fetch_cmd("catalog", "GET", "/api/v1/catalog"))
         } else if ev.name == "clear_chat" {
@@ -400,8 +595,20 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
             let parts = ev.arg.split("|")
             if parts.len() == 2 {
                 let rev = parts[1] == "1"
-                cmds.push(fetch_cmd("mut_ok", "PATCH", "/api/v1/keys/${parts[0]}", std.json.encode(KeyTogglePayload { revoked: rev })))
+                cmds.push(fetch_cmd("key_updated", "PATCH", "/api/v1/keys/${parts[0]}", std.json.encode(KeyTogglePayload { revoked: rev })))
             }
+        } else if ev.name == "reset_key_usage" {
+            s.busy = true
+            cmds.push(fetch_cmd("key_updated", "PATCH", "/api/v1/keys/${ev.arg}", std.json.encode(ResetUsagePayload { reset_usage: true })))
+        } else if ev.name == "rotate_key" {
+            s.busy = true
+            cmds.push(fetch_cmd("key_rotated", "POST", "/api/v1/keys/${ev.arg}/rotate"))
+        } else if ev.name == "reset_user_usage" {
+            s.busy = true
+            cmds.push(fetch_cmd("user_updated", "PATCH", "/api/v1/users/${ev.arg}", std.json.encode(ResetUsagePayload { reset_usage: true })))
+        } else if ev.name == "revoke_user_sessions" {
+            s.busy = true
+            cmds.push(fetch_cmd("user_sessions_revoked", "POST", "/api/v1/users/${ev.arg}/revoke-sessions"))
         } else if ev.name == "cancel_job" {
             cmds.push(fetch_cmd("mut_ok", "PATCH", "/api/v1/compute/jobs/${ev.arg}", std.json.encode(JobStatusPayload { status: "cancelled" })))
         } else if ev.name == "set_peer_status" {
@@ -422,7 +629,11 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
                     s.selected_node_id = ""
                     cmds.push(fetch_cmd("mut_ok", "DELETE", "/api/v1/nodes/$id"))
                 } else if kind == "delete_key" {
-                    cmds.push(fetch_cmd("mut_ok", "DELETE", "/api/v1/keys/$id"))
+                    if s.selected_key_id == id { s.selected_key_id = "" }
+                    cmds.push(fetch_cmd("key_deleted", "DELETE", "/api/v1/keys/$id"))
+                } else if kind == "delete_user" {
+                    if s.selected_user_id == id { s.selected_user_id = "" }
+                    cmds.push(fetch_cmd("user_deleted", "DELETE", "/api/v1/users/$id"))
                 } else if kind == "revoke_invite" {
                     cmds.push(fetch_cmd("mut_ok", "DELETE", "/api/v1/invites/$id"))
                 } else if kind == "delete_peer" {
@@ -472,7 +683,7 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
                 new_password: field_str(ev.fields, "new_password"),
             })
             cmds.push(fetch_cmd("change_password", "POST", "/api/v1/auth/password", body))
-        } else if ev.name == "update_instance" {
+        } else if ev.name == "update_instance" && s.tab == "admin" && me_has_perm(s, "instance:manage") {
             let body = std.json.encode(InstancePayload {
                 name: field_str(ev.fields, "name"),
                 slug: field_str(ev.fields, "slug"),
@@ -488,13 +699,52 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
             if s.pg_messages.is_empty() { reset_playground_params(mut s) }
             cmds.push(UiCommand { kind: "save_pref", tag: "playground_${user.id}", text: std.json.encode(s.pg_defaults) })
             set_toast(mut s, mut cmds, "ok", "Playground defaults saved")
-        } else if ev.name == "create_invite" {
+        } else if ev.name == "create_invite" && s.tab == "admin" && me_has_perm(s, "invites:manage") {
             s.busy = true
+            let role_raw = field_str(ev.fields, "role")
             let body = std.json.encode(InvitePayload {
-                role: field_str(ev.fields, "role"),
+                role: if role_raw.is_empty() { "member" } else { role_raw },
                 max_uses: field_i64(ev.fields, "max_uses", 1),
+                expires_in_hours: field_i64(ev.fields, "expires_in_hours", 168),
+                permissions: collect_user_perms(ev.fields),
             })
-            cmds.push(fetch_cmd("mut_ok", "POST", "/api/v1/invites", body))
+            cmds.push(fetch_cmd("invite_created", "POST", "/api/v1/invites", body))
+        } else if ev.name == "admin_create_user" {
+            s.busy = true
+            let role_raw = field_str(ev.fields, "role")
+            let custom_perms = field_bool(ev.fields, "custom_permissions", false)
+            let perms = if custom_perms { collect_user_perms(ev.fields) } else { [] }
+            let body = std.json.encode(AdminCreateUserPayload {
+                username: field_str(ev.fields, "username"),
+                password: field_str(ev.fields, "password"),
+                display_name: field_str(ev.fields, "display_name"),
+                role: if role_raw.is_empty() { "member" } else { role_raw },
+                custom_permissions: custom_perms,
+                permissions: perms,
+                monthly_token_limit: field_i64(ev.fields, "monthly_token_limit", 0),
+            })
+            cmds.push(fetch_cmd("user_created", "POST", "/api/v1/users", body))
+        } else if ev.name == "admin_update_user" {
+            s.busy = true
+            let role_raw = field_str(ev.fields, "role")
+            let custom_perms = field_bool(ev.fields, "custom_permissions", false)
+            let perms = if custom_perms { collect_user_perms(ev.fields) } else { [] }
+            let body = std.json.encode(AdminUpdateUserPayload {
+                username: field_str(ev.fields, "username"),
+                display_name: field_str(ev.fields, "display_name"),
+                role: if role_raw.is_empty() { "member" } else { role_raw },
+                disabled: field_bool(ev.fields, "disabled", false),
+                custom_permissions: custom_perms,
+                permissions: perms,
+                monthly_token_limit: field_i64(ev.fields, "monthly_token_limit", 0),
+            })
+            cmds.push(fetch_cmd("user_updated", "PATCH", "/api/v1/users/${ev.arg}", body))
+        } else if ev.name == "admin_reset_password" {
+            s.busy = true
+            let body = std.json.encode(AdminResetPasswordPayload {
+                new_password: field_str(ev.fields, "new_password"),
+            })
+            cmds.push(fetch_cmd("user_password_reset", "POST", "/api/v1/users/${ev.arg}/reset-password", body))
         } else if ev.name == "create_node" {
             s.busy = true
             let vis_raw = field_str(ev.fields, "visibility")
@@ -523,15 +773,50 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
             let strat_raw = field_str(ev.fields, "routing_strategy")
             let body = std.json.encode(KeyPayload {
                 name: field_str(ev.fields, "name"),
+                description: field_str(ev.fields, "description"),
+                scopes: collect_key_scopes(ev.fields),
                 allowed_models: split_csv(field_str(ev.fields, "allowed_models")),
+                blocked_models: split_csv(field_str(ev.fields, "blocked_models")),
+                allowed_nodes: split_csv(field_str(ev.fields, "allowed_nodes")),
+                allow_streaming: field_bool(ev.fields, "allow_streaming", true),
+                allow_federated: field_bool(ev.fields, "allow_federated", true),
+                max_tokens_per_request: field_i64(ev.fields, "max_tokens_per_request", 0),
                 routing_strategy: if strat_raw.is_empty() { "balanced" } else { strat_raw },
                 fallback_models: split_csv(field_str(ev.fields, "fallback_models")),
                 rpm_limit: field_i64(ev.fields, "rpm_limit", 60),
                 tpm_limit: field_i64(ev.fields, "tpm_limit", 200000),
+                daily_token_limit: field_i64(ev.fields, "daily_token_limit", 0),
                 monthly_token_limit: field_i64(ev.fields, "monthly_token_limit", 0),
                 max_concurrency: field_i64(ev.fields, "max_concurrency", 4),
+                allowed_ips: split_csv(field_str(ev.fields, "allowed_ips")),
+                expires_in_days: field_i64(ev.fields, "expires_in_days", 0),
             })
             cmds.push(fetch_cmd("key_created", "POST", "/api/v1/keys", body))
+        } else if ev.name == "update_key" {
+            s.busy = true
+            let strat_raw = field_str(ev.fields, "routing_strategy")
+            let body = std.json.encode(UpdateKeyPayload {
+                name: field_str(ev.fields, "name"),
+                description: field_str(ev.fields, "description"),
+                scopes: collect_key_scopes(ev.fields),
+                allowed_models: split_csv(field_str(ev.fields, "allowed_models")),
+                blocked_models: split_csv(field_str(ev.fields, "blocked_models")),
+                allowed_nodes: split_csv(field_str(ev.fields, "allowed_nodes")),
+                allow_streaming: field_bool(ev.fields, "allow_streaming", true),
+                allow_federated: field_bool(ev.fields, "allow_federated", true),
+                max_tokens_per_request: field_i64(ev.fields, "max_tokens_per_request", 0),
+                routing_strategy: if strat_raw.is_empty() { "balanced" } else { strat_raw },
+                fallback_models: split_csv(field_str(ev.fields, "fallback_models")),
+                rpm_limit: field_i64(ev.fields, "rpm_limit", 60),
+                tpm_limit: field_i64(ev.fields, "tpm_limit", 200000),
+                daily_token_limit: field_i64(ev.fields, "daily_token_limit", 0),
+                monthly_token_limit: field_i64(ev.fields, "monthly_token_limit", 0),
+                max_concurrency: field_i64(ev.fields, "max_concurrency", 4),
+                allowed_ips: split_csv(field_str(ev.fields, "allowed_ips")),
+                expires_at: field_i64(ev.fields, "expires_at", 0),
+                revoked: field_bool(ev.fields, "revoked", false),
+            })
+            cmds.push(fetch_cmd("key_updated", "PATCH", "/api/v1/keys/${ev.arg}", body))
         } else if ev.name == "create_pool" {
             s.busy = true
             let body = std.json.encode(PoolPayload {
@@ -567,6 +852,10 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
             cmds.push(fetch_cmd("mut_ok", "POST", "/api/v1/federation/peers", body))
         } else if ev.name == "playground_send" {
             if s.pg_streaming {
+                return cmds
+            }
+            if s.me is .Some(u) && !user_has_perm(u, "inference:use") {
+                set_toast(mut s, mut cmds, "err", "Missing required permission: inference:use")
                 return cmds
             }
             let prompt = field_str(ev.fields, "prompt")
@@ -647,12 +936,12 @@ pub fn apply_response(mut s: UiState, resp: UiApiResponse) -> Vec<UiCommand> {
         }
     } else if resp.tag == "me" || resp.tag == "update_profile" {
         if (try std.json.decode<User>(resp.body)) is .Ok(u) {
+            s.me = .Some(u.clone())
             if resp.tag == "me" {
                 cmds.push(UiCommand { kind: "load_playground", tag: "playground_${u.id}" })
             } else {
                 set_toast(mut s, mut cmds, "ok", "Profile saved")
             }
-            s.me = .Some(u)
         }
     } else if resp.tag == "sessions" {
         if (try std.json.decode<SessionStatus>(resp.body)) is .Ok(status) {
@@ -669,13 +958,17 @@ pub fn apply_response(mut s: UiState, resp: UiApiResponse) -> Vec<UiCommand> {
             cmds.push(UiCommand { kind: "save_token", text: a.token })
             cmds.push(UiCommand { kind: "load_playground", tag: "playground_${a.user.id}" })
             s.me = .Some(a.user)
-            queue_sync_for_tab(s.tab, mut cmds)
+            queue_sync_for_tab(s, s.tab, mut cmds)
             cmds.push(fetch_cmd("catalog", "GET", "/api/v1/catalog"))
         }
     } else if resp.tag == "overview" {
         if (try std.json.decode<ClusterOverview>(resp.body)) is .Ok(ov) {
             s.instance = ov.instance.clone()
             s.overview = ov
+        }
+    } else if resp.tag == "admin_summary" {
+        if (try std.json.decode<AdminSummary>(resp.body)) is .Ok(sum) {
+            s.admin_summary = sum
         }
     } else if resp.tag == "catalog" {
         if (try std.json.decode<Vec<CatalogModel>>(resp.body)) is .Ok(c) {
@@ -703,29 +996,103 @@ pub fn apply_response(mut s: UiState, resp: UiApiResponse) -> Vec<UiCommand> {
             s.modal = ""
             s.show_form_advanced = false
             s.tab = "nodes"
-            s.nodes_subtab = "nodes"
             if !nc.agent_token.is_empty() {
                 s.revealed_agent_token = nc.agent_token
                 s.revealed_agent_node_name = nc.node.name
             }
             set_toast(mut s, mut cmds, "ok", "Node connected")
-            queue_sync_for_tab("nodes", mut cmds)
+            queue_sync_for_tab(s, "nodes", mut cmds)
         }
+    } else if resp.tag == "invite_created" {
+        if (try std.json.decode<Invite>(resp.body)) is .Ok(inv) {
+            s.modal = ""
+            s.show_form_advanced = false
+            s.admin_subtab = "users"
+            s.revealed_invite_code = inv.code.clone()
+            set_toast(mut s, mut cmds, "ok", "Invite minted")
+            queue_admin_sync(s, mut cmds)
+        }
+    } else if resp.tag == "user_created" {
+        if (try std.json.decode<User>(resp.body)) is .Ok(u) {
+            s.modal = ""
+            s.show_form_advanced = false
+            upsert_user_in_state(mut s, u.clone())
+            set_toast(mut s, mut cmds, "ok", "User @${u.username} created")
+            queue_admin_sync(s, mut cmds)
+        }
+    } else if resp.tag == "user_updated" {
+        if (try std.json.decode<User>(resp.body)) is .Ok(u) {
+            upsert_user_in_state(mut s, u.clone())
+            set_toast(mut s, mut cmds, "ok", "Saved @${u.username}")
+            queue_admin_sync(s, mut cmds)
+        }
+    } else if resp.tag == "user_password_reset" {
+        set_toast(mut s, mut cmds, "ok", "Password reset and user sessions revoked")
+        queue_admin_sync(s, mut cmds)
+    } else if resp.tag == "user_sessions_revoked" {
+        let rev = (try std.json.decode<RevokeSessionsResponse>(resp.body)).ok() ?? RevokeSessionsResponse {}
+        let lbl = if rev.revoked == 1 { "Revoked 1 session" } else { "Revoked ${rev.revoked} sessions" }
+        set_toast(mut s, mut cmds, "ok", lbl)
+        queue_admin_sync(s, mut cmds)
+    } else if resp.tag == "user_deleted" {
+        s.modal = ""
+        s.modal_arg = ""
+        s.selected_user_id = ""
+        set_toast(mut s, mut cmds, "ok", "User deleted")
+        queue_admin_sync(s, mut cmds)
     } else if resp.tag == "key_created" {
         if (try std.json.decode<ApiKeyCreated>(resp.body)) is .Ok(kc) {
             s.modal = ""
             s.show_form_advanced = false
-            s.tab = "keys"
+            upsert_key_in_state(mut s, kc.api_key.clone())
+            if s.tab != "admin" {
+                s.tab = "keys"
+            }
             s.revealed_secret_key = kc.secret_key
+            s.revealed_secret_key_label = "API key created — ${kc.api_key.name}"
             set_toast(mut s, mut cmds, "ok", "API key created")
-            queue_sync_for_tab("keys", mut cmds)
+            cmds.push(fetch_cmd("keys", "GET", "/api/v1/keys"))
+            if me_has_admin_access(s) {
+                cmds.push(fetch_cmd("admin_summary", "GET", "/api/v1/admin/summary"))
+            }
+        }
+    } else if resp.tag == "key_updated" {
+        if (try std.json.decode<ApiKey>(resp.body)) is .Ok(k) {
+            upsert_key_in_state(mut s, k.clone())
+            set_toast(mut s, mut cmds, "ok", "API key updated")
+            cmds.push(fetch_cmd("keys", "GET", "/api/v1/keys"))
+            if me_has_admin_access(s) {
+                cmds.push(fetch_cmd("admin_summary", "GET", "/api/v1/admin/summary"))
+            }
+        }
+    } else if resp.tag == "key_rotated" {
+        if (try std.json.decode<ApiKeyCreated>(resp.body)) is .Ok(kc) {
+            upsert_key_in_state(mut s, kc.api_key.clone())
+            s.revealed_secret_key = kc.secret_key
+            s.revealed_secret_key_label = "Secret rotated — ${kc.api_key.name}"
+            set_toast(mut s, mut cmds, "ok", "Secret rotated. Copy the new key now.")
+            cmds.push(fetch_cmd("keys", "GET", "/api/v1/keys"))
+            if me_has_admin_access(s) {
+                cmds.push(fetch_cmd("admin_summary", "GET", "/api/v1/admin/summary"))
+            }
+        }
+    } else if resp.tag == "key_deleted" {
+        s.modal = ""
+        s.modal_arg = ""
+        set_toast(mut s, mut cmds, "ok", "API key deleted")
+        cmds.push(fetch_cmd("keys", "GET", "/api/v1/keys"))
+        if me_has_admin_access(s) {
+            cmds.push(fetch_cmd("admin_summary", "GET", "/api/v1/admin/summary"))
         }
     } else if resp.tag == "mut_ok" {
+        if s.modal_arg == "revoke_invite|${s.revealed_invite_code}|${s.revealed_invite_code}" {
+            s.revealed_invite_code = ""
+        }
         s.modal = ""
         s.modal_arg = ""
         s.show_form_advanced = false
         set_toast(mut s, mut cmds, "ok", "Changes saved")
-        queue_sync_for_tab(s.tab, mut cmds)
+        queue_sync_for_tab(s, s.tab, mut cmds)
     }
 
     cmds

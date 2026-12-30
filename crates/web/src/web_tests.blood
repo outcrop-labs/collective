@@ -9,7 +9,7 @@ test "ui renders headerless toolbars, standard vs advanced disclosure, modals, a
     let _ = apply_response(mut s, UiApiResponse {
         tag: "instance",
         status: 200,
-        body: r#"{"instance_id":"i1","name":"Outcrop <West>","slug":"outcrop-west","public_url":"http://localhost:8787","ed25519_pub_hex":"deadbeef","org":"Outcrop Labs","version":"0.1.0","setup_required":true}"#,
+        body: r#"{"instance_id":"i1","name":"Outcrop <West>","slug":"outcrop-west","public_url":"http://localhost:8787","ed25519_pub_hex":"deadbeef","org":"Outcrop Labs","version":"0.2.0","setup_required":true}"#,
     })
     let auth_html = render_app(s)
     assert auth_html.contains("Initialize Node")
@@ -34,7 +34,7 @@ test "ui renders headerless toolbars, standard vs advanced disclosure, modals, a
     })
     assert s.me is .Some(_)
 
-    // Standard mode hides advanced form fields until toggled
+    // Standard mode keeps collapsible advanced panel mounted with hidden attribute until toggled
     let _ = apply_event(mut s, UiEvent { kind: "action", name: "open_modal", arg: "create_key" })
     let key_simple = render_app(s)
     assert key_simple.contains("Create API key")
@@ -42,22 +42,27 @@ test "ui renders headerless toolbars, standard vs advanced disclosure, modals, a
     assert key_simple.contains("aria-expanded=\"false\"")
     assert key_simple.contains("class=\"shell\" inert")
     assert key_simple.contains("data-scroll-id=\"modal-create_key\"")
-    assert !key_simple.contains("Routing strategy")
+    assert key_simple.contains("<div class=\"adv-panel\" hidden>")
+    assert key_simple.contains("name=\"scope_chat\"")
+    assert key_simple.contains("name=\"blocked_models\"")
+    assert key_simple.contains("name=\"allow_streaming\"")
 
     let _ = apply_event(mut s, UiEvent { kind: "action", name: "toggle_form_advanced" })
     let key_adv = render_app(s)
     assert key_adv.contains("Routing strategy")
     assert key_adv.contains("aria-expanded=\"true\"")
+    assert !key_adv.contains("<div class=\"adv-panel\" hidden>")
 
-    // Close modal and verify all tabs render cleanly with zero redundant <h1> tags
+    // Close modal and verify all tabs (including admin) render cleanly with zero redundant <h1> tags
     let _ = apply_event(mut s, UiEvent { kind: "action", name: "close_modal" })
-    let tabs: Vec<str> = ["overview", "models", "playground", "keys", "nodes", "compute", "federation", "settings"]
+    let tabs: Vec<str> = ["overview", "models", "playground", "keys", "nodes", "compute", "federation", "admin", "settings"]
     for i in 0u64..tabs.len() {
         let _ = apply_event(mut s, UiEvent { kind: "action", name: "nav", arg: tabs[i].clone() })
         let html = render_app(s)
         assert html.contains("COLLECTIVE")
         assert !html.contains("OUTCROP LABS")
         assert html.contains("data-action=\"nav\" data-arg=\"settings\"")
+        assert html.contains("data-action=\"nav\" data-arg=\"admin\"")
         assert html.contains("data-screen=\"app\"")
         assert html.contains("data-tab=\"${tabs[i]}\"")
         assert html.contains("data-theme-choice=\"dark\"")
@@ -99,18 +104,16 @@ test "ui renders headerless toolbars, standard vs advanced disclosure, modals, a
         } else if tabs[i] == "federation" {
             assert html.contains("data-plate=\"federation\"")
             assert html.contains("class=\"federation-link\"")
+        } else if tabs[i] == "admin" {
+            assert html.contains("Overview &amp; Audit")
+            assert html.contains("Users &amp; Invites")
+            assert html.contains("Global Keys")
+            assert html.contains(">Instance</button>")
         } else if tabs[i] == "settings" {
             assert html.contains("aria-label=\"Settings\" title=\"Settings\" aria-current=\"page\"")
             assert html.contains("data-form=\"update_profile\"")
-            assert html.contains("data-form=\"change_password\"")
-            assert html.contains("data-action=\"revoke_others\"")
-            assert html.contains("data-form=\"playground_defaults\"")
-            assert html.contains("data-form=\"update_instance\"")
-            assert html.contains("Built by Outcrop Labs")
-            assert html.contains("MIT + NO CLAUDE (MITNC-1.0)")
-            assert html.contains("SEIZE THE MEANS OF COMPUTE")
-            assert html.contains("Shift+T")
-            assert html.contains("Shift+A")
+            assert html.contains("Standing &amp; Access")
+            assert !html.contains("data-form=\"update_instance\"")
         }
         assert !html.contains("<h1")
         assert !html.contains("WASM")
@@ -195,6 +198,98 @@ test "ui renders headerless toolbars, standard vs advanced disclosure, modals, a
     assert s.advanced_mode
 }
 
+test "settings show one personal section at a time even for administrators" {
+    let s = UiState.new()
+    s.me = .Some(User { role: "admin", monthly_token_limit: 1000, tokens_used_month: 250 })
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "nav", arg: "settings" })
+    assert s.settings_subtab == "account"
+    let sections: Vec<str> = ["account", "security", "preferences", "about"]
+    for i in 0u64..sections.len() {
+        let sub = sections[i]
+        let cmds = apply_event(mut s, UiEvent { kind: "action", name: "settings_subtab", arg: sub.clone() })
+        let html = render_app(s)
+        assert html.contains("role=\"tablist\" aria-label=\"Settings sections\"")
+        assert html.contains("aria-labelledby=\"tab-$sub\"")
+        assert html.contains("data-form=\"update_profile\"") == (sub == "account")
+        assert html.contains("Standing &amp; Access") == (sub == "account")
+        assert html.contains("data-form=\"change_password\"") == (sub == "security")
+        assert html.contains("data-action=\"revoke_others\"") == (sub == "security")
+        assert html.contains("data-form=\"playground_defaults\"") == (sub == "preferences")
+        assert html.contains("View mode") == (sub == "preferences")
+        assert !html.contains("Telemetry") && !html.contains("telemetry")
+        assert html.contains("class=\"about-imprint\"") == (sub == "about")
+        assert html.contains("Built by Outcrop Labs") == (sub == "about")
+        assert !html.contains("update_instance")
+        assert !html.contains("Collective instance")
+        assert !html.contains("<h1")
+        assert !html.contains("WASM")
+        if sub == "account" {
+            assert html.contains("12 / 12")
+            assert html.contains("aria-valuenow=\"25\"")
+        } else if sub == "security" {
+            assert cmds.len() == 1
+            assert cmds[0].url == "/api/v1/auth/sessions"
+            assert html.contains("data-action=\"refresh_sessions\"")
+        } else if sub == "preferences" {
+            assert html.contains("Shift+T")
+            assert html.contains("Shift+A")
+        } else {
+            assert html.contains("About Collective")
+            assert html.contains("v0.2.0")
+            assert html.contains("class=\"about-credit muted\"")
+            assert html.contains("MIT + NO CLAUDE (MITNC-1.0)")
+            assert html.contains("SEIZE THE MEANS OF COMPUTE")
+        }
+    }
+}
+
+test "nodes only sync and render infrastructure even with populated admin state" {
+    let s = UiState.new()
+    s.me = .Some(User { role: "admin" })
+    s.invites = [Invite { code: "COL-UNRELATED" }]
+    s.users = [User { username: "unrelated" }]
+    s.revealed_invite_code = "COL-UNRELATED"
+    let cmds = apply_event(mut s, UiEvent { kind: "action", name: "nav", arg: "nodes" })
+    assert cmds.len() == 1
+    assert cmds[0].url == "/api/v1/nodes"
+    let html = render_app(s)
+    assert html.contains("aria-label=\"Nodes\" title=\"Nodes\"")
+    assert html.contains("<main class=\"main\" aria-label=\"Nodes\">")
+    assert html.contains("Refresh nodes")
+    assert html.contains("Connect node")
+    assert html.contains("data-plate=\"relay\"")
+    assert !html.contains("Members")
+    assert !html.contains("Invite")
+    assert !html.contains("invite")
+    assert !html.contains("tbl-users")
+    assert !html.contains("COL-UNRELATED")
+    assert !html.contains("inline-tabs")
+    s.nodes = [Node { name: "alpha", status: "online" }, Node { name: "beta", status: "online", enabled: false }]
+    let populated = render_app(s)
+    assert populated.contains("2 nodes")
+    assert populated.contains("1 online")
+    assert populated.contains("tbl-nodes")
+    assert !populated.contains("unrelated")
+}
+
+test "theme and illustration hooks remain available in the web assets" {
+    provide { std.sys.SystemFs } {
+        let css = std.sys.Fs.read_text("assets/style.css")?
+        assert css.contains("--draft-rule")
+        assert css.contains("--matrix-dot")
+        assert css.contains("--anim-offset")
+        assert css.contains("--travel")
+        assert css.contains(".relay-wave")
+        assert css.contains(".optic-reticle")
+        assert css.contains(".cipher-track")
+        assert css.contains(".rack-led")
+        assert css.contains(".federation-link")
+        assert css.contains(".about-credit")
+        let index = std.sys.Fs.read_text("assets/index.html")?
+        assert index.contains("<title>Collective</title>")
+    }
+}
+
 test "settings edit the current account and keep password errors separate from expired sessions" {
     let s = UiState.new()
     let _ = apply_event(mut s, UiEvent { kind: "boot", value: "active" })
@@ -208,13 +303,11 @@ test "settings edit the current account and keep password errors separate from e
     assert nav[nav.len() - 1].url == "/api/v1/auth/sessions"
     let _ = apply_response(mut s, UiApiResponse { tag: "sessions", status: 200, body: r#"{"active_sessions":2}"# })
     let html = render_app(s)
-    assert html.contains("2 active sessions")
+    assert html.contains("5 / 12")
+    assert !html.contains("Monthly tokens")
     assert html.contains("A &lt;B&gt;")
     assert !html.contains("data-form=\"update_instance\"")
-    let revoke = apply_event(mut s, UiEvent { kind: "action", name: "revoke_others" })
-    assert revoke[0].method == "POST"
-    assert revoke[0].url == "/api/v1/auth/sessions/revoke_others"
-
+    assert !html.contains("data-action=\"nav\" data-arg=\"admin\"")
     let profile: Map<str, str> = Map.new()
     profile.insert("username", "sam")
     profile.insert("display_name", "Sam")
@@ -227,6 +320,12 @@ test "settings edit the current account and keep password errors separate from e
     })
     assert render_app(s).contains("Sam &amp; Co.")
     assert s.toast_msg == "Profile saved"
+
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "settings_subtab", arg: "security" })
+    assert render_app(s).contains("2 active sessions")
+    let revoke = apply_event(mut s, UiEvent { kind: "action", name: "revoke_others" })
+    assert revoke[0].method == "POST"
+    assert revoke[0].url == "/api/v1/auth/sessions/revoke_others"
 
     let fields: Map<str, str> = Map.new()
     fields.insert("current_password", "current-password-value")
@@ -251,7 +350,10 @@ test "settings edit the current account and keep password errors separate from e
 test "instance updates refresh About and defaults apply to new playground chats" {
     let s = UiState.new()
     s.me = .Some(User { id: "owner", role: "admin" })
-    s.tab = "settings"
+    s.tab = "admin"
+    let section = apply_event(mut s, UiEvent { kind: "action", name: "admin_subtab", arg: "instance" })
+    assert section[0].url == "/api/v1/instance"
+    assert render_app(s).contains("data-form=\"update_instance\"")
     let fields: Map<str, str> = Map.new()
     fields.insert("name", "New collective")
     fields.insert("slug", "new")
@@ -263,12 +365,21 @@ test "instance updates refresh About and defaults apply to new playground chats"
         tag: save[0].tag.clone(), status: 200,
         body: r#"{"name":"New collective","slug":"new","public_url":"https://new.example/","ed25519_pub_hex":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
     })
+    let instance = render_app(s)
+    assert instance.contains("Instance identity")
+    assert instance.contains("Copy Ed25519 fingerprint")
+    assert instance.contains("data-arg=\"https://new.example/v1\"")
+    assert !instance.contains("<h1")
+    assert !instance.contains("WASM")
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "nav", arg: "settings" })
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "settings_subtab", arg: "about" })
     let html = render_app(s)
     assert s.instance.name == "New collective"
     assert html.contains("data-arg=\"https://new.example/v1\"")
     assert html.contains("Copy Ed25519 fingerprint")
     assert html.contains("data-arg=\"66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925\"")
 
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "settings_subtab", arg: "preferences" })
     let defaults: Map<str, str> = Map.new()
     defaults.insert("stream", "0")
     defaults.insert("system", "Hello <world>")
@@ -290,4 +401,251 @@ test "instance updates refresh About and defaults apply to new playground chats"
     let send = apply_event(mut s, UiEvent { kind: "submit", name: "playground_send", fields: chat })
     assert send[0].body.contains("\"stream\":false")
     assert send[0].body.contains("Hello <world>")
+}
+
+test "admin console subtabs, user inspector 12-scope matrix, and custom ACL submission" {
+    let s = UiState.new()
+    let _ = apply_response(mut s, UiApiResponse {
+        tag: "me",
+        status: 200,
+        body: r#"{"id":"u_adm","username":"founder","display_name":"Founder","role":"admin","disabled":false,"custom_permissions":false,"permissions":[],"effective_permissions":["inference:use","models:read","keys:manage","keys:manage_all","nodes:manage","nodes:manage_all","invites:manage","compute:manage","federation:manage","users:manage","usage:read_all","instance:manage"],"monthly_token_limit":0,"tokens_used_month":0,"active_sessions":1,"key_count":1,"node_count":1}"#,
+    })
+    let nav_cmds = apply_event(mut s, UiEvent { kind: "action", name: "nav", arg: "admin" })
+    assert nav_cmds.len() == 1
+    assert nav_cmds[0].url == "/api/v1/admin/summary"
+
+    let _ = apply_response(mut s, UiApiResponse {
+        tag: "admin_summary",
+        status: 200,
+        body: r#"{"total_users":3,"disabled_users":1,"active_sessions":2,"total_keys":4,"revoked_keys":1,"online_nodes":2,"offline_nodes":1,"disabled_nodes":0,"total_requests_24h":42,"error_requests_24h":1,"total_tokens_24h":12500,"audit_logs":[{"id":"aud_1","actor_user_id":"u_adm","actor_username":"founder","action":"user.create","target_id":"u_2","detail_json":"{\"username\":\"ada\"}","created_at":1798578300}]}"#,
+    })
+    let _ = apply_response(mut s, UiApiResponse {
+        tag: "users",
+        status: 200,
+        body: r#"[{"id":"u_adm","username":"founder","display_name":"Founder","role":"admin","disabled":false,"custom_permissions":false,"permissions":[],"effective_permissions":["inference:use","models:read","keys:manage","keys:manage_all","nodes:manage","nodes:manage_all","invites:manage","compute:manage","federation:manage","users:manage","usage:read_all","instance:manage"],"monthly_token_limit":0,"tokens_used_month":0,"active_sessions":1,"key_count":1,"node_count":1},{"id":"u_2","username":"ada","display_name":"Ada Lovelace","role":"member","disabled":false,"custom_permissions":true,"permissions":["inference:use","models:read","usage:read_all"],"effective_permissions":["inference:use","models:read","usage:read_all"],"monthly_token_limit":50000,"tokens_used_month":12000,"active_sessions":2,"key_count":3,"node_count":1}]"#,
+    })
+
+    // Overview & Audit subtab
+    let ov_html = render_app(s)
+    assert ov_html.contains("user.create")
+    assert ov_html.contains("@founder")
+    assert ov_html.contains("data-scroll-id=\"tbl-admin-audit\"")
+    assert !ov_html.contains("<h1")
+    assert !ov_html.contains("WASM")
+
+    assert ov_html.contains("class=\"quick-tile\" data-action=\"admin_subtab\" data-arg=\"instance\"")
+    assert !ov_html.contains("data-form=\"update_instance\"")
+    let users_cmds = apply_event(mut s, UiEvent { kind: "action", name: "admin_subtab", arg: "users" })
+    assert users_cmds.len() == 2
+    assert users_cmds[0].url == "/api/v1/users"
+    assert users_cmds[1].url == "/api/v1/invites"
+    s.invites = [Invite { code: "COL-FIRST", max_uses: 3, uses: 1 }, Invite { code: "COL-SECOND", permissions: ["models:read"], revoked: true }]
+    let users_html = render_app(s)
+    assert users_html.contains("Users &amp; Permissions")
+    assert users_html.contains("Registration Invites")
+    assert users_html.contains("tbl-invites")
+    assert users_html.contains("COL-FIRST")
+    assert users_html.contains("1 / 3")
+    assert users_html.contains("Custom · 1")
+    assert users_html.contains("Revoke invite")
+    assert users_html.contains("Revoked")
+    assert !users_html.contains("tbl-admin-audit")
+    assert !users_html.contains("<h1")
+    assert !users_html.contains("WASM")
+    assert users_html.contains("Ada Lovelace")
+    assert users_html.contains("Custom ACL · 3/12")
+    assert users_html.contains("Role defaults · 12/12")
+    assert users_html.contains("data-scroll-id=\"tbl-admin-users\"")
+
+    // Open User Inspector drawer
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "select_user", arg: "u_2" })
+    let drawer_html = render_app(s)
+    assert drawer_html.contains("class=\"shell\" inert")
+    assert drawer_html.contains("data-drawer=\"user:u_2\"")
+    assert drawer_html.contains("USER INSPECTOR &amp; PERMISSIONS")
+    assert drawer_html.contains("Inference &amp; Models")
+    assert drawer_html.contains("Keys &amp; Nodes")
+    assert drawer_html.contains("Pools &amp; Federation")
+    assert drawer_html.contains("Collective Admin")
+    assert drawer_html.contains("inference:use")
+    assert drawer_html.contains("usage:read_all")
+    assert drawer_html.contains("instance:manage")
+    assert drawer_html.contains("data-form=\"admin_update_user\"")
+    assert drawer_html.contains("data-form=\"admin_reset_password\"")
+    assert drawer_html.contains("data-action=\"revoke_user_sessions\"")
+    assert drawer_html.contains("data-action=\"reset_user_usage\"")
+    assert !drawer_html.contains("<h1")
+    assert !drawer_html.contains("WASM")
+
+    // Submit updated permissions with explicit "0" / "1" checkboxes
+    let uf: Map<str, str> = Map.new()
+    uf.insert("username", "ada")
+    uf.insert("display_name", "Ada L.")
+    uf.insert("role", "member")
+    uf.insert("disabled", "0")
+    uf.insert("monthly_token_limit", "75000")
+    uf.insert("custom_permissions", "1")
+    uf.insert("perm_inference_use", "1")
+    uf.insert("perm_models_read", "0")
+    uf.insert("perm_usage_read_all", "1")
+    let patch_cmds = apply_event(mut s, UiEvent { kind: "submit", name: "admin_update_user", arg: "u_2", fields: uf })
+    assert patch_cmds.len() == 1
+    assert patch_cmds[0].method == "PATCH"
+    assert patch_cmds[0].url == "/api/v1/users/u_2"
+    assert patch_cmds[0].body.contains("\"custom_permissions\":true")
+    assert patch_cmds[0].body.contains("\"inference:use\"")
+    assert patch_cmds[0].body.contains("\"usage:read_all\"")
+    assert !patch_cmds[0].body.contains("\"models:read\"")
+}
+
+test "fine-grained API key permissions, inspector drawer, and secret rotation banner" {
+    let s = UiState.new()
+    s.me = .Some(User { id: "u_adm", username: "founder", role: "admin" })
+    s.tab = "admin"
+    let cmds = apply_event(mut s, UiEvent { kind: "action", name: "admin_subtab", arg: "keys" })
+    assert cmds.len() == 1
+    assert cmds[0].url == "/api/v1/keys"
+    let _ = apply_response(mut s, UiApiResponse {
+        tag: "keys",
+        status: 200,
+        body: r#"[{"id":"key_1","user_id":"u_adm","owner_username":"founder","name":"CI Runner","description":"Nightly evals","key_prefix":"sk-col-abcd","scopes":["chat","models"],"allowed_models":["qwen-*"],"blocked_models":["qwen-preview"],"allowed_nodes":["spark-1"],"allow_streaming":false,"allow_federated":true,"max_tokens_per_request":4096,"routing_strategy":"lowest_latency","fallback_models":["qwen-7b"],"rpm_limit":30,"tpm_limit":100000,"daily_token_limit":25000,"tokens_used_day":5000,"monthly_token_limit":250000,"tokens_used_month":12000,"max_concurrency":2,"allowed_ips":["10.0.*"],"expires_at":0,"revoked":false,"last_used_at":0,"created_at":1798578300}]"#,
+    })
+
+    let keys_html = render_app(s)
+    assert !keys_html.contains("Registration Invites")
+    assert !keys_html.contains("<h1")
+    assert !keys_html.contains("WASM")
+    assert keys_html.contains("CI Runner")
+    assert keys_html.contains("Nightly evals")
+    assert keys_html.contains("Block: qwen-preview")
+    assert keys_html.contains("data-scroll-id=\"tbl-admin-keys\"")
+
+    // Open Key Inspector drawer
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "select_key", arg: "key_1" })
+    let kdrawer = render_app(s)
+    assert kdrawer.contains("data-drawer=\"key:key_1\"")
+    assert kdrawer.contains("API KEY INSPECTOR &amp; PERMISSIONS")
+    assert kdrawer.contains("data-form=\"update_key\"")
+    assert kdrawer.contains("data-action=\"rotate_key\"")
+    assert kdrawer.contains("data-action=\"reset_key_usage\"")
+    assert kdrawer.contains("qwen-preview")
+    assert !kdrawer.contains("<h1")
+    assert !kdrawer.contains("WASM")
+
+    // Trigger Rotate Secret & verify one-time banner displays new secret
+    let rot_cmds = apply_event(mut s, UiEvent { kind: "action", name: "rotate_key", arg: "key_1" })
+    assert rot_cmds.len() == 1
+    assert rot_cmds[0].method == "POST"
+    assert rot_cmds[0].url == "/api/v1/keys/key_1/rotate"
+
+    let _ = apply_response(mut s, UiApiResponse {
+        tag: "key_rotated",
+        status: 200,
+        body: r#"{"api_key":{"id":"key_1","user_id":"u_adm","owner_username":"founder","name":"CI Runner","description":"Nightly evals","key_prefix":"sk-col-9999","scopes":["chat","models"],"allowed_models":["qwen-*"],"blocked_models":["qwen-preview"],"allowed_nodes":["spark-1"],"allow_streaming":false,"allow_federated":true,"max_tokens_per_request":4096,"routing_strategy":"lowest_latency","fallback_models":["qwen-7b"],"rpm_limit":30,"tpm_limit":100000,"daily_token_limit":25000,"tokens_used_day":5000,"monthly_token_limit":250000,"tokens_used_month":12000,"max_concurrency":2,"allowed_ips":["10.0.*"],"expires_at":0,"revoked":false,"last_used_at":0,"created_at":1798578300},"secret_key":"sk-col-9999-rotated-secret-xyz"}"#,
+    })
+    let rotated_html = render_app(s)
+    assert rotated_html.contains("sk-col-9999-rotated-secret-xyz")
+    assert rotated_html.contains("data-reveal=\"secret_key\"")
+
+    // Submit Create Key with unchecked scopes & streaming = "0"
+    let cf: Map<str, str> = Map.new()
+    cf.insert("name", "Scoped Key")
+    cf.insert("description", "Chat only")
+    cf.insert("scope_chat", "1")
+    cf.insert("scope_completions", "0")
+    cf.insert("scope_embeddings", "0")
+    cf.insert("scope_models", "1")
+    cf.insert("blocked_models", "bad-model-*")
+    cf.insert("daily_token_limit", "10000")
+    cf.insert("allow_streaming", "0")
+    cf.insert("allow_federated", "1")
+    let create_cmds = apply_event(mut s, UiEvent { kind: "submit", name: "create_key", fields: cf })
+    assert create_cmds.len() == 1
+    assert create_cmds[0].method == "POST"
+    assert create_cmds[0].url == "/api/v1/keys"
+    assert create_cmds[0].body.contains("\"scopes\":[\"chat\",\"models\"]")
+    assert create_cmds[0].body.contains("\"blocked_models\":[\"bad-model-*\"]")
+    assert create_cmds[0].body.contains("\"daily_token_limit\":10000")
+    assert create_cmds[0].body.contains("\"allow_streaming\":false")
+    assert create_cmds[0].body.contains("\"allow_federated\":true")
+}
+
+test "permission gating restricts mutations and hides Admin nav for non-privileged users" {
+    let s = UiState.new()
+    s.me = .Some(User {
+        id: "u_guest",
+        username: "viewer",
+        role: "guest",
+        custom_permissions: true,
+        permissions: ["models:read"],
+        effective_permissions: ["models:read"],
+    })
+
+    // No admin access
+    assert !me_has_admin_access(s)
+    let ov = render_app(s)
+    assert !ov.contains("data-action=\"nav\" data-arg=\"admin\"")
+
+    // Playground restricted without inference:use
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "nav", arg: "playground" })
+    let pg_html = render_app(s)
+    assert pg_html.contains("Requires inference:use permission")
+
+    // Keys restricted without keys:manage
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "nav", arg: "keys" })
+    let keys_html = render_app(s)
+    assert keys_html.contains("Requires keys:manage permission")
+    assert !keys_html.contains("data-arg=\"create_key\"")
+
+    // Federation restricted without federation:manage
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "nav", arg: "federation" })
+    let fed_html = render_app(s)
+    assert fed_html.contains("Requires federation:manage permission")
+
+    // Delegated admin scope unlocks Admin menu without role == admin
+    s.me = .Some(User {
+        id: "u_ops",
+        username: "ops",
+        role: "member",
+        custom_permissions: true,
+        permissions: ["models:read", "usage:read_all"],
+        effective_permissions: ["models:read", "usage:read_all"],
+    })
+    assert me_has_admin_access(s)
+    let ops_html = render_app(s)
+    assert ops_html.contains("data-action=\"nav\" data-arg=\"admin\"")
+}
+
+test "delegated invite access opens Admin without requesting or rendering a user directory" {
+    let s = UiState.new()
+    s.me = .Some(User { role: "member" })
+    assert !me_has_admin_access(s)
+    assert !render_app(s).contains("Invite members")
+    s.me = .Some(User { role: "member", custom_permissions: true, permissions: ["invites:manage"] })
+    let overview = render_app(s)
+    assert me_has_admin_access(s)
+    assert overview.contains("data-action=\"nav\" data-arg=\"admin\"")
+    assert overview.contains("Invite members")
+    let cmds = apply_event(mut s, UiEvent { kind: "action", name: "admin_subtab", arg: "users" })
+    assert s.tab == "admin"
+    assert cmds.len() == 1
+    assert cmds[0].url == "/api/v1/invites"
+    let html = render_app(s)
+    assert html.contains("Registration Invites")
+    assert html.contains("Mint invite")
+    assert !html.contains("Create user")
+    assert !html.contains("tbl-admin-users")
+    assert !html.contains("Search users")
+    assert !html.contains("perm-notice")
+    let _ = apply_response(mut s, UiApiResponse { tag: "invite_created", status: 201, body: r#"{"code":"COL-TEST"}"# })
+    assert render_app(s).contains("data-reveal=\"invite_code\"")
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "confirm_delete", arg: "revoke_invite|COL-TEST|COL-TEST" })
+    let revoke = apply_event(mut s, UiEvent { kind: "action", name: "execute_confirmed_delete" })
+    assert revoke[0].method == "DELETE"
+    assert revoke[0].url == "/api/v1/invites/COL-TEST"
+    let _ = apply_response(mut s, UiApiResponse { tag: revoke[0].tag.clone(), status: 200, body: "{}" })
+    assert !render_app(s).contains("data-reveal=\"invite_code\"")
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "admin_subtab", arg: "instance" })
+    assert render_app(s).contains("Instance identity")
+    assert !render_app(s).contains("update_instance")
 }

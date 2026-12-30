@@ -21,6 +21,14 @@ pub struct User {
     pub invited_by: str
     pub disabled: bool
     pub created_at: i64
+    pub custom_permissions: bool = false
+    pub permissions: Vec<str> = []
+    pub effective_permissions: Vec<str> = []
+    pub monthly_token_limit: i64 = 0
+    pub tokens_used_month: i64 = 0
+    pub active_sessions: i64 = 0
+    pub key_count: i64 = 0
+    pub node_count: i64 = 0
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -33,6 +41,7 @@ pub struct Invite {
     pub expires_at: i64
     pub revoked: bool
     pub created_at: i64
+    pub permissions: Vec<str> = []
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -117,15 +126,25 @@ pub struct ApiKey {
     pub user_id: str
     pub owner_username: str = ""
     pub name: str
+    pub description: str = ""
     pub key_prefix: str
+    pub scopes: Vec<str> = ["chat", "completions", "embeddings", "models"]
     pub allowed_models: Vec<str>
+    pub blocked_models: Vec<str> = []
+    pub allowed_nodes: Vec<str> = []
+    pub allow_streaming: bool = true
+    pub allow_federated: bool = true
+    pub max_tokens_per_request: i64 = 0
     pub routing_strategy: str
     pub fallback_models: Vec<str>
     pub rpm_limit: i64
     pub tpm_limit: i64
+    pub daily_token_limit: i64 = 0
+    pub tokens_used_day: i64 = 0
     pub monthly_token_limit: i64
     pub tokens_used_month: i64
     pub max_concurrency: i64
+    pub allowed_ips: Vec<str> = []
     pub expires_at: i64
     pub revoked: bool
     pub last_used_at: i64
@@ -224,7 +243,68 @@ pub struct ClusterOverview {
     pub recent_logs: Vec<UsageLog>
 }
 
+@derive(std.Json, std.Eq, std.Show)
+pub struct AuditEntry {
+    pub id: str
+    pub actor_user_id: str
+    pub actor_username: str = ""
+    pub action: str
+    pub target_id: str = ""
+    pub detail_json: str = "{}"
+    pub created_at: i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AdminSummary {
+    pub total_users: i64
+    pub disabled_users: i64
+    pub active_sessions: i64
+    pub total_keys: i64
+    pub revoked_keys: i64
+    pub online_nodes: i64
+    pub offline_nodes: i64
+    pub disabled_nodes: i64
+    pub total_requests_24h: i64
+    pub error_requests_24h: i64
+    pub total_tokens_24h: i64
+    pub audit_logs: Vec<AuditEntry> = []
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RevokeSessionsResponse {
+    pub ok: bool = true
+    pub revoked: i64 = 0
+}
+
 // --- Request DTOs ---
+
+@derive(std.Json)
+pub struct AdminCreateUserRequest {
+    pub username: str
+    pub password: str
+    pub display_name: str = ""
+    pub role: str = "member"
+    pub custom_permissions: bool = false
+    pub permissions: Vec<str> = []
+    pub monthly_token_limit: i64 = 0
+}
+
+@derive(std.Json)
+pub struct AdminUpdateUserRequest {
+    pub username: Option<str> = .None
+    pub display_name: Option<str> = .None
+    pub role: Option<str> = .None
+    pub disabled: Option<bool> = .None
+    pub custom_permissions: Option<bool> = .None
+    pub permissions: Option<Vec<str>> = .None
+    pub monthly_token_limit: Option<i64> = .None
+    pub reset_usage: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct AdminResetPasswordRequest {
+    pub new_password: str
+}
 
 @derive(std.Json)
 pub struct SetupRequest {
@@ -278,6 +358,7 @@ pub struct CreateInviteRequest {
     pub role: str = "member"
     pub max_uses: i64 = 1
     pub expires_in_hours: i64 = 168
+    pub permissions: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -320,27 +401,48 @@ pub struct UpsertModelRequest {
 @derive(std.Json)
 pub struct CreateApiKeyRequest {
     pub name: str
+    pub description: str = ""
+    pub scopes: Vec<str> = ["chat", "completions", "embeddings", "models"]
     pub allowed_models: Vec<str> = []
+    pub blocked_models: Vec<str> = []
+    pub allowed_nodes: Vec<str> = []
+    pub allow_streaming: bool = true
+    pub allow_federated: bool = true
+    pub max_tokens_per_request: i64 = 0
     pub routing_strategy: str = "balanced"
     pub fallback_models: Vec<str> = []
     pub rpm_limit: i64 = 60
     pub tpm_limit: i64 = 200000
+    pub daily_token_limit: i64 = 0
     pub monthly_token_limit: i64 = 0
     pub max_concurrency: i64 = 4
+    pub allowed_ips: Vec<str> = []
     pub expires_in_days: i64 = 0
+    pub expires_at: i64 = 0
 }
 
 @derive(std.Json)
 pub struct UpdateApiKeyRequest {
-    pub name: str = ""
+    pub name: Option<str> = .None
+    pub description: Option<str> = .None
+    pub scopes: Option<Vec<str>> = .None
     pub allowed_models: Option<Vec<str>> = .None
-    pub routing_strategy: str = ""
+    pub blocked_models: Option<Vec<str>> = .None
+    pub allowed_nodes: Option<Vec<str>> = .None
+    pub allow_streaming: Option<bool> = .None
+    pub allow_federated: Option<bool> = .None
+    pub max_tokens_per_request: Option<i64> = .None
+    pub routing_strategy: Option<str> = .None
     pub fallback_models: Option<Vec<str>> = .None
-    pub rpm_limit: i64 = -1
-    pub tpm_limit: i64 = -1
-    pub monthly_token_limit: i64 = -1
-    pub max_concurrency: i64 = -1
+    pub rpm_limit: Option<i64> = .None
+    pub tpm_limit: Option<i64> = .None
+    pub daily_token_limit: Option<i64> = .None
+    pub monthly_token_limit: Option<i64> = .None
+    pub max_concurrency: Option<i64> = .None
+    pub allowed_ips: Option<Vec<str>> = .None
+    pub expires_at: Option<i64> = .None
     pub revoked: Option<bool> = .None
+    pub reset_usage: Option<bool> = .None
 }
 
 @derive(std.Json)

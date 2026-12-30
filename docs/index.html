@@ -1,0 +1,1793 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Collective — Technical Documentation</title>
+  <meta name="description" content="Complete technical documentation for Collective: a 100% Blood self-hostable federated OpenRouter inference hub, GPU compute pool, and Ed25519 peer-to-peer collective." />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <script>
+    (function () {
+      var theme = 'dark';
+      try {
+        var saved = localStorage.getItem('collective_theme');
+        if (saved === 'light' || saved === 'dark') {
+          theme = saved;
+        } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+          theme = 'light';
+        }
+      } catch (_) {}
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.style.colorScheme = theme;
+    })();
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Tektur:wdth,wght@75..100,600..900&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to documentation</a>
+
+  <header class="site-header" role="banner">
+    <div class="header-left">
+      <button
+        type="button"
+        class="menu-toggle"
+        id="menu-toggle"
+        aria-label="Toggle navigation menu"
+        aria-controls="docs-sidebar"
+        aria-expanded="false"
+      >
+        <svg viewBox="0 0 20 20" width="18" height="18" fill="currentColor" aria-hidden="true">
+          <path d="M2 4H18V6H2ZM2 9H18V11H2ZM2 14H18V16H2Z"/>
+        </svg>
+      </button>
+
+      <a class="brand-link" href="#top" aria-label="Collective Documentation home">
+        <svg class="brand-mark" viewBox="4 4 33 32" width="28" height="28" aria-hidden="true">
+          <path fill="currentColor" d="M11 4H32V12H15L12 15V25L15 28H32V36H11L4 29V11Z"/>
+          <path fill="var(--signal)" d="M16 20L37 13V27Z"/>
+        </svg>
+        <span class="brand-text">
+          <span class="wordmark">COLLECTIVE</span>
+          <span class="brand-sub">TECHNICAL MANUAL // v0.2</span>
+        </span>
+      </a>
+    </div>
+
+    <div class="header-right">
+      <nav class="header-links" aria-label="Quick section jumps">
+        <a class="header-nav-link" href="#quickstart">Quickstart</a>
+        <a class="header-nav-link" href="#rbac">RBAC</a>
+        <a class="header-nav-link" href="#api-reference">API</a>
+        <a class="header-nav-link" href="#railway">Railway</a>
+      </nav>
+
+      <button type="button" class="kbd-hint" id="header-search-trigger" title="Focus documentation search (/)">
+        <span>Search</span>
+        <kbd>/</kbd>
+      </button>
+
+      <div class="theme-switch" role="group" aria-label="Color theme">
+        <button
+          type="button"
+          class="theme-opt"
+          data-theme-choice="dark"
+          aria-pressed="true"
+          title="Night Shift (dark) — Shift+T"
+        >
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="currentColor" aria-hidden="true">
+            <path d="M11.5 2A8 8 0 1 0 18 13.3 6.2 6.2 0 0 1 11.5 2Z"/>
+          </svg>
+          <span class="theme-opt-label">Night</span>
+        </button>
+        <button
+          type="button"
+          class="theme-opt"
+          data-theme-choice="light"
+          aria-pressed="false"
+          title="People's Press (light) — Shift+T"
+        >
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="currentColor" aria-hidden="true">
+            <path d="M9 1H11V4H9ZM9 16H11V19H9ZM1 9H4V11H1ZM16 9H19V11H16ZM3.3 4.7L4.7 3.3L6.8 5.4L5.4 6.8ZM13.2 14.6L14.6 13.2L16.7 15.3L15.3 16.7ZM15.3 3.3L16.7 4.7L14.6 6.8L13.2 5.4ZM5.4 13.2L6.8 14.6L4.7 16.7L3.3 15.3ZM6 10A4 4 0 1 1 14 10A4 4 0 1 1 6 10Z"/>
+          </svg>
+          <span class="theme-opt-label">Press</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="drawer-veil" id="drawer-veil" aria-hidden="true"></div>
+
+  <div class="docs-shell">
+    <aside class="sidebar" id="docs-sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-search">
+        <label class="sr-only" for="doc-search">Search documentation</label>
+        <div class="search-box">
+          <svg class="search-icon" viewBox="0 0 20 20" width="15" height="15" fill="currentColor" aria-hidden="true">
+            <path fill-rule="evenodd" d="M8.5 2a6.5 6.5 0 1 0 4.03 11.6l4.43 4.44 1.42-1.42-4.44-4.43A6.5 6.5 0 0 0 8.5 2ZM4 8.5a4.5 4.5 0 1 1 9 0 4.5 4.5 0 0 1-9 0Z"/>
+          </svg>
+          <input
+            type="search"
+            id="doc-search"
+            class="search-input"
+            placeholder="Filter routes, scopes, config..."
+            autocomplete="off"
+            spellcheck="false"
+            aria-label="Search sections, endpoints, scopes, and config keys"
+          />
+          <kbd class="search-kbd" id="search-kbd" aria-hidden="true">/</kbd>
+          <button type="button" class="search-clear" id="search-clear" aria-label="Clear search">ESC</button>
+        </div>
+        <div class="search-meta" id="search-meta" aria-live="polite">
+          <span>Press <kbd>/</kbd> to search · <kbd>Shift+T</kbd> theme</span>
+        </div>
+      </div>
+
+      <div class="search-results" id="search-results" role="region" aria-label="Search results"></div>
+
+      <nav class="sidebar-nav" id="sidebar-nav" aria-label="Table of contents">
+        <div class="nav-group" data-nav-group>
+          <div class="nav-group-label">Foundations</div>
+          <a class="nav-link active" href="#overview" data-nav-link="overview">
+            <span class="nav-link-num">01</span>
+            <span>Overview &amp; Architecture</span>
+          </a>
+          <a class="nav-link nav-sub" href="#architecture" data-nav-link="architecture">System Topology</a>
+          <a class="nav-link" href="#quickstart" data-nav-link="quickstart">
+            <span class="nav-link-num">02</span>
+            <span>Quickstart &amp; Config</span>
+          </a>
+          <a class="nav-link nav-sub" href="#configuration" data-nav-link="configuration">TOML &amp; Env Vars</a>
+        </div>
+
+        <div class="nav-group" data-nav-group>
+          <div class="nav-group-label">Infrastructure</div>
+          <a class="nav-link" href="#nodes" data-nav-link="nodes">
+            <span class="nav-link-num">03</span>
+            <span>GPU Nodes &amp; Tunnel</span>
+          </a>
+          <a class="nav-link nav-sub" href="#agent-tunnel" data-nav-link="agent-tunnel">Agent Reverse Tunnel</a>
+          <a class="nav-link nav-sub" href="#backends" data-nav-link="backends">Local Backends</a>
+        </div>
+
+        <div class="nav-group" data-nav-group>
+          <div class="nav-group-label">Access &amp; Security</div>
+          <a class="nav-link" href="#rbac" data-nav-link="rbac">
+            <span class="nav-link-num">04</span>
+            <span>Admin, RBAC &amp; Users</span>
+          </a>
+          <a class="nav-link nav-sub" href="#scopes" data-nav-link="scopes">12 Permission Scopes</a>
+          <a class="nav-link nav-sub" href="#user-management" data-nav-link="user-management">Lifecycle &amp; Audit</a>
+          <a class="nav-link" href="#api-keys" data-nav-link="api-keys">
+            <span class="nav-link-num">05</span>
+            <span>Fine-Grained API Keys</span>
+          </a>
+          <a class="nav-link nav-sub" href="#key-rotation" data-nav-link="key-rotation">Edit &amp; Atomic Rotation</a>
+        </div>
+
+        <div class="nav-group" data-nav-group>
+          <div class="nav-group-label">Interfaces</div>
+          <a class="nav-link" href="#api-reference" data-nav-link="api-reference">
+            <span class="nav-link-num">06</span>
+            <span>API Reference</span>
+          </a>
+          <a class="nav-link nav-sub" href="#openai-api" data-nav-link="openai-api">OpenAI Data Plane</a>
+          <a class="nav-link nav-sub" href="#management-api" data-nav-link="management-api">Management REST API</a>
+        </div>
+
+        <div class="nav-group" data-nav-group>
+          <div class="nav-group-label">Cluster &amp; Operations</div>
+          <a class="nav-link" href="#compute-pools" data-nav-link="compute-pools">
+            <span class="nav-link-num">07</span>
+            <span>Compute &amp; Federation</span>
+          </a>
+          <a class="nav-link nav-sub" href="#federation" data-nav-link="federation">Ed25519 P2P Peering</a>
+          <a class="nav-link" href="#railway" data-nav-link="railway">
+            <span class="nav-link-num">08</span>
+            <span>Railway Deployment</span>
+          </a>
+          <a class="nav-link nav-sub" href="#railway-server" data-nav-link="railway-server">Server &amp; Volume</a>
+          <a class="nav-link" href="#license" data-nav-link="license">
+            <span class="nav-link-num">09</span>
+            <span>License &amp; About</span>
+          </a>
+        </div>
+      </nav>
+
+      <div class="sidebar-foot">
+        <span class="sidebar-status">
+          <span class="led led-ok" aria-hidden="true"></span>
+          <span>BLOOD 0.0.26 · WASM32</span>
+        </span>
+        <span>SQLITE WAL</span>
+      </div>
+    </aside>
+
+    <main class="docs-main" id="main-content" tabindex="-1">
+      <div class="docs-container" id="top">
+
+        <!-- HERO MASTHEAD -->
+        <section class="hero-plate" aria-labelledby="hero-heading">
+          <div class="hero-top">
+            <span class="plate-stamp">
+              <span class="led led-err" aria-hidden="true"></span>
+              <span>THE RELAY // SYSTEM SPECIFICATION</span>
+            </span>
+            <span class="version-chip">RELEASE v0.2.0 · MITNC-1.0</span>
+          </div>
+
+          <h1 class="hero-title" id="hero-heading">SEIZE THE MEANS OF COMPUTE.</h1>
+
+          <p class="hero-lead">
+            <strong>Collective</strong> is a 100% <strong>Blood</strong> self-hostable federated OpenRouter, GPU compute pooling hub, and peer-to-peer collective inference relay — compiled natively for server, tunnel daemon, and freestanding WebAssembly with zero external JavaScript frameworks.
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#quickstart">Build &amp; Quickstart</a>
+            <a class="btn btn-secondary" href="#api-reference">OpenAI &amp; REST API</a>
+            <a class="btn btn-secondary" href="#railway">Deploy on Railway</a>
+          </div>
+
+          <div class="kpi-grid" aria-label="Technical specifications">
+            <div class="kpi">
+              <span class="eyebrow">Toolchain</span>
+              <span class="kpi-val">Blood 0.0.26</span>
+              <span class="kpi-sub">4 crates · zero runtime deps</span>
+            </div>
+            <div class="kpi">
+              <span class="eyebrow">Web Console</span>
+              <span class="kpi-val">WASM32</span>
+              <span class="kpi-sub">Freestanding cdylib · no npm</span>
+            </div>
+            <div class="kpi">
+              <span class="eyebrow">Persistence</span>
+              <span class="kpi-val">SQLite WAL</span>
+              <span class="kpi-sub">Embedded bsqlite · single file</span>
+            </div>
+            <div class="kpi">
+              <span class="eyebrow">Security</span>
+              <span class="kpi-val">12 Scopes</span>
+              <span class="kpi-sub">Argon2id · BLAKE2s · Ed25519</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- SECTION 01: OVERVIEW & ARCHITECTURE -->
+        <section class="doc-section" id="overview" data-section="overview" data-search-item data-search-kind="Section" data-search-title="01 Overview & Architecture" data-search-keywords="blood 0.0.26 wasm collective-server collective-agent collective_ui.wasm sqlite wal architecture pillars">
+          <div class="section-header">
+            <span class="section-index">01 // Foundations</span>
+            <h2>Overview &amp; Architecture <a class="anchor-link" href="#overview" aria-label="Permalink to Overview">#</a></h2>
+          </div>
+
+          <p>
+            Collective unifies distributed inference rigs — whether hosted on private workstations, home GPUs behind CGNAT, or cloud VMs — behind a single OpenAI-compatible <code>/v1</code> endpoint and governance control plane. Every layer of the stack is written in <strong>Blood <code>0.0.26</code></strong> with explicit algebraic effect capability grants declared in <code>workspace.blood</code>.
+          </p>
+
+          <div class="card-grid">
+            <article class="card card-accent">
+              <div class="card-head">
+                <span class="card-title">collective-server</span>
+                <span class="badge">crates/server</span>
+              </div>
+              <p>
+                Native Blood HTTP/1.1 + live SSE reverse-proxy (<code>pkg/http</code>, <code>PipeLane.Live</code>) hosting the OpenAI data plane, RBAC management REST API, outbound tunnel broker, embedded SQLite 3 (<code>bsqlite</code>) ledger, GCRA token-bucket limiters (<code>ratelimit</code>), and static WASM UI assets.
+              </p>
+            </article>
+
+            <article class="card card-accent">
+              <div class="card-head">
+                <span class="card-title">collective-agent</span>
+                <span class="badge">crates/agent</span>
+              </div>
+              <p>
+                Native Blood outbound NAT-piercing tunnel daemon. Connects outbound from home GPU rigs to the hub over HTTPS/HTTP without port forwarding, auto-discovers local models, streams inference payloads, and ships live <code>nvidia-smi</code> VRAM, utilization, and thermal stats.
+              </p>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <span class="card-title">collective_ui.wasm</span>
+                <span class="badge">crates/web</span>
+              </div>
+              <p>
+                Pure Blood compiled directly to freestanding <code>wasm32-unknown-unknown</code> (<code>--emit cdylib</code>) with <code>caps: []</code>. Mounted by a minimal browser bridge (<code>assets/boot.js</code>) — zero Node.js, zero npm, zero React/Vue bundle.
+              </p>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <span class="card-title">collective.core</span>
+                <span class="badge">crates/core</span>
+              </div>
+              <p>
+                Shared domain models, SQLite schema migrations, Argon2id password hashing, BLAKE2s-256 token digests, Ed25519 instance identity keypairs, slot concurrency tracking, and multi-factor candidate scoring (<code>balanced</code>, <code>lowest_latency</code>, <code>priority</code>, <code>random</code>).
+              </p>
+            </article>
+          </div>
+
+          <h3 id="architecture" data-section="architecture" data-search-item data-search-kind="Section" data-search-title="System Topology & Data Flow" data-search-keywords="topology diagram pipe lane tunnel broker sqlite wal ed25519">
+            System Topology <a class="anchor-link" href="#architecture" aria-label="Permalink to System Topology">#</a>
+          </h3>
+
+          <div class="diagram-plate">
+            <div class="diagram-bar">
+              <span>PLATE 01 // COLLECTIVE DATA &amp; CONTROL PLANE</span>
+              <span>HTTP/1.1 · SSE · OUTBOUND TUNNEL · ED25519</span>
+            </div>
+            <div class="diagram-body">
+              <svg class="arch-svg" viewBox="0 0 840 315" role="img" aria-label="Collective system architecture connecting OpenAI SDK clients and browsers to collective-server with SQLite WAL, routing to direct GPU nodes, NAT-piercing collective-agent tunnels, and Ed25519 federated peers.">
+                <defs>
+                  <marker id="arrow-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M0 1L10 5L0 9Z" fill="var(--rule)"/>
+                  </marker>
+                  <marker id="arrow-sig" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M0 1L10 5L0 9Z" fill="var(--signal)"/>
+                  </marker>
+                </defs>
+
+                <!-- Clients Column -->
+                <rect x="16" y="24" width="185" height="92" fill="var(--paper)" stroke="var(--line)" stroke-width="1.5"/>
+                <rect x="16" y="24" width="185" height="4" fill="var(--signal)"/>
+                <text x="28" y="48" fill="var(--highlight)" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600">DATA PLANE CLIENTS</text>
+                <text x="28" y="68" fill="var(--ink)" font-family="Tektur, sans-serif" font-size="14" font-weight="700">OpenAI SDKs / curl</text>
+                <text x="28" y="88" fill="var(--secondary)" font-family="IBM Plex Mono, monospace" font-size="10">Bearer sk-col-...</text>
+                <text x="28" y="104" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">/v1/chat · /v1/models</text>
+
+                <rect x="16" y="140" width="185" height="86" fill="var(--paper)" stroke="var(--line)" stroke-width="1.5"/>
+                <text x="28" y="162" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600">OPERATOR CONSOLE</text>
+                <text x="28" y="182" fill="var(--ink)" font-family="Tektur, sans-serif" font-size="14" font-weight="700">Browser WASM UI</text>
+                <text x="28" y="200" fill="var(--secondary)" font-family="IBM Plex Mono, monospace" font-size="10">collective_ui.wasm</text>
+                <text x="28" y="215" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">/api/v1/* · zero JS fw</text>
+
+                <!-- Hub Column -->
+                <rect x="262" y="18" width="276" height="214" fill="var(--well)" stroke="var(--signal)" stroke-width="2"/>
+                <rect x="262" y="18" width="276" height="26" fill="var(--tint)"/>
+                <text x="276" y="35" fill="var(--highlight)" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600">collective-server (BLOOD 0.0.26)</text>
+
+                <rect x="276" y="56" width="248" height="44" fill="var(--paper)" stroke="var(--line)" stroke-width="1"/>
+                <text x="288" y="74" fill="var(--ink)" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600">RBAC · Key Policy · GCRA RPM/TPM</text>
+                <text x="288" y="90" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">12 scopes · allow/block · IP &amp; quotas</text>
+
+                <rect x="276" y="110" width="248" height="44" fill="var(--paper)" stroke="var(--line)" stroke-width="1"/>
+                <text x="288" y="128" fill="var(--ink)" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600">Router · SlotTracker · PipeLane</text>
+                <text x="288" y="144" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">SSE streaming · failover · TunnelBroker</text>
+
+                <rect x="276" y="164" width="248" height="54" fill="var(--paper)" stroke="var(--line)" stroke-width="1"/>
+                <rect x="276" y="164" width="4" height="54" fill="var(--ok)"/>
+                <text x="290" y="184" fill="var(--ok)" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600">SQLite 3 WAL (bsqlite)</text>
+                <text x="290" y="200" fill="var(--secondary)" font-family="IBM Plex Mono, monospace" font-size="10">users · keys · nodes · gpus · usage</text>
+                <text x="290" y="212" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">Argon2id · BLAKE2s-256 · Ed25519</text>
+
+                <!-- Backends & Federation Column -->
+                <rect x="600" y="18" width="224" height="84" fill="var(--paper)" stroke="var(--line)" stroke-width="1.5"/>
+                <rect x="600" y="18" width="4" height="84" fill="var(--ok)"/>
+                <text x="614" y="38" fill="var(--ok)" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600">DIRECT URL NODES</text>
+                <text x="614" y="57" fill="var(--ink)" font-family="Tektur, sans-serif" font-size="13.5" font-weight="700">LAN / Tailscale / HTTPS</text>
+                <text x="614" y="75" fill="var(--secondary)" font-family="IBM Plex Mono, monospace" font-size="10">Ollama · vLLM · SGLang</text>
+                <text x="614" y="90" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">llama.cpp · TensorFold</text>
+
+                <rect x="600" y="114" width="224" height="90" fill="var(--paper)" stroke="var(--line)" stroke-width="1.5"/>
+                <rect x="600" y="114" width="4" height="90" fill="var(--warn)"/>
+                <text x="614" y="134" fill="var(--warn)" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600">OUTBOUND AGENT TUNNEL</text>
+                <text x="614" y="153" fill="var(--ink)" font-family="Tektur, sans-serif" font-size="13.5" font-weight="700">collective-agent (NAT)</text>
+                <text x="614" y="171" fill="var(--secondary)" font-family="IBM Plex Mono, monospace" font-size="10">/tunnel/v1/heartbeat · next</text>
+                <text x="614" y="188" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">nvidia-smi VRAM + local /v1</text>
+
+                <rect x="600" y="218" width="224" height="78" fill="var(--paper)" stroke="var(--line)" stroke-width="1.5"/>
+                <rect x="600" y="218" width="4" height="78" fill="var(--signal)"/>
+                <text x="614" y="238" fill="var(--highlight)" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600">P2P FEDERATION</text>
+                <text x="614" y="257" fill="var(--ink)" font-family="Tektur, sans-serif" font-size="13.5" font-weight="700">Allied Collectives</text>
+                <text x="614" y="275" fill="var(--secondary)" font-family="IBM Plex Mono, monospace" font-size="10">Ed25519 signed peering</text>
+                <text x="614" y="288" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">inference &amp; compute quotas</text>
+
+                <!-- Connectors -->
+                <line x1="201" y1="70" x2="258" y2="70" stroke="var(--signal)" stroke-width="2" marker-end="url(#arrow-sig)"/>
+                <line x1="201" y1="182" x2="258" y2="182" stroke="var(--rule)" stroke-width="1.5" marker-end="url(#arrow-ink)"/>
+                <line x1="538" y1="60" x2="596" y2="60" stroke="var(--rule)" stroke-width="1.5" marker-end="url(#arrow-ink)"/>
+                <line x1="596" y1="158" x2="542" y2="158" stroke="var(--signal)" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arrow-sig)"/>
+                <path d="M 400 232 L 400 258 L 596 258" fill="none" stroke="var(--rule)" stroke-width="1.5" marker-end="url(#arrow-ink)"/>
+                <text x="412" y="252" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">Signed Federation Sync</text>
+                <text x="546" y="148" fill="var(--warn)" font-family="IBM Plex Mono, monospace" font-size="9.5">outbound</text>
+              </svg>
+            </div>
+          </div>
+
+          <div class="callout">
+            <span class="callout-label">ARCHITECTURAL PILLARS</span>
+            <p>
+              <strong>Pillar 1 — Federated OpenRouter:</strong> Unified <code>/v1</code> inference gateway with slot enforcement, streaming SSE, model aliases, fallback chains, and fine-grained API key policies.
+              <strong>Pillar 2 — GPU Compute Pools:</strong> Live fleet VRAM/thermal monitoring and distributed training job queues.
+              <strong>Pillar 3 — P2P Federation:</strong> Ed25519-authenticated peering between independent collectives with reciprocal concurrency quotas.
+            </p>
+          </div>
+        </section>
+
+        <!-- SECTION 02: QUICKSTART & CONFIGURATION -->
+        <section class="doc-section" id="quickstart" data-section="quickstart" data-search-item data-search-kind="Section" data-search-title="02 Quickstart & Configuration" data-search-keywords="build.sh BLOOD_CC clang-22 wasm-ld founder setup token collective.toml">
+          <div class="section-header">
+            <span class="section-index">02 // Bootstrapping</span>
+            <h2>Quickstart &amp; Configuration <a class="anchor-link" href="#quickstart" aria-label="Permalink to Quickstart">#</a></h2>
+          </div>
+
+          <h3>Prerequisites &amp; Building from Source</h3>
+          <p>
+            Building Collective requires the <strong>Blood <code>0.0.26</code></strong> toolchain (<code>~/.blood/bin/blood</code>), <strong>Clang 16+</strong> (set via <code>BLOOD_CC</code>, e.g. <code>clang-22</code>), and <strong><code>wasm-ld</code></strong> (automatically discovered from <code>PATH</code> or <code>~/.rustup</code>).
+          </p>
+
+          <div class="code-frame">
+            <div class="code-head">
+              <span class="code-lang">bash · build &amp; launch</span>
+              <button type="button" class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><code><span class="tok-c"># Clone and compile all 4 Blood crates (tests, typecheck, native binaries, WASM UI)</span>
+chmod +x build.sh
+BLOOD_CC=clang-22 ./build.sh
+
+<span class="tok-c"># Launch the hub (binds 0.0.0.0:8080 by default)</span>
+./bin/collective-server</code></pre>
+          </div>
+
+          <p>
+            <code>./build.sh</code> runs four deterministic stages: <code>blood test</code> across the workspace, <code>blood check</code> typechecking, native compilation of <code>bin/collective-server</code> and <code>bin/collective-agent</code>, and freestanding WebAssembly compilation of <code>crates/web</code> to <code>assets/collective_ui.wasm</code>.
+          </p>
+
+          <h3>First-Boot Founder Setup</h3>
+          <p>
+            When <code>collective-server</code> boots against an empty SQLite database (zero rows in <code>users</code>), it prints a one-time <strong>Founder Setup Token</strong> (format <code>COL-XXXX-XXXX-XXXX</code>) to stdout. Open <code>http://localhost:8080</code> in a browser — or POST directly to <code>/api/v1/auth/setup</code> — to claim the initial <code>admin</code> account and name your instance.
+          </p>
+
+          <div class="code-frame">
+            <div class="code-head">
+              <span class="code-lang">text · first-boot stdout banner</span>
+              <button type="button" class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><code>============================================================
+  COLLECTIVE v0.2.0 — SEIZE THE MEANS OF COMPUTE
+------------------------------------------------------------
+  LISTEN   : http://0.0.0.0:8080
+  OPENAI   : http://localhost:8080/v1
+  DATABASE : ./collective.db
+  FOUNDER SETUP TOKEN (first boot only): COL-A9F2-4D1B-8C7E
+============================================================</code></pre>
+          </div>
+
+          <p>
+            For unattended or containerized deployments, set both <code>COLLECTIVE_ADMIN_USER</code> and <code>COLLECTIVE_ADMIN_PASS</code> before first boot. If the database has zero users, the server automatically hashes the password with Argon2id and creates the founder <code>admin</code> account without requiring interactive setup.
+          </p>
+
+          <h3 id="configuration" data-section="configuration" data-search-item data-search-kind="Section" data-search-title="collective.toml & Environment Variables" data-search-keywords="collective.toml COLLECTIVE_PORT COLLECTIVE_DB COLLECTIVE_ASSETS_DIR COLLECTIVE_NAME COLLECTIVE_SLUG COLLECTIVE_PUBLIC_URL COLLECTIVE_SETUP_TOKEN COLLECTIVE_ADMIN_USER COLLECTIVE_ADMIN_PASS">
+            <code>collective.toml</code> &amp; Environment Variables <a class="anchor-link" href="#configuration" aria-label="Permalink to Configuration">#</a>
+          </h3>
+
+          <p>
+            Copy <code>collective.toml.example</code> to <code>collective.toml</code> for file-based configuration, or pass <code>COLLECTIVE_*</code> environment variables directly to <code>collective-server</code> and <code>collective-agent</code>.
+          </p>
+
+          <div class="code-frame">
+            <div class="code-head">
+              <span class="code-lang">toml · collective.toml</span>
+              <button type="button" class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><code><span class="tok-k">[instance]</span>
+name = <span class="tok-s">"Collective"</span>
+slug = <span class="tok-s">"outcrop-labs"</span>
+public_url = <span class="tok-s">"http://localhost:8080"</span>
+
+<span class="tok-k">[server]</span>
+host = <span class="tok-s">"0.0.0.0"</span>
+port = <span class="tok-n">8080</span>
+db_path = <span class="tok-s">"./collective.db"</span>
+
+<span class="tok-k">[security]</span>
+<span class="tok-c"># Optional headless founder bootstrap when DB has zero users.</span>
+<span class="tok-c"># If unset, a one-time founder setup token is printed to stdout.</span>
+<span class="tok-c"># admin_user = "founder"</span>
+<span class="tok-c"># admin_pass = "change-me"</span>
+session_ttl_hours = <span class="tok-n">168</span>
+
+<span class="tok-k">[routing]</span>
+default_strategy = <span class="tok-s">"balanced"</span>
+max_fallbacks = <span class="tok-n">3</span>
+upstream_timeout_ms = <span class="tok-n">120000</span></code></pre>
+          </div>
+
+          <h4>Server &amp; Agent Environment Variables</h4>
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Variable</th>
+                  <th>Binary</th>
+                  <th>Default</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr id="cfg-port" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_PORT" data-search-keywords="port listen http server 8080">
+                  <td class="nowrap"><code>COLLECTIVE_PORT</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">8080</td>
+                  <td>TCP port bound on <code>0.0.0.0</code> for HTTP/1.1 &amp; SSE traffic.</td>
+                </tr>
+                <tr id="cfg-db" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_DB" data-search-keywords="db_path sqlite database file COLLECTIVE_DB_PATH">
+                  <td class="nowrap"><code>COLLECTIVE_DB</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">./collective.db</td>
+                  <td>Path to the embedded SQLite 3 database file (corresponds to <code>[server].db_path</code> in <code>collective.toml</code>). Set to <code>/data/collective.db</code> on persistent volumes.</td>
+                </tr>
+                <tr id="cfg-assets" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_ASSETS_DIR" data-search-keywords="assets wasm ui directory">
+                  <td class="nowrap"><code>COLLECTIVE_ASSETS_DIR</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">./assets</td>
+                  <td>Directory containing <code>index.html</code>, <code>style.css</code>, <code>boot.js</code>, and <code>collective_ui.wasm</code>.</td>
+                </tr>
+                <tr id="cfg-name" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_NAME" data-search-keywords="instance name display title">
+                  <td class="nowrap"><code>COLLECTIVE_NAME</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">Collective</td>
+                  <td>Initial display name stored in <code>instance_config</code> on first boot (editable later via <code>PATCH /api/v1/instance</code>).</td>
+                </tr>
+                <tr id="cfg-slug" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_SLUG" data-search-keywords="federation slug identifier">
+                  <td class="nowrap"><code>COLLECTIVE_SLUG</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">outcrop-labs</td>
+                  <td>Unique federation slug identifying this collective to peered instances.</td>
+                </tr>
+                <tr id="cfg-url" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_PUBLIC_URL" data-search-keywords="public_url base url https">
+                  <td class="nowrap"><code>COLLECTIVE_PUBLIC_URL</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">http://localhost:$port</td>
+                  <td>Advertised external base URL (used for the <code>/v1</code> OpenAI endpoint display and federation peering).</td>
+                </tr>
+                <tr id="cfg-setup-token" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_SETUP_TOKEN" data-search-keywords="founder setup token bootstrap COL">
+                  <td class="nowrap"><code>COLLECTIVE_SETUP_TOKEN</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">random COL-…</td>
+                  <td>Deterministic one-time founder setup token for first-boot registration via <code>/api/v1/auth/setup</code>.</td>
+                </tr>
+                <tr id="cfg-admin-user" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_ADMIN_USER" data-search-keywords="bootstrap admin username headless">
+                  <td class="nowrap"><code>COLLECTIVE_ADMIN_USER</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">(empty)</td>
+                  <td>Optional headless bootstrap admin username (requires <code>COLLECTIVE_ADMIN_PASS</code>; only runs when DB has 0 users).</td>
+                </tr>
+                <tr id="cfg-admin-pass" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_ADMIN_PASS" data-search-keywords="bootstrap admin password headless">
+                  <td class="nowrap"><code>COLLECTIVE_ADMIN_PASS</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">(empty)</td>
+                  <td>Password for the headless bootstrap founder account (Argon2id hashed; minimum 6 characters).</td>
+                </tr>
+                <tr id="cfg-hub" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_HUB" data-search-keywords="agent hub url --hub">
+                  <td class="nowrap"><code>COLLECTIVE_HUB</code></td>
+                  <td><span class="badge">agent</span></td>
+                  <td class="mono">(required)</td>
+                  <td>Target hub URL for <code>collective-agent</code> (overridden by <code>--hub</code>).</td>
+                </tr>
+                <tr id="cfg-agent-token" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_AGENT_TOKEN" data-search-keywords="agent token enrollment ntk agt-col --token">
+                  <td class="nowrap"><code>COLLECTIVE_AGENT_TOKEN</code></td>
+                  <td><span class="badge">agent</span></td>
+                  <td class="mono">(required)</td>
+                  <td>Node enrollment / tunnel bearer token (overridden by <code>--token</code>).</td>
+                </tr>
+                <tr id="cfg-backend" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_BACKEND" data-search-keywords="agent local backend ollama vllm --backend">
+                  <td class="nowrap"><code>COLLECTIVE_BACKEND</code></td>
+                  <td><span class="badge">agent</span></td>
+                  <td class="mono">http://127.0.0.1:11434</td>
+                  <td>Local inference backend base URL probed and proxied by <code>collective-agent</code> (overridden by <code>--backend</code>).</td>
+                </tr>
+                <tr id="cfg-build" data-search-item data-search-kind="Config" data-search-title="BLOOD / BLOOD_CC / BLOOD_WASM_LD" data-search-keywords="compiler clang-22 wasm-ld build.sh">
+                  <td class="nowrap"><code>BLOOD_CC</code> / <code>BLOOD</code> / <code>BLOOD_WASM_LD</code></td>
+                  <td><span class="badge">build</span></td>
+                  <td class="mono">auto-detected</td>
+                  <td>Overrides for the C compiler (e.g. <code>clang-22</code>), Blood binary (<code>~/.blood/bin/blood</code>), and <code>wasm-ld</code> linker during <code>./build.sh</code>.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="callout callout-warn">
+            <span class="callout-label"><span class="led led-warn" aria-hidden="true"></span> TLS TERMINATION NOTE</span>
+            <p>
+              Place <code>collective-server</code> behind Caddy, Nginx, Tailscale Serve, Cloudflare Tunnel, or Railway's managed HTTPS edge when exposing your collective to the public internet. Set <code>COLLECTIVE_PUBLIC_URL</code> to the external <code>https://</code> origin.
+            </p>
+          </div>
+        </section>
+
+        <!-- SECTION 03: GPU NODES & AGENT TUNNEL -->
+        <section class="doc-section" id="nodes" data-section="nodes" data-search-item data-search-kind="Section" data-search-title="03 GPU Nodes & Agent Tunnel" data-search-keywords="nodes commissioning enrollment token ntk_ agt-col collective-agent tunnel ollama vllm llama.cpp tensorfold sglang">
+          <div class="section-header">
+            <span class="section-index">03 // Compute Fleet</span>
+            <h2>GPU Nodes &amp; Agent Tunnel <a class="anchor-link" href="#nodes" aria-label="Permalink to GPU Nodes">#</a></h2>
+          </div>
+
+          <p>
+            Collective routes inference across any mix of directly reachable inference servers and home GPU rigs operating behind residential NAT or corporate firewalls. Nodes support two visibility scopes: <code>collective</code> (shared across all permitted members) and <code>private</code> (accessible exclusively to the node owner and admins).
+          </p>
+
+          <div class="card-grid">
+            <article class="card">
+              <div class="card-head">
+                <span class="card-title">Direct URL Mode</span>
+                <span class="badge badge-ok">connection_mode: direct</span>
+              </div>
+              <p>
+                Use when the hub can reach the GPU host over LAN, Tailscale, WireGuard, or HTTPS. Supports optional upstream bearer authentication (<code>upstream_api_key</code>) and one-click model discovery via <code>POST /api/v1/nodes/{id}/discover</code>.
+              </p>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <span class="card-title">Outbound Tunnel Mode</span>
+                <span class="badge badge-warn">connection_mode: tunnel</span>
+              </div>
+              <p>
+                Use when the GPU host sits behind NAT with no open inbound ports. Commissioning a tunnel node mints a one-time enrollment token (<code>ntk_…</code> / <code>agt-col-…</code>) stored solely as a BLAKE2s-256 hash.
+              </p>
+            </article>
+          </div>
+
+          <h3 id="agent-tunnel" data-section="agent-tunnel" data-search-item data-search-kind="Section" data-search-title="Commissioning & collective-agent Reverse Tunnel" data-search-keywords="ntk_ agt-col enrollment token heartbeat /tunnel/v1/next /tunnel/v1/heartbeat nvidia-smi">
+            Commissioning &amp; Outbound Reverse Tunnel <a class="anchor-link" href="#agent-tunnel" aria-label="Permalink to Agent Tunnel">#</a>
+          </h3>
+
+          <p>
+            Create a tunnel node in the Web UI (<strong>Nodes → Connect node</strong>) or via <code>POST /api/v1/nodes</code> with <code>"connection_mode": "tunnel"</code>. Copy the returned enrollment token immediately — it is shown only once.
+          </p>
+
+          <div class="code-frame">
+            <div class="code-head">
+              <span class="code-lang">bash · commission tunnel node &amp; launch collective-agent</span>
+              <button type="button" class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><code><span class="tok-c"># 1. Commission a tunnel node on the hub (returns node + one-time token)</span>
+curl -sS -X POST https://hub.example.com/api/v1/nodes \
+  -H <span class="tok-s">"Authorization: Bearer $SESSION_TOKEN"</span> \
+  -H <span class="tok-s">"Content-Type: application/json"</span> \
+  -d <span class="tok-s">'{
+    "name": "rig-4090-home",
+    "connection_mode": "tunnel",
+    "backend_type": "ollama",
+    "max_concurrency": 4,
+    "priority": 100,
+    "weight": 100,
+    "visibility": "collective"
+  }'</span>
+
+<span class="tok-c"># 2. Run collective-agent on the GPU host (outbound-only reverse tunnel)</span>
+./bin/collective-agent \
+  --hub https://hub.example.com \
+  --token ntk_7f3c9b2e... \
+  --backend http://127.0.0.1:11434 \
+  --type ollama \
+  --hostname rig-4090-home \
+  --poll-ms 150</code></pre>
+          </div>
+
+          <p>
+            Once connected, <code>collective-agent</code> maintains the outbound reverse tunnel across three authenticated <code>/tunnel/v1/*</code> endpoints:
+          </p>
+
+          <ul>
+            <li><strong><code>POST /tunnel/v1/heartbeat</code> (every 15s):</strong> Probes the local backend (<code>/api/tags</code> or <code>/v1/models</code>) and runs <code>nvidia-smi</code> to publish live GPU index, model name, total/free VRAM (MB), utilization %, temperature (°C), and driver version.</li>
+            <li><strong><code>GET /tunnel/v1/next</code>:</strong> Pulls queued inference requests from the hub's <code>TunnelBroker</code> (returns <code>200 OK</code> with a <code>TunnelJob</code> payload, or <code>204 No Content</code> when idle).</li>
+            <li><strong><code>POST /tunnel/v1/jobs/{job_id}/chunk</code>:</strong> Forwards response payload chunks, HTTP status, content type, and extracted <code>prompt_tokens</code> / <code>completion_tokens</code> back into the hub's client SSE or JSON stream.</li>
+          </ul>
+
+          <h3 id="backends" data-section="backends" data-search-item data-search-kind="Section" data-search-title="Supported Local Backends" data-search-keywords="ollama vllm llama.cpp llama-server tensorfold sglang openai backend">
+            Supported Local Backends <a class="anchor-link" href="#backends" aria-label="Permalink to Local Backends">#</a>
+          </h3>
+
+          <p>
+            Any inference engine exposing an OpenAI-compatible <code>/v1</code> API works natively with both direct URL nodes and <code>collective-agent</code>. Collective automatically rewrites the outbound JSON <code>"model"</code> field from the cluster's <code>public_model_id</code> alias to each node's <code>upstream_model_id</code> while preserving all sampling parameters, tool definitions, and <code>response_format</code> fields verbatim.
+          </p>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Backend</th>
+                  <th>Default Local URL</th>
+                  <th><code>--type</code> Flag</th>
+                  <th>Discovery Probe</th>
+                  <th>Notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-search-item data-search-kind="Backend" data-search-title="Ollama" data-search-keywords="ollama 11434 /api/tags">
+                  <td><strong>Ollama</strong></td>
+                  <td class="mono nowrap">http://127.0.0.1:11434</td>
+                  <td><code>ollama</code></td>
+                  <td class="mono">/api/tags → /v1/models</td>
+                  <td>Auto-falls back between Ollama tags and OpenAI <code>/v1/models</code>; exposes <code>/v1/chat/completions</code> &amp; <code>/v1/embeddings</code>.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Backend" data-search-title="vLLM" data-search-keywords="vllm 8000 pagedattention tensor parallel">
+                  <td><strong>vLLM</strong></td>
+                  <td class="mono nowrap">http://127.0.0.1:8000</td>
+                  <td><code>vllm</code></td>
+                  <td class="mono">/v1/models</td>
+                  <td>High-throughput continuous batching; set higher <code>max_concurrency</code> (e.g. <code>8–32</code>) to match KV-cache headroom.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Backend" data-search-title="llama.cpp (llama-server)" data-search-keywords="llama.cpp llamacpp gguf 8081">
+                  <td><strong>llama.cpp</strong></td>
+                  <td class="mono nowrap">http://127.0.0.1:8081</td>
+                  <td><code>llamacpp</code></td>
+                  <td class="mono">/v1/models</td>
+                  <td>Run <code>llama-server --parallel N --host 127.0.0.1 --port 8081</code> and align node <code>max_concurrency</code> with <code>--parallel</code>.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Backend" data-search-title="TensorFold" data-search-keywords="tensorfold openai custom engine">
+                  <td><strong>TensorFold</strong></td>
+                  <td class="mono nowrap">http://127.0.0.1:8000</td>
+                  <td><code>openai</code></td>
+                  <td class="mono">/v1/models</td>
+                  <td>Connect via standard OpenAI-compatible <code>/v1</code> routes; supports tool calling, SSE streaming, and model aliasing.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Backend" data-search-title="SGLang" data-search-keywords="sglang 30000 radixattention">
+                  <td><strong>SGLang</strong></td>
+                  <td class="mono nowrap">http://127.0.0.1:30000</td>
+                  <td><code>openai</code></td>
+                  <td class="mono">/v1/models</td>
+                  <td>Launch with <code>python -m sglang.launch_server --port 30000</code>; RadixAttention prefix caching pairs cleanly with <code>lowest_latency</code> routing.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="callout">
+            <span class="callout-label">CANDIDATE SCORING &amp; ATTRIBUTION HEADERS</span>
+            <p>
+              For every request, the router filters online nodes with available node and model concurrency slots, scores candidates by the key's routing strategy (<code>balanced</code>, <code>lowest_latency</code>, <code>priority</code>, or <code>random</code>), and retries up to <code>max_fallbacks</code> (default <code>3</code>) on <code>429</code>/<code>5xx</code>/connection errors. Every response includes <code>X-Collective-Node</code>, <code>X-Collective-Model</code>, <code>X-Collective-Latency-Ms</code>, and <code>X-Collective-Request-Id</code> headers.
+            </p>
+          </div>
+        </section>
+
+        <!-- SECTION 04: ADMIN CONSOLE, RBAC & USER MANAGEMENT -->
+        <section class="doc-section" id="rbac" data-section="rbac" data-search-item data-search-kind="Section" data-search-title="04 Admin Console, RBAC & User Management" data-search-keywords="rbac admin member guest disabled scopes custom_permissions monthly_token_limit audit last admin">
+          <div class="section-header">
+            <span class="section-index">04 // Governance &amp; Access Control</span>
+            <h2>Admin Console, RBAC &amp; User Management <a class="anchor-link" href="#rbac" aria-label="Permalink to RBAC">#</a></h2>
+          </div>
+
+          <p>
+            Collective enforces capability-based Role-Based Access Control (RBAC) across every management endpoint and data-plane operation. Every account has one <strong>base role</strong>, an optional custom override mode (<code>custom_permissions: true</code> with an explicit <code>permissions</code> scope array), an optional per-user <strong><code>monthly_token_limit</code></strong>, and an independent <strong><code>disabled</code></strong> suspension switch. Each user response exposes the resolved <code>effective_permissions</code> list.
+          </p>
+
+          <h3 id="console" data-search-item data-search-kind="Section" data-search-title="Admin and personal Settings" data-search-keywords="users invites custom acl nodes account security preferences about instance global keys">
+            Admin and personal Settings <a class="anchor-link" href="#console" aria-label="Permalink to Admin and personal Settings">#</a>
+          </h3>
+          <p>Use <strong>Nodes</strong> to connect and inspect infrastructure. Open <strong>Admin</strong> to manage the collective.</p>
+          <ul>
+            <li><strong>Overview &amp; Audit</strong> shows fleet metrics, quick actions and the searchable audit log.</li>
+            <li><strong>Users &amp; Invites</strong> groups the user directory, permission editor and monthly quotas with <strong>Registration Invites</strong>. Select <strong>Mint invite</strong> to issue a code. Copy or revoke existing codes in the table.</li>
+            <li><strong>Global Keys</strong> lets operators with <code>keys:manage_all</code> search keys across accounts, inspect scopes and quotas, and rotate secrets.</li>
+            <li><strong>Instance</strong> shows the public endpoint and Ed25519 fingerprint. Operators with <code>instance:manage</code> can save the name, federation slug and public URL.</li>
+          </ul>
+          <p>
+            Only the admin role includes <code>invites:manage</code> by default. To delegate it, open a user in <strong>Admin → Users &amp; Invites</strong> and enable <strong>Custom ACL</strong>. Select <code>invites:manage</code> along with every scope the user should retain. An invite-only operator can open Admin and manage codes. The user directory requires <code>users:manage</code> or <code>usage:read_all</code>.
+          </p>
+          <p>
+            <strong>Settings</strong> has four personal tabs. Use <strong>Account</strong> for your profile, access and quota, and <strong>Security</strong> for your password and active sessions. <strong>Preferences</strong> controls the theme, view mode, and Playground defaults. <strong>About</strong> lists the version and credits and lets you copy the public endpoint and fingerprint.
+          </p>
+
+          <h3>Base Roles &amp; Account States</h3>
+          <div class="card-grid">
+            <article class="card">
+              <div class="card-head">
+                <span class="card-title">admin</span>
+                <span class="badge badge-signal">All 12 Scopes</span>
+              </div>
+              <p>
+                Full cluster governance: user provisioning, permission overrides, fleet-wide node and key management, federation peering, usage audits, and instance configuration.
+              </p>
+            </article>
+            <article class="card">
+              <div class="card-head">
+                <span class="card-title">member</span>
+                <span class="badge badge-ok">5 Default Scopes</span>
+              </div>
+              <p>
+                Members can run inference, browse models, manage their own API keys and GPU nodes, and participate in compute pools.
+              </p>
+            </article>
+            <article class="card">
+              <div class="card-head">
+                <span class="card-title">guest</span>
+                <span class="badge">2 Default Scopes</span>
+              </div>
+              <p>
+                Restricted inference consumer: granted <code>inference:use</code> and <code>models:read</code> only. Cannot mint invites, register nodes, or view fleet management controls unless explicitly elevated via <code>custom_permissions</code>.
+              </p>
+            </article>
+            <article class="card">
+              <div class="card-head">
+                <span class="card-title">disabled</span>
+                <span class="badge badge-warn">Suspended State</span>
+              </div>
+              <p>
+                Boolean account state (<code>disabled: true</code>). Immediately rejects logins, invalidates active session authorization, and blocks API key execution while preserving historical usage and audit logs.
+              </p>
+            </article>
+          </div>
+
+          <h3 id="scopes" data-section="scopes" data-search-item data-search-kind="Section" data-search-title="12 Canonical User Permission Scopes" data-search-keywords="inference:use models:read keys:manage keys:manage_all nodes:manage nodes:manage_all invites:manage compute:manage federation:manage users:manage usage:read_all instance:manage">
+            12 Canonical User Permission Scopes <a class="anchor-link" href="#scopes" aria-label="Permalink to 12 Permission Scopes">#</a>
+          </h3>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Scope</th>
+                  <th class="col-center">admin</th>
+                  <th class="col-center">member</th>
+                  <th class="col-center">guest</th>
+                  <th>Authorized Operations</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr id="scope-inference-use" data-search-item data-search-kind="Scope" data-search-title="inference:use" data-search-keywords="rbac permission chat completions embeddings playground">
+                  <td class="nowrap"><code>inference:use</code></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td>Execute inference requests on <code>/v1/chat/completions</code>, <code>/v1/completions</code>, <code>/v1/embeddings</code>, and the built-in Playground.</td>
+                </tr>
+                <tr id="scope-models-read" data-search-item data-search-kind="Scope" data-search-title="models:read" data-search-keywords="rbac permission catalog /v1/models">
+                  <td class="nowrap"><code>models:read</code></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td>Read available model catalogs via <code>GET /v1/models</code> and <code>GET /api/v1/catalog</code>.</td>
+                </tr>
+                <tr id="scope-keys-manage" data-search-item data-search-kind="Scope" data-search-title="keys:manage" data-search-keywords="rbac permission api keys own create edit rotate revoke">
+                  <td class="nowrap"><code>keys:manage</code></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td class="col-center"><span class="grant-no">No</span></td>
+                  <td>List, create, edit policy, rotate secrets, and revoke or delete API keys owned by the authenticated user.</td>
+                </tr>
+                <tr id="scope-keys-manage-all" data-search-item data-search-kind="Scope" data-search-title="keys:manage_all" data-search-keywords="rbac permission api keys all users admin">
+                  <td class="nowrap"><code>keys:manage_all</code></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td class="col-center"><span class="grant-no">No</span></td>
+                  <td class="col-center"><span class="grant-no">No</span></td>
+                  <td>Inspect, modify quotas/policies, reset usage, rotate, revoke, or delete API keys belonging to any user in the collective.</td>
+                </tr>
+                <tr id="scope-nodes-manage" data-search-item data-search-kind="Scope" data-search-title="nodes:manage" data-search-keywords="rbac permission gpu nodes own register discover">
+                  <td class="nowrap"><code>nodes:manage</code></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td class="col-center"><span class="grant-no">No</span></td>
+                  <td>Register direct or tunnel GPU nodes, run model discovery, upsert model aliases, and update or remove user-owned nodes.</td>
+                </tr>
+                <tr id="scope-nodes-manage-all" data-search-item data-search-kind="Scope" data-search-title="nodes:manage_all" data-search-keywords="rbac permission gpu nodes fleet all admin">
+                  <td class="nowrap"><code>nodes:manage_all</code></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td class="col-center"><span class="grant-no">No</span></td>
+                  <td class="col-center"><span class="grant-no">No</span></td>
+                  <td>View private nodes and edit, disable, re-prioritize, or decommission any GPU node across the entire fleet.</td>
+                </tr>
+                <tr id="scope-invites-manage" data-search-item data-search-kind="Scope" data-search-title="invites:manage" data-search-keywords="rbac permission invite codes preset permissions">
+                  <td class="nowrap"><code>invites:manage</code></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td class="col-center"><span class="grant-no">No</span></td>
+                  <td class="col-center"><span class="grant-no">No</span></td>
+                  <td>List, mint, and revoke invite codes (<code>COL-XXXX-XXXX-XXXX</code>). Inviting an <code>admin</code> also requires <code>users:manage</code>.</td>
+                </tr>
+                <tr id="scope-compute-manage" data-search-item data-search-kind="Scope" data-search-title="compute:manage" data-search-keywords="rbac permission compute pools training jobs lora">
+                  <td class="nowrap"><code>compute:manage</code></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td class="col-center"><span class="grant-no">No</span></td>
+                  <td>Create GPU compute pools, submit LoRA/QLoRA/eval training jobs, and update job lifecycle state.</td>
+                </tr>
+                <tr id="scope-federation-manage" data-search-item data-search-kind="Scope" data-search-title="federation:manage" data-search-keywords="rbac permission federation peers ed25519">
+                  <td class="nowrap"><code>federation:manage</code></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td class="col-center"><span class="grant-no">No</span></td>
+                  <td class="col-center"><span class="grant-no">No</span></td>
+                  <td>Add, approve, pause, adjust concurrency quotas for, and remove allied Ed25519 federation peers.</td>
+                </tr>
+                <tr id="scope-users-manage" data-search-item data-search-kind="Scope" data-search-title="users:manage" data-search-keywords="rbac permission users create password reset revoke sessions delete">
+                  <td class="nowrap"><code>users:manage</code></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td class="col-center"><span class="grant-no">No</span></td>
+                  <td class="col-center"><span class="grant-no">No</span></td>
+                  <td>Directly provision users, mutate roles/<code>custom_permissions</code>/<code>monthly_token_limit</code>, disable accounts, reset passwords, revoke sessions, and delete users.</td>
+                </tr>
+                <tr id="scope-usage-read-all" data-search-item data-search-kind="Scope" data-search-title="usage:read_all" data-search-keywords="rbac permission usage logs metrics ledger all users">
+                  <td class="nowrap"><code>usage:read_all</code></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td class="col-center"><span class="grant-no">No</span></td>
+                  <td class="col-center"><span class="grant-no">No</span></td>
+                  <td>Read cluster-wide request, latency, TTFT, and token consumption ledgers across all accounts and API keys via <code>GET /api/v1/usage</code>.</td>
+                </tr>
+                <tr id="scope-instance-manage" data-search-item data-search-kind="Scope" data-search-title="instance:manage" data-search-keywords="rbac permission instance config admin summary audit logs">
+                  <td class="nowrap"><code>instance:manage</code></td>
+                  <td class="col-center"><span class="grant-yes">Yes</span></td>
+                  <td class="col-center"><span class="grant-no">No</span></td>
+                  <td class="col-center"><span class="grant-no">No</span></td>
+                  <td>Edit collective identity (<code>name</code>, <code>slug</code>, <code>public_url</code>) via <code>PATCH /api/v1/instance</code> and read governance audit streams in <code>GET /api/v1/admin/summary</code>.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3 id="user-management" data-section="user-management" data-search-item data-search-kind="Section" data-search-title="User Lifecycle, Overrides, Quotas & Audit" data-search-keywords="custom_permissions invite preset POST /api/v1/users reset-password revoke-sessions DELETE /api/v1/users last admin summary audit">
+            Overrides, Lifecycle Operations &amp; Audit <a class="anchor-link" href="#user-management" aria-label="Permalink to User Management">#</a>
+          </h3>
+
+          <ul>
+            <li><strong>Custom Permission Overrides (<code>custom_permissions</code> + <code>permissions</code>):</strong> Setting <code>"custom_permissions": true</code> alongside a canonical <code>permissions</code> array replaces the base role's defaults — ideal for granting an operator <code>nodes:manage_all</code> and <code>usage:read_all</code> without full <code>admin</code> privileges, or issuing a locked-down <code>member</code> account.</li>
+            <li><strong>Invite Preset Permissions:</strong> Admins creating an invite via <code>POST /api/v1/invites</code> can attach a preset <code>permissions</code> array so new registrants automatically receive <code>custom_permissions: true</code> with those exact capabilities on signup.</li>
+            <li><strong>Direct User Creation (<code>POST /api/v1/users</code>):</strong> Provision managed accounts without generating an invite code, setting initial credentials, <code>role</code>, <code>custom_permissions</code>, <code>permissions</code>, and <code>monthly_token_limit</code> atomically.</li>
+            <li><strong>Per-User Monthly Token Quota (<code>monthly_token_limit</code>):</strong> Enforces an aggregate 30-day token ceiling across all API keys and Playground sessions owned by that user (<code>0</code> = unlimited). Admins can zero usage counters via <code>PATCH /api/v1/users/{id}</code> with <code>"reset_usage": true</code>.</li>
+            <li><strong>Password Reset &amp; Session Revocation:</strong> <code>POST /api/v1/users/{id}/reset-password</code> sets a new Argon2id password hash and immediately invalidates all active bearer sessions for that user. <code>POST /api/v1/users/{id}/revoke-sessions</code> forces immediate sign-out on every device and returns <code>{"ok": true, "revoked": N}</code>.</li>
+            <li><strong>User Deletion (<code>DELETE /api/v1/users/{id}</code>):</strong> Removes the user record and purges active sessions and owned credentials.</li>
+          </ul>
+
+          <div class="callout callout-signal">
+            <span class="callout-label"><span class="led led-err" aria-hidden="true"></span> LAST-ADMIN SAFETY PROTECTION</span>
+            <p>
+              Collective guards against accidental cluster lockout: any request attempting to <strong>demote</strong> (change role away from <code>admin</code>), <strong>disable</strong> (<code>disabled: true</code>), or <strong>delete</strong> (<code>DELETE /api/v1/users/{id}</code>) the final active administrator is rejected by the server with <code>409 Conflict</code>.
+            </p>
+          </div>
+
+          <div class="code-frame">
+            <div class="code-head">
+              <span class="code-lang">bash · direct user provisioning, password reset, session revocation &amp; admin summary</span>
+              <button type="button" class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><code><span class="tok-c"># Directly provision a fleet operator with custom scopes and a monthly token quota</span>
+curl -sS -X POST https://hub.example.com/api/v1/users \
+  -H <span class="tok-s">"Authorization: Bearer $ADMIN_TOKEN"</span> \
+  -H <span class="tok-s">"Content-Type: application/json"</span> \
+  -d <span class="tok-s">'{
+    "username": "ops-nina",
+    "display_name": "Nina (Fleet Ops)",
+    "password": "initial-strong-password",
+    "role": "member",
+    "custom_permissions": true,
+    "permissions": [
+      "inference:use", "models:read", "keys:manage",
+      "nodes:manage", "nodes:manage_all", "usage:read_all"
+    ],
+    "monthly_token_limit": 25000000
+  }'</span>
+
+<span class="tok-c"># Reset a user password (invalidates all active sessions)</span>
+curl -sS -X POST https://hub.example.com/api/v1/users/usr_8f42a9c1/reset-password \
+  -H <span class="tok-s">"Authorization: Bearer $ADMIN_TOKEN"</span> \
+  -H <span class="tok-s">"Content-Type: application/json"</span> \
+  -d <span class="tok-s">'{"new_password": "rotated-temp-password"}'</span>
+
+<span class="tok-c"># Force-revoke all bearer sessions for a user</span>
+curl -sS -X POST https://hub.example.com/api/v1/users/usr_8f42a9c1/revoke-sessions \
+  -H <span class="tok-s">"Authorization: Bearer $ADMIN_TOKEN"</span>
+
+<span class="tok-c"># Fetch governance summary &amp; recent administrative audit log entries</span>
+curl -sS https://hub.example.com/api/v1/admin/summary \
+  -H <span class="tok-s">"Authorization: Bearer $ADMIN_TOKEN"</span></code></pre>
+          </div>
+
+          <p id="admin-audit" data-search-item data-search-kind="Endpoint" data-search-title="GET /api/v1/admin/summary" data-search-keywords="admin summary audit logs governance metrics">
+            <code>GET /api/v1/admin/summary</code> returns consolidated governance metrics (<code>total_users</code>, <code>disabled_users</code>, <code>active_sessions</code>, <code>total_keys</code>, <code>revoked_keys</code>, <code>online_nodes</code>, <code>offline_nodes</code>, <code>disabled_nodes</code>, <code>total_requests_24h</code>, <code>error_requests_24h</code>, <code>total_tokens_24h</code>) alongside chronological <code>audit_logs</code> entries (<code>actor_username</code>, <code>action</code>, <code>target_id</code>, <code>detail_json</code>, <code>created_at</code>).
+          </p>
+        </section>
+
+        <!-- SECTION 05: FINE-GRAINED API KEY PERMISSIONS -->
+        <section class="doc-section" id="api-keys" data-section="api-keys" data-search-item data-search-kind="Section" data-search-title="05 Fine-Grained API Key Permissions" data-search-keywords="sk-col scopes chat completions embeddings models allowed_models blocked_models allowed_nodes allow_streaming allow_federated max_tokens_per_request rpm_limit tpm_limit daily_token_limit monthly_token_limit reset_usage allowed_ips rotate">
+          <div class="section-header">
+            <span class="section-index">05 // Data-Plane Policy</span>
+            <h2>Fine-Grained API Key Permissions <a class="anchor-link" href="#api-keys" aria-label="Permalink to API Keys">#</a></h2>
+          </div>
+
+          <p>
+            API keys use the <code>sk-col-&lt;48-hex-chars&gt;</code> format. Only the first 14 characters (<code>key_prefix</code>) and a BLAKE2s-256 digest (<code>key_hash</code>) are persisted in SQLite. Every key carries an enforceable policy evaluated on every <code>/v1/*</code> request before a slot is acquired on any GPU node.
+          </p>
+
+          <h3 id="key-policy" data-section="key-policy">Policy Field Specification</h3>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Policy Field</th>
+                  <th>Type</th>
+                  <th>Default</th>
+                  <th>Enforcement Behavior</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-search-item data-search-kind="Key Policy" data-search-title="scopes" data-search-keywords="chat completions embeddings models endpoint scope">
+                  <td class="nowrap"><code>scopes</code></td>
+                  <td class="mono">string[]</td>
+                  <td class="mono">["chat","completions","embeddings","models"]</td>
+                  <td>Allowed OpenAI endpoints: <code>chat</code> (<code>/v1/chat/completions</code>), <code>completions</code> (<code>/v1/completions</code>), <code>embeddings</code> (<code>/v1/embeddings</code>), and <code>models</code> (<code>/v1/models</code>). Unlisted endpoints return <code>403</code>.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Key Policy" data-search-title="allowed_models" data-search-keywords="wildcard glob model allowlist">
+                  <td class="nowrap"><code>allowed_models</code></td>
+                  <td class="mono">string[]</td>
+                  <td class="mono">[] (all)</td>
+                  <td>Exact IDs or prefix/glob wildcards (e.g. <code>["qwen2.5-*", "nemochonk-*"]</code>). Empty list permits all online catalog models unless excluded by <code>blocked_models</code>.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Key Policy" data-search-title="blocked_models" data-search-keywords="wildcard denylist override precedence">
+                  <td class="nowrap"><code>blocked_models</code></td>
+                  <td class="mono">string[]</td>
+                  <td class="mono">[] (none)</td>
+                  <td>Exact IDs or wildcards explicitly denied (e.g. <code>["*-70b", "experimental/*"]</code>). <strong>Always overrides <code>allowed_models</code>.</strong></td>
+                </tr>
+                <tr data-search-item data-search-kind="Key Policy" data-search-title="allowed_nodes" data-search-keywords="node pinning routing target">
+                  <td class="nowrap"><code>allowed_nodes</code></td>
+                  <td class="mono">string[]</td>
+                  <td class="mono">[] (any)</td>
+                  <td>Restricts candidate selection to the listed node IDs or node names (e.g. <code>["node_a1b2c3d4", "rig-4090-home"]</code>). Empty list routes across all visible nodes.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Key Policy" data-search-title="allow_streaming" data-search-keywords="sse stream true false">
+                  <td class="nowrap"><code>allow_streaming</code></td>
+                  <td class="mono">bool</td>
+                  <td class="mono">true</td>
+                  <td>When <code>false</code>, rejects requests specifying <code>"stream": true</code> with <code>403 Forbidden</code>.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Key Policy" data-search-title="allow_federated" data-search-keywords="federation remote peer routing">
+                  <td class="nowrap"><code>allow_federated</code></td>
+                  <td class="mono">bool</td>
+                  <td class="mono">true</td>
+                  <td>Controls whether requests may spill over to allied Ed25519 federation peers when local cluster slots are exhausted.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Key Policy" data-search-title="max_tokens_per_request" data-search-keywords="output token cap max_tokens">
+                  <td class="nowrap"><code>max_tokens_per_request</code></td>
+                  <td class="mono">integer</td>
+                  <td class="mono">0 (unlimited)</td>
+                  <td>Hard ceiling on per-request generation length (<code>max_tokens</code> / <code>max_completion_tokens</code>); requests exceeding this cap are rejected or clamped per policy.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Key Policy" data-search-title="routing_strategy &amp; fallback_models" data-search-keywords="balanced lowest_latency priority random fallback max_concurrency">
+                  <td class="nowrap"><code>routing_strategy</code> / <code>fallback_models</code> / <code>max_concurrency</code></td>
+                  <td class="mono">string / string[] / int</td>
+                  <td class="mono">"balanced" / [] / 4</td>
+                  <td>Candidate ranking mode (<code>balanced</code>, <code>lowest_latency</code>, <code>priority</code>, <code>random</code>), automatic fallback model list, and max simultaneous in-flight requests per key.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Key Policy" data-search-title="rpm_limit &amp; tpm_limit" data-search-keywords="gcra rate limit requests tokens per minute 429 retry-after">
+                  <td class="nowrap"><code>rpm_limit</code> / <code>tpm_limit</code></td>
+                  <td class="mono">integer</td>
+                  <td class="mono">60 / 200000</td>
+                  <td>GCRA token-bucket rate limits for requests/min and tokens/min. Exceeding either returns <code>429 Too Many Requests</code> with a <code>Retry-After</code> header.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Key Policy" data-search-title="daily_token_limit &amp; monthly_token_limit" data-search-keywords="quota budget daily monthly token limit reset_usage">
+                  <td class="nowrap"><code>daily_token_limit</code> / <code>monthly_token_limit</code></td>
+                  <td class="mono">integer</td>
+                  <td class="mono">0 / 0 (unlimited)</td>
+                  <td>Hard cumulative token budgets over rolling/UTC daily and monthly windows. Reset counters on demand via <code>PATCH /api/v1/keys/{id}</code> with <code>"reset_usage": true</code>.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Key Policy" data-search-title="allowed_ips" data-search-keywords="network ip allowlist wildcard firewall">
+                  <td class="nowrap"><code>allowed_ips</code></td>
+                  <td class="mono">string[]</td>
+                  <td class="mono">[] (any)</td>
+                  <td>Permitted source IP addresses or glob wildcard patterns (e.g. <code>["10.20.*", "203.0.113.42"]</code>). Requests from non-matching client IPs fail with <code>403</code>.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="callout callout-signal">
+            <span class="callout-label"><span class="led led-err" aria-hidden="true"></span> MODEL RULE PRECEDENCE</span>
+            <p>
+              <code>blocked_models</code> <strong>always overrides</strong> <code>allowed_models</code>. For example, setting <code>"allowed_models": ["qwen2.5-*"]</code> and <code>"blocked_models": ["qwen2.5-72b*"]</code> grants every Qwen 2.5 variant except 72B checkpoints. Both fields apply to <code>GET /v1/models</code> visibility as well as inference execution and fallback candidates.
+            </p>
+          </div>
+
+          <h3 id="key-rotation" data-section="key-rotation" data-search-item data-search-kind="Section" data-search-title="Key Policy Editing & Atomic Secret Rotation" data-search-keywords="PATCH /api/v1/keys POST /api/v1/keys rotate reset_usage">
+            Live Editing &amp; Atomic Secret Rotation <a class="anchor-link" href="#key-rotation" aria-label="Permalink to Key Rotation">#</a>
+          </h3>
+
+          <p>
+            Modify any policy attribute — or zero daily/monthly token counters using <code>"reset_usage": true</code> — without invalidating the caller's secret via <code>PATCH /api/v1/keys/{id}</code>. When a secret needs replacement, call <code>POST /api/v1/keys/{id}/rotate</code> to mint a new <code>sk-col-…</code> secret and swap its BLAKE2s-256 hash in a single SQLite transaction, preserving the key ID, policy, and audit history while immediately revoking the previous secret.
+          </p>
+
+          <div class="code-frame">
+            <div class="code-head">
+              <span class="code-lang">bash · create scoped key, edit policy / reset usage, and atomically rotate secret</span>
+              <button type="button" class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><code><span class="tok-c"># 1. Mint a tightly scoped production API key</span>
+curl -sS -X POST https://hub.example.com/api/v1/keys \
+  -H <span class="tok-s">"Authorization: Bearer $SESSION_TOKEN"</span> \
+  -H <span class="tok-s">"Content-Type: application/json"</span> \
+  -d <span class="tok-s">'{
+    "name": "ci-summarizer",
+    "description": "CI PR summary worker key",
+    "scopes": ["chat", "models"],
+    "allowed_models": ["qwen2.5-*", "nemochonk-*"],
+    "blocked_models": ["qwen2.5-72b*"],
+    "allowed_nodes": ["node_4090_rig1"],
+    "allow_streaming": true,
+    "allow_federated": false,
+    "max_tokens_per_request": 4096,
+    "routing_strategy": "lowest_latency",
+    "rpm_limit": 30,
+    "tpm_limit": 120000,
+    "daily_token_limit": 500000,
+    "monthly_token_limit": 10000000,
+    "allowed_ips": ["10.20.*", "198.51.100.14"]
+  }'</span>
+
+<span class="tok-c"># 2. Live-edit quotas and reset accumulated usage counters</span>
+curl -sS -X PATCH https://hub.example.com/api/v1/keys/key_9a10f4c2 \
+  -H <span class="tok-s">"Authorization: Bearer $SESSION_TOKEN"</span> \
+  -H <span class="tok-s">"Content-Type: application/json"</span> \
+  -d <span class="tok-s">'{
+    "daily_token_limit": 1000000,
+    "allow_federated": true,
+    "reset_usage": true
+  }'</span>
+
+<span class="tok-c"># 3. Atomically rotate the secret (old secret invalidated immediately; returns new secret_key)</span>
+curl -sS -X POST https://hub.example.com/api/v1/keys/key_9a10f4c2/rotate \
+  -H <span class="tok-s">"Authorization: Bearer $SESSION_TOKEN"</span></code></pre>
+          </div>
+        </section>
+
+        <!-- SECTION 06: API REFERENCE -->
+        <section class="doc-section" id="api-reference" data-section="api-reference" data-search-item data-search-kind="Section" data-search-title="06 API Reference" data-search-keywords="openai data plane management rest api curl python typescript endpoints">
+          <div class="section-header">
+            <span class="section-index">06 // Protocol Reference</span>
+            <h2>API Reference <a class="anchor-link" href="#api-reference" aria-label="Permalink to API Reference">#</a></h2>
+          </div>
+
+          <p>
+            Collective exposes two HTTP/JSON interfaces on the same port: the <strong>OpenAI-compatible Data Plane</strong> (<code>/v1/*</code>, authenticated via <code>Authorization: Bearer sk-col-…</code> or an active session token) and the <strong>Management REST API</strong> (<code>/api/v1/*</code>, authenticated via <code>Authorization: Bearer &lt;session_token&gt;</code>).
+          </p>
+
+          <h3 id="openai-api" data-section="openai-api" data-search-item data-search-kind="Section" data-search-title="OpenAI Data Plane (/v1)" data-search-keywords="/v1/models /v1/chat/completions /v1/completions /v1/embeddings sse stream">
+            OpenAI Data Plane (<code>/v1</code>) <a class="anchor-link" href="#openai-api" aria-label="Permalink to OpenAI Data Plane">#</a>
+          </h3>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Method</th>
+                  <th>Endpoint</th>
+                  <th>Key Scope</th>
+                  <th>Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET /v1/models" data-search-keywords="openai list models catalog">
+                  <td><span class="method-badge method-get">GET</span></td>
+                  <td class="nowrap"><code>/v1/models</code></td>
+                  <td><code>models</code></td>
+                  <td>Lists all online models permitted by the key's <code>allowed_models</code> / <code>blocked_models</code> rules in OpenAI list format.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="POST /v1/chat/completions" data-search-keywords="openai chat streaming sse fallback models">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/v1/chat/completions</code></td>
+                  <td><code>chat</code></td>
+                  <td>Chat completions supporting JSON and live SSE (<code>"stream": true</code>), optional request-level <code>"models": [...]</code> fallback chain, and tool calls.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="POST /v1/completions" data-search-keywords="openai text completions legacy">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/v1/completions</code></td>
+                  <td><code>completions</code></td>
+                  <td>Text completions routed through the same slot tracker, failover loop, and token ledger.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="POST /v1/embeddings" data-search-keywords="openai embeddings vector">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/v1/embeddings</code></td>
+                  <td><code>embeddings</code></td>
+                  <td>Generates dense vector embeddings on any online node serving the requested embedding model.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="code-tabs" data-tabs="openai-clients">
+            <div class="code-tabs-bar" role="tablist" aria-label="OpenAI Data Plane client examples">
+              <button type="button" class="code-tab" role="tab" aria-selected="true" aria-controls="tab-curl" id="btn-tab-curl" data-tab-target="tab-curl">cURL</button>
+              <button type="button" class="code-tab" role="tab" aria-selected="false" aria-controls="tab-python" id="btn-tab-python" data-tab-target="tab-python">Python (openai)</button>
+              <button type="button" class="code-tab" role="tab" aria-selected="false" aria-controls="tab-ts" id="btn-tab-ts" data-tab-target="tab-ts">TypeScript (openai)</button>
+            </div>
+
+            <div class="code-tab-panel active" role="tabpanel" id="tab-curl" aria-labelledby="btn-tab-curl">
+              <div class="code-frame">
+                <div class="code-head">
+                  <span class="code-lang">bash · curl — models, streaming chat &amp; embeddings</span>
+                  <button type="button" class="copy-btn" data-copy>Copy</button>
+                </div>
+                <pre><code><span class="tok-c"># List permitted online models</span>
+curl -sS https://hub.example.com/v1/models \
+  -H <span class="tok-s">"Authorization: Bearer sk-col-your-key"</span>
+
+<span class="tok-c"># Streaming chat completion with fallback models</span>
+curl -N https://hub.example.com/v1/chat/completions \
+  -H <span class="tok-s">"Authorization: Bearer sk-col-your-key"</span> \
+  -H <span class="tok-s">"Content-Type: application/json"</span> \
+  -d <span class="tok-s">'{
+    "model": "qwen2.5-32b-instruct",
+    "models": ["qwen2.5-14b-instruct"],
+    "stream": true,
+    "messages": [
+      {"role": "system", "content": "Be concise and technical."},
+      {"role": "user", "content": "Explain SQLite WAL mode in two sentences."}
+    ]
+  }'</span>
+
+<span class="tok-c"># Embeddings</span>
+curl -sS https://hub.example.com/v1/embeddings \
+  -H <span class="tok-s">"Authorization: Bearer sk-col-your-key"</span> \
+  -H <span class="tok-s">"Content-Type: application/json"</span> \
+  -d <span class="tok-s">'{"model": "nomic-embed-text", "input": "federated GPU inference"}'</span></code></pre>
+              </div>
+            </div>
+
+            <div class="code-tab-panel" role="tabpanel" id="tab-python" aria-labelledby="btn-tab-python">
+              <div class="code-frame">
+                <div class="code-head">
+                  <span class="code-lang">python · openai sdk (pip install openai)</span>
+                  <button type="button" class="copy-btn" data-copy>Copy</button>
+                </div>
+                <pre><code><span class="tok-k">from</span> openai <span class="tok-k">import</span> OpenAI
+
+client = OpenAI(
+    base_url=<span class="tok-s">"https://hub.example.com/v1"</span>,
+    api_key=<span class="tok-s">"sk-col-your-key"</span>,
+)
+
+<span class="tok-c"># Stream chat completion</span>
+stream = client.chat.completions.create(
+    model=<span class="tok-s">"qwen2.5-32b-instruct"</span>,
+    messages=[{<span class="tok-s">"role"</span>: <span class="tok-s">"user"</span>, <span class="tok-s">"content"</span>: <span class="tok-s">"Summarize Ed25519 signatures."</span>}],
+    stream=<span class="tok-k">True</span>,
+    max_tokens=<span class="tok-n">512</span>,
+)
+<span class="tok-k">for</span> chunk <span class="tok-k">in</span> stream:
+    delta = chunk.choices[<span class="tok-n">0</span>].delta.content
+    <span class="tok-k">if</span> delta:
+        <span class="tok-f">print</span>(delta, end=<span class="tok-s">""</span>, flush=<span class="tok-k">True</span>)
+
+<span class="tok-c"># Embeddings</span>
+emb = client.embeddings.create(
+    model=<span class="tok-s">"nomic-embed-text"</span>,
+    input=<span class="tok-s">"collective relay architecture"</span>,
+)
+<span class="tok-f">print</span>(<span class="tok-s">"\nVector dims:"</span>, <span class="tok-f">len</span>(emb.data[<span class="tok-n">0</span>].embedding))</code></pre>
+              </div>
+            </div>
+
+            <div class="code-tab-panel" role="tabpanel" id="tab-ts" aria-labelledby="btn-tab-ts">
+              <div class="code-frame">
+                <div class="code-head">
+                  <span class="code-lang">typescript · openai sdk (npm install openai)</span>
+                  <button type="button" class="copy-btn" data-copy>Copy</button>
+                </div>
+                <pre><code><span class="tok-k">import</span> OpenAI <span class="tok-k">from</span> <span class="tok-s">"openai"</span>;
+
+<span class="tok-k">const</span> client = <span class="tok-k">new</span> OpenAI({
+  baseURL: <span class="tok-s">"https://hub.example.com/v1"</span>,
+  apiKey: process.env.COLLECTIVE_API_KEY,
+});
+
+<span class="tok-k">const</span> stream = <span class="tok-k">await</span> client.chat.completions.create({
+  model: <span class="tok-s">"qwen2.5-32b-instruct"</span>,
+  stream: <span class="tok-k">true</span>,
+  messages: [{ role: <span class="tok-s">"user"</span>, content: <span class="tok-s">"Explain GCRA rate limiting."</span> }],
+});
+
+<span class="tok-k">for await</span> (<span class="tok-k">const</span> part <span class="tok-k">of</span> stream) {
+  process.stdout.write(part.choices[<span class="tok-n">0</span>]?.delta?.content ?? <span class="tok-s">""</span>);
+}</code></pre>
+              </div>
+            </div>
+          </div>
+
+          <h3 id="management-api" data-section="management-api" data-search-item data-search-kind="Section" data-search-title="Management REST API (/api/v1)" data-search-keywords="rest api health auth sessions users admin summary keys nodes invites pools compute federation usage instance">
+            Management REST API (<code>/api/v1</code>) <a class="anchor-link" href="#management-api" aria-label="Permalink to Management REST API">#</a>
+          </h3>
+
+          <h4>System, Instance &amp; Usage</h4>
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Method</th>
+                  <th>Path</th>
+                  <th>Auth / Scope</th>
+                  <th>Summary</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET /api/v1/health" data-search-keywords="healthcheck probe liveness">
+                  <td><span class="method-badge method-get">GET</span></td>
+                  <td class="nowrap"><code>/api/v1/health</code></td>
+                  <td><span class="badge badge-ok">Public</span></td>
+                  <td>Liveness probe returning <code>{"ok": true}</code> (<code>200 OK</code>).</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET /api/v1/instance" data-search-keywords="instance info ed25519_pub_hex setup_required">
+                  <td><span class="method-badge method-get">GET</span></td>
+                  <td class="nowrap"><code>/api/v1/instance</code></td>
+                  <td><span class="badge badge-ok">Public</span></td>
+                  <td>Returns instance metadata (<code>instance_id</code>, <code>name</code>, <code>slug</code>, <code>public_url</code>, <code>ed25519_pub_hex</code>, <code>setup_required</code>).</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="PATCH /api/v1/instance" data-search-keywords="update instance name slug public_url">
+                  <td><span class="method-badge method-patch">PATCH</span></td>
+                  <td class="nowrap"><code>/api/v1/instance</code></td>
+                  <td><code>instance:manage</code></td>
+                  <td>Updates collective <code>name</code>, federation <code>slug</code>, and advertised <code>public_url</code> in SQLite.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET /api/v1/overview" data-search-keywords="cluster overview kpi vram slots">
+                  <td><span class="method-badge method-get">GET</span></td>
+                  <td class="nowrap"><code>/api/v1/overview</code></td>
+                  <td>Session</td>
+                  <td>Cluster KPIs: online/tunnel nodes, active/total slots, VRAM totals, request/token counts, recent logs.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET /api/v1/catalog" data-search-keywords="model catalog concurrency latency">
+                  <td><span class="method-badge method-get">GET</span></td>
+                  <td class="nowrap"><code>/api/v1/catalog</code></td>
+                  <td><code>models:read</code></td>
+                  <td>Aggregated model inventory with total concurrency, active slots, online node count, and avg latency.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET /api/v1/usage" data-search-keywords="usage ledger logs prompt completion tokens ttft">
+                  <td><span class="method-badge method-get">GET</span></td>
+                  <td class="nowrap"><code>/api/v1/usage</code></td>
+                  <td>Session / <code>usage:read_all</code></td>
+                  <td>Request ledger (requested/served model, prompt &amp; completion tokens, latency, TTFT, status, streamed flag).</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>Authentication &amp; Self-Service Sessions</h4>
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Method</th>
+                  <th>Path</th>
+                  <th>Auth / Scope</th>
+                  <th>Summary</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="POST /api/v1/auth/setup" data-search-keywords="founder first boot setup token">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/api/v1/auth/setup</code></td>
+                  <td><span class="badge">Setup Token</span></td>
+                  <td>First-boot founder initialization (<code>setup_token</code>, <code>username</code>, <code>display_name</code>, <code>password</code>, optional <code>instance_name</code>).</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="POST /api/v1/auth/login" data-search-keywords="login argon2id session token">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/api/v1/auth/login</code></td>
+                  <td><span class="badge badge-ok">Public</span></td>
+                  <td>Verifies Argon2id credentials and returns <code>{"token", "user"}</code> (<code>session_ttl_hours</code> default 168h).</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="POST /api/v1/auth/register" data-search-keywords="register invite code signup">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/api/v1/auth/register</code></td>
+                  <td><span class="badge">Invite Code</span></td>
+                  <td>Redeems a <code>COL-XXXX-XXXX-XXXX</code> invite code, applying the invite's role and preset permissions.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="POST /api/v1/auth/logout" data-search-keywords="logout revoke session">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/api/v1/auth/logout</code></td>
+                  <td>Session</td>
+                  <td>Deletes the current session digest from SQLite.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET /api/v1/auth/me" data-search-keywords="current user profile permissions">
+                  <td><span class="method-badge method-get">GET</span></td>
+                  <td class="nowrap"><code>/api/v1/auth/me</code></td>
+                  <td>Session</td>
+                  <td>Returns the authenticated user profile, role, effective scopes, and quota metadata.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="PATCH /api/v1/auth/me" data-search-keywords="update profile username display_name">
+                  <td><span class="method-badge method-patch">PATCH</span></td>
+                  <td class="nowrap"><code>/api/v1/auth/me</code></td>
+                  <td>Session</td>
+                  <td>Updates the authenticated user's <code>username</code> and/or <code>display_name</code>.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="POST /api/v1/auth/password" data-search-keywords="change password self service">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/api/v1/auth/password</code></td>
+                  <td>Session</td>
+                  <td>Verifies <code>current_password</code>, hashes <code>new_password</code>, preserves the current session, and signs out all other sessions.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET /api/v1/auth/sessions" data-search-keywords="active sessions count devices">
+                  <td><span class="method-badge method-get">GET</span></td>
+                  <td class="nowrap"><code>/api/v1/auth/sessions</code></td>
+                  <td>Session</td>
+                  <td>Returns active unexpired session count (<code>{"active_sessions": N}</code>) for the current user.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="POST /api/v1/auth/sessions/revoke_others" data-search-keywords="revoke other sessions sign out devices">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/api/v1/auth/sessions/revoke_others</code></td>
+                  <td>Session</td>
+                  <td>Revokes all sessions for the current account except the bearer token making the request.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>Users, Admin Governance &amp; Invites</h4>
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Method</th>
+                  <th>Path</th>
+                  <th>Scope</th>
+                  <th>Summary</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET /api/v1/users" data-search-keywords="list users members">
+                  <td><span class="method-badge method-get">GET</span></td>
+                  <td class="nowrap"><code>/api/v1/users</code></td>
+                  <td><code>users:manage</code> or <code>usage:read_all</code></td>
+                  <td>Lists collective users with roles, disabled status, custom permission overrides, and monthly quota usage.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="POST /api/v1/users" data-search-keywords="create user direct provisioning">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/api/v1/users</code></td>
+                  <td><code>users:manage</code></td>
+                  <td>Directly creates a user with <code>role</code>, optional <code>custom_permissions</code> + <code>permissions</code>, and <code>monthly_token_limit</code>.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="PATCH /api/v1/users/{id}" data-search-keywords="update user role disabled custom_permissions monthly_token_limit">
+                  <td><span class="method-badge method-patch">PATCH</span></td>
+                  <td class="nowrap"><code>/api/v1/users/{id}</code></td>
+                  <td><code>users:manage</code></td>
+                  <td>Updates role, <code>disabled</code>, <code>custom_permissions</code> + <code>permissions</code>, <code>monthly_token_limit</code>, or <code>reset_usage</code> (guarded by last-admin protection).</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="DELETE /api/v1/users/{id}" data-search-keywords="delete user remove account">
+                  <td><span class="method-badge method-delete">DELETE</span></td>
+                  <td class="nowrap"><code>/api/v1/users/{id}</code></td>
+                  <td><code>users:manage</code></td>
+                  <td>Permanently deletes a user account (refuses to delete the last active <code>admin</code>).</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="POST /api/v1/users/{id}/reset-password" data-search-keywords="admin reset user password">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/api/v1/users/{id}/reset-password</code></td>
+                  <td><code>users:manage</code></td>
+                  <td>Resets the target user's password hash and invalidates all of their active sessions.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="POST /api/v1/users/{id}/revoke-sessions" data-search-keywords="admin force logout revoke sessions">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/api/v1/users/{id}/revoke-sessions</code></td>
+                  <td><code>users:manage</code></td>
+                  <td>Immediately revokes every active bearer session belonging to the target user.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET /api/v1/admin/summary" data-search-keywords="admin console summary audit logs">
+                  <td><span class="method-badge method-get">GET</span></td>
+                  <td class="nowrap"><code>/api/v1/admin/summary</code></td>
+                  <td>Admin access</td>
+                  <td>Returns governance metrics, fleet health totals, and chronological administrative audit log entries.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET / POST / DELETE /api/v1/invites" data-search-keywords="invites mint revoke preset permissions">
+                  <td><span class="method-badge method-post">CRUD</span></td>
+                  <td class="nowrap"><code>/api/v1/invites</code> · <code>/api/v1/invites/{code}</code></td>
+                  <td><code>invites:manage</code></td>
+                  <td><code>GET</code> list invites, <code>POST</code> mint invite (with <code>role</code>, <code>max_uses</code>, <code>expires_in_hours</code>, preset <code>permissions</code>), <code>DELETE /{code}</code> revoke.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h4>API Keys, Nodes, Compute Pools &amp; Federation</h4>
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Method</th>
+                  <th>Path</th>
+                  <th>Scope</th>
+                  <th>Summary</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET / POST /api/v1/keys" data-search-keywords="api keys list create sk-col">
+                  <td><span class="method-badge method-post">GET/POST</span></td>
+                  <td class="nowrap"><code>/api/v1/keys</code></td>
+                  <td><code>keys:manage</code></td>
+                  <td>List own keys (or all keys with <code>keys:manage_all</code>); <code>POST</code> mints a new <code>sk-col-…</code> key with full policy.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="PATCH / DELETE /api/v1/keys/{id}" data-search-keywords="edit api key policy reset_usage revoke delete">
+                  <td><span class="method-badge method-patch">PATCH/DEL</span></td>
+                  <td class="nowrap"><code>/api/v1/keys/{id}</code></td>
+                  <td><code>keys:manage</code></td>
+                  <td>Update scopes, model rules, quotas, <code>allowed_ips</code>, <code>revoked</code>, or pass <code>reset_usage: true</code>; <code>DELETE</code> removes key.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="POST /api/v1/keys/{id}/rotate" data-search-keywords="atomic key secret rotation">
+                  <td><span class="method-badge method-post">POST</span></td>
+                  <td class="nowrap"><code>/api/v1/keys/{id}/rotate</code></td>
+                  <td><code>keys:manage</code></td>
+                  <td>Atomically replaces the key's secret &amp; digest while preserving ID, policy, and usage history.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET / POST / PATCH / DELETE /api/v1/nodes" data-search-keywords="nodes register update delete">
+                  <td><span class="method-badge method-post">CRUD</span></td>
+                  <td class="nowrap"><code>/api/v1/nodes</code> · <code>/api/v1/nodes/{id}</code></td>
+                  <td><code>nodes:manage</code></td>
+                  <td>List visible nodes with live slot counts, register direct/tunnel nodes (returns enrollment token), update settings, or delete.</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="POST /api/v1/nodes/{id}/discover &amp; /models" data-search-keywords="node discover models upsert delete">
+                  <td><span class="method-badge method-post">POST/DEL</span></td>
+                  <td class="nowrap"><code>/api/v1/nodes/{id}/discover</code> · <code>/models</code></td>
+                  <td><code>nodes:manage</code></td>
+                  <td>Probe direct backend for models (<code>POST /discover</code>), upsert model aliases/concurrency (<code>POST /models</code>), or detach (<code>DELETE /models/{model_id}</code>).</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET / POST /api/v1/compute/pools &amp; /api/v1/pools" data-search-keywords="compute pools gpus training jobs">
+                  <td><span class="method-badge method-get">CRUD</span></td>
+                  <td class="nowrap"><code>/api/v1/compute/gpus</code> · <code>/pools</code> · <code>/jobs</code></td>
+                  <td><code>compute:manage</code></td>
+                  <td>Inspect fleet GPUs (<code>/api/v1/compute/gpus</code>), manage pools (<code>/api/v1/compute/pools</code> / <code>/api/v1/pools</code>), and submit/update training jobs (<code>/api/v1/compute/jobs/{id}</code>).</td>
+                </tr>
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET / POST / PATCH / DELETE /api/v1/federation/peers" data-search-keywords="federation peers ed25519 peering">
+                  <td><span class="method-badge method-post">CRUD</span></td>
+                  <td class="nowrap"><code>/api/v1/federation/peers</code> · <code>/{id}</code></td>
+                  <td><code>federation:manage</code></td>
+                  <td>List, register, approve/pause, adjust inbound/outbound concurrency caps, or remove allied collectives.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- SECTION 07: COMPUTE POOLS & FEDERATION -->
+        <section class="doc-section" id="compute-pools" data-section="compute-pools" data-search-item data-search-kind="Section" data-search-title="07 Compute Pools & Federation" data-search-keywords="gpu pools training jobs lora qlora full_finetune eval ed25519 federation p2p peering">
+          <div class="section-header">
+            <span class="section-index">07 // Pillars 2 &amp; 3</span>
+            <h2>Compute Pools &amp; Federation <a class="anchor-link" href="#compute-pools" aria-label="Permalink to Compute Pools &amp; Federation">#</a></h2>
+          </div>
+
+          <h3>Shared GPU Compute Pools</h3>
+          <p>
+            Beyond real-time inference, Collective aggregates GPU stats reported by <code>collective-agent</code> into logical <strong>Compute Pools</strong> for coordinated training, fine-tuning, and evaluation runs.
+          </p>
+
+          <div class="card-grid">
+            <article class="card">
+              <div class="card-head">
+                <span class="card-title">Live Fleet Hardware Stats</span>
+                <span class="badge badge-ok">nvidia-smi</span>
+              </div>
+              <p>
+                Every tunnel agent reports per-GPU model name, total/free VRAM (MB), GPU utilization %, temperature (°C), driver version, and whether the device is marked <code>available_for_training</code>.
+              </p>
+            </article>
+            <article class="card">
+              <div class="card-head">
+                <span class="card-title">Training Job Queue</span>
+                <span class="badge">lora · qlora · eval</span>
+              </div>
+              <p>
+                Queue <code>lora</code>, <code>qlora</code>, <code>full_finetune</code>, <code>eval</code>, or <code>custom</code> jobs against a pool with explicit <code>min_gpus</code>, <code>min_vram_gb</code>, <code>base_model</code>, <code>dataset_uri</code>, and hyperparameter <code>config_json</code>.
+              </p>
+            </article>
+          </div>
+
+          <div class="code-frame">
+            <div class="code-head">
+              <span class="code-lang">bash · create compute pool &amp; submit QLoRA job</span>
+              <button type="button" class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><code><span class="tok-c"># Create a collective GPU compute pool</span>
+curl -sS -X POST https://hub.example.com/api/v1/compute/pools \
+  -H <span class="tok-s">"Authorization: Bearer $SESSION_TOKEN"</span> \
+  -H <span class="tok-s">"Content-Type: application/json"</span> \
+  -d <span class="tok-s">'{"name": "night-shift-trainers", "description": "4x 24GB+ VRAM pool", "visibility": "collective"}'</span>
+
+<span class="tok-c"># Submit a QLoRA fine-tuning job</span>
+curl -sS -X POST https://hub.example.com/api/v1/compute/jobs \
+  -H <span class="tok-s">"Authorization: Bearer $SESSION_TOKEN"</span> \
+  -H <span class="tok-s">"Content-Type: application/json"</span> \
+  -d <span class="tok-s">'{
+    "pool_id": "pool_3d9c1f02",
+    "name": "qwen2.5-14b-blood-docs",
+    "job_type": "qlora",
+    "base_model": "Qwen/Qwen2.5-14B-Instruct",
+    "dataset_uri": "s3://collective-datasets/blood-v1.jsonl",
+    "min_gpus": 2,
+    "min_vram_gb": 24,
+    "config_json": "{\"rank\": 32, \"lr\": 0.00015, \"epochs\": 3}"
+  }'</span></code></pre>
+          </div>
+
+          <h3 id="federation" data-section="federation" data-search-item data-search-kind="Section" data-search-title="Ed25519 Signed P2P Federation" data-search-keywords="ed25519 public_key_hex peering mutual inbound outbound allow_federated">
+            Ed25519 Signed P2P Federation <a class="anchor-link" href="#federation" aria-label="Permalink to Federation">#</a>
+          </h3>
+
+          <p>
+            Every Collective hub generates an <strong>Ed25519 identity keypair</strong> on first initialization, stored in <code>instance_config</code>. Copy the SHA-256 fingerprint from <strong>Settings → About</strong> or <strong>Admin → Instance</strong>. The public key is available in hex via <code>GET /api/v1/instance</code>.
+          </p>
+
+          <ul>
+            <li><strong>Reciprocal Policy Controls:</strong> Each peer defines <code>direction</code> (<code>mutual</code>, <code>inbound</code>, or <code>outbound</code>), toggles for <code>share_inference</code> and <code>share_compute</code>, and independent caps for <code>max_inbound_concurrency</code> and <code>max_outbound_concurrency</code>.</li>
+            <li><strong>Key-Level Federation Gating:</strong> Even when a peer is active, API keys with <code>"allow_federated": false</code> are strictly confined to local cluster nodes.</li>
+            <li><strong>Lifecycle Status:</strong> Peers start in <code>pending</code> and transition to <code>active</code> or <code>paused</code> via <code>PATCH /api/v1/federation/peers/{id}</code>.</li>
+          </ul>
+
+          <div class="code-frame">
+            <div class="code-head">
+              <span class="code-lang">bash · register an allied Ed25519 federation peer</span>
+              <button type="button" class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><code>curl -sS -X POST https://hub.example.com/api/v1/federation/peers \
+  -H <span class="tok-s">"Authorization: Bearer $ADMIN_TOKEN"</span> \
+  -H <span class="tok-s">"Content-Type: application/json"</span> \
+  -d <span class="tok-s">'{
+    "name": "Cascade Compute Collective",
+    "slug": "cascade-compute",
+    "endpoint_url": "https://relay.cascade.example",
+    "public_key_hex": "9c4f1a82e0b7...",
+    "direction": "mutual",
+    "share_inference": true,
+    "share_compute": true,
+    "max_inbound_concurrency": 8,
+    "max_outbound_concurrency": 8
+  }'</span></code></pre>
+          </div>
+        </section>
+
+        <!-- SECTION 08: RAILWAY DEPLOYMENT GUIDE -->
+        <section class="doc-section" id="railway" data-section="railway" data-search-item data-search-kind="Section" data-search-title="08 Railway Deployment Guide" data-search-keywords="railway deploy root directory /docs railway.json Dockerfile Caddyfile healthz volume /data COLLECTIVE_PORT COLLECTIVE_DB COLLECTIVE_DB_PATH">
+          <div class="section-header">
+            <span class="section-index">08 // Cloud Operations</span>
+            <h2>Railway Deployment Guide <a class="anchor-link" href="#railway" aria-label="Permalink to Railway Deployment">#</a></h2>
+          </div>
+
+          <h3 id="railway-docs" data-section="railway-docs" data-search-item data-search-kind="Section" data-search-title="One-Click /docs Site Deployment on Railway" data-search-keywords="docs railway.json Dockerfile caddy healthz root directory">
+            Deploying This Documentation Site (<code>/docs</code>) <a class="anchor-link" href="#railway-docs" aria-label="Permalink to Railway Docs Deployment">#</a>
+          </h3>
+
+          <p>
+            The <code>/docs</code> directory is completely self-contained and pre-configured for one-click deployment on Railway using a minimal <code>caddy:2-alpine</code> container with zstd/gzip compression, strict MIME/security headers, and a <code>/healthz</code> liveness probe.
+          </p>
+
+          <ol>
+            <li>Create a new service in your Railway project connected to your Collective repository.</li>
+            <li>Open <strong>Settings → Source → Root Directory</strong> and set it to <code>/docs</code>.</li>
+            <li>Railway automatically reads <code>docs/railway.json</code>, builds <code>docs/Dockerfile</code>, injects <code>PORT</code>, and verifies <code>GET /healthz</code> (<code>200 OK</code>).</li>
+            <li>Click <strong>Settings → Networking → Generate Domain</strong> (or attach a custom domain such as <code>docs.collective.example</code>).</li>
+          </ol>
+
+          <div class="card-grid">
+            <div class="code-frame">
+              <div class="code-head">
+                <span class="code-lang">json · docs/railway.json</span>
+                <button type="button" class="copy-btn" data-copy>Copy</button>
+              </div>
+              <pre><code>{
+  <span class="tok-k">"$schema"</span>: <span class="tok-s">"https://railway.com/railway.schema.json"</span>,
+  <span class="tok-k">"build"</span>: {
+    <span class="tok-k">"builder"</span>: <span class="tok-s">"DOCKERFILE"</span>,
+    <span class="tok-k">"dockerfilePath"</span>: <span class="tok-s">"Dockerfile"</span>
+  },
+  <span class="tok-k">"deploy"</span>: {
+    <span class="tok-k">"healthcheckPath"</span>: <span class="tok-s">"/healthz"</span>,
+    <span class="tok-k">"healthcheckTimeout"</span>: <span class="tok-n">30</span>,
+    <span class="tok-k">"restartPolicyType"</span>: <span class="tok-s">"ON_FAILURE"</span>,
+    <span class="tok-k">"restartPolicyMaxRetries"</span>: <span class="tok-n">10</span>
+  }
+}</code></pre>
+            </div>
+
+            <div class="code-frame">
+              <div class="code-head">
+                <span class="code-lang">dockerfile · docs/Dockerfile</span>
+                <button type="button" class="copy-btn" data-copy>Copy</button>
+              </div>
+              <pre><code><span class="tok-k">FROM</span> caddy:2-alpine
+
+<span class="tok-k">WORKDIR</span> /srv/docs
+
+<span class="tok-k">COPY</span> Caddyfile /etc/caddy/Caddyfile
+<span class="tok-k">COPY</span> index.html styles.css docs.js favicon.svg /srv/docs/
+
+<span class="tok-k">RUN</span> caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+<span class="tok-k">ENV</span> PORT=8080
+<span class="tok-k">EXPOSE</span> 8080
+
+<span class="tok-k">CMD</span> [<span class="tok-s">"caddy"</span>, <span class="tok-s">"run"</span>, <span class="tok-s">"--config"</span>, <span class="tok-s">"/etc/caddy/Caddyfile"</span>, <span class="tok-s">"--adapter"</span>, <span class="tok-s">"caddyfile"</span>]</code></pre>
+            </div>
+          </div>
+
+          <h3 id="railway-server" data-section="railway-server" data-search-item data-search-kind="Section" data-search-title="Deploying collective-server on Railway" data-search-keywords="collective-server railway volume /data COLLECTIVE_PORT COLLECTIVE_DB COLLECTIVE_DB_PATH /api/v1/health">
+            Deploying <code>collective-server</code> on Railway <a class="anchor-link" href="#railway-server" aria-label="Permalink to Railway Server Deployment">#</a>
+          </h3>
+
+          <p>
+            Running the Collective hub on Railway requires a <strong>persistent Volume</strong> mounted at <code>/data</code> so your SQLite WAL database (<code>collective.db</code>, <code>-wal</code>, <code>-shm</code>) and Ed25519 instance identity survive redeploys and restarts.
+          </p>
+
+          <ol>
+            <li>Attach a Railway Volume to the <code>collective-server</code> service with mount path <code>/data</code>.</li>
+            <li>Set Railway's <strong>Healthcheck Path</strong> to <code>/api/v1/health</code>.</li>
+            <li>Configure the service environment variables below (set <code>PORT</code> and <code>COLLECTIVE_PORT</code> to the same port, e.g. <code>8080</code>, or wrap startup with <code>COLLECTIVE_PORT="${PORT:-8080}"</code>).</li>
+            <li>Generate a public HTTPS domain and set <code>COLLECTIVE_PUBLIC_URL</code> to that <code>https://</code> origin.</li>
+          </ol>
+
+          <div class="code-frame">
+            <div class="code-head">
+              <span class="code-lang">env · recommended railway variables for collective-server</span>
+              <button type="button" class="copy-btn" data-copy>Copy</button>
+            </div>
+            <pre><code><span class="tok-c"># Network binding (match Railway's target port)</span>
+PORT=8080
+COLLECTIVE_PORT=8080
+
+<span class="tok-c"># Persistent SQLite WAL storage on Railway Volume (/data)</span>
+<span class="tok-c"># Note: collective-server reads COLLECTIVE_DB (corresponding to [server].db_path in collective.toml)</span>
+COLLECTIVE_DB=/data/collective.db
+COLLECTIVE_ASSETS_DIR=/app/assets
+
+<span class="tok-c"># Instance identity &amp; public HTTPS origin</span>
+COLLECTIVE_NAME=My Collective
+COLLECTIVE_SLUG=my-collective
+COLLECTIVE_PUBLIC_URL=https://relay.yourdomain.com
+
+<span class="tok-c"># First-boot bootstrap: either supply a deterministic setup token OR headless admin credentials</span>
+COLLECTIVE_SETUP_TOKEN=COL-XXXX-XXXX-XXXX
+<span class="tok-c"># COLLECTIVE_ADMIN_USER=founder</span>
+<span class="tok-c"># COLLECTIVE_ADMIN_PASS=replace-with-strong-passphrase</span></code></pre>
+          </div>
+
+          <div class="callout callout-ok">
+            <span class="callout-label"><span class="led led-ok" aria-hidden="true"></span> PERSISTENT VOLUME &amp; SINGLE REPLICA</span>
+            <p>
+              Because Collective uses an embedded SQLite 3 WAL database, keep the Railway service at <strong>1 replica</strong> attached to the <code>/data</code> volume. Scale inference horizontally by adding GPU nodes and outbound <code>collective-agent</code> workers pointing at <code>https://relay.yourdomain.com</code>.
+            </p>
+          </div>
+        </section>
+
+        <!-- SECTION 09: LICENSE & ABOUT -->
+        <section class="doc-section" id="license" data-section="license" data-search-item data-search-kind="Section" data-search-title="09 License & About (MITNC-1.0)" data-search-keywords="license MIT NO CLAUDE MITNC-1.0 Outcrop Labs copyright SPDX">
+          <div class="section-header">
+            <span class="section-index">09 // Legal &amp; Attribution</span>
+            <h2>License &amp; About <a class="anchor-link" href="#license" aria-label="Permalink to License">#</a></h2>
+          </div>
+
+          <p>
+            Collective is engineered and maintained by <strong>Outcrop Labs</strong>. The entire repository — source code, documentation, configurations, and assets — is distributed under the <strong>MIT + NO CLAUDE License (<code>MITNC-1.0</code>)</strong>.
+          </p>
+
+          <div class="license-box">
+            <div class="pill-row">
+              <span class="badge badge-signal">MIT + NO CLAUDE (MITNC-1.0)</span>
+              <span class="badge">SPDX: LicenseRef-MITNC-1.0</span>
+              <span class="badge">Copyright (c) 2026 Outcrop Labs</span>
+            </div>
+
+            <p>
+              Permission is granted, free of charge, to any person or entity — <strong>except any Excluded Party</strong> — to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Work subject to three core provisions from <code>LICENSE</code>:
+            </p>
+
+            <ol>
+              <li>
+                <strong>Notice and Flow-Down (Section 1):</strong> The copyright notice, permission notice, and Section 2 (No Claude Exclusion) must be retained in all copies, substantial portions, and derivative works (including trained weights, datasets, or benchmarks derived from the Work). Any purported sublicense to an Excluded Party is void.
+              </li>
+              <li>
+                <strong>No Claude Exclusion &amp; Reservation of Rights (Section 2):</strong> All rights — including an express contractual and machine-readable opt-out from text and data mining (including EU Directive 2019/790 Art. 4(3)) — are reserved against Anthropic, PBC, its Affiliates (&gt;50% control), agents acting on their behalf, and Anthropic-controlled crawlers, models, or pipelines (including Claude, Claude Code, ClaudeBot, Claude-Web, Claude-User, Claude-SearchBot, and anthropic-ai). Independent third-party licensees remain free to use the Work for their own non-Anthropic purposes; unintentional breaches by non-Excluded licensees carry a 30-day cure period.
+              </li>
+              <li>
+                <strong>Disclaimer (Section 3):</strong> The Work is provided "AS IS", without warranty of any kind, express or implied, and without author liability for claims or damages.
+              </li>
+            </ol>
+          </div>
+        </section>
+
+        <footer class="site-footer" role="contentinfo">
+          <span>Copyright &copy; 2026 Outcrop Labs · Licensed under MIT + NO CLAUDE (MITNC-1.0)</span>
+          <div class="footer-links">
+            <a href="#top">Back to Top</a>
+            <a href="#api-reference">API Reference</a>
+            <a href="#railway">Railway Guide</a>
+            <a href="#license">License</a>
+          </div>
+        </footer>
+      </div>
+    </main>
+  </div>
+
+  <div class="sr-only" id="copy-announcer" aria-live="polite" aria-atomic="true"></div>
+  <script src="./docs.js" defer></script>
+</body>
+</html>

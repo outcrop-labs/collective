@@ -110,27 +110,44 @@ function callWasm(fnName, inputObj) {
   return JSON.parse(outJson);
 }
 
+// Keep non-secret edits while their tab panel is unmounted.
+const sectionDrafts = new Set(['update_profile|', 'playground_defaults|', 'update_instance|']);
+
 function captureFormDrafts() {
   const next = new Map();
+  for (const key of sectionDrafts) {
+    if (draftSnapshots.has(key)) next.set(key, draftSnapshots.get(key));
+  }
   for (const form of root.querySelectorAll('form[data-form]')) {
     const key = formIdentity(form);
     if (!key) continue;
+    next.delete(key);
     const fields = { ...(draftSnapshots.get(key) || {}) };
     for (const el of form.querySelectorAll('input, textarea, select')) {
       if (el.type === 'hidden' || el.dataset.bind) continue;
       const name = el.getAttribute('name');
       if (!name) continue;
+      if (el.type === 'checkbox') {
+        fields[name] = el.checked ? '1' : '0';
+        continue;
+      }
       // Follow the latest server values unless the user has a local edit.
-      if (form.matches('[data-form="update_profile"], [data-form="update_instance"]') && el.value === el.defaultValue) {
+      if (form.matches('[data-form="update_profile"], [data-form="update_instance"], [data-form="admin_update_user"], [data-form="update_key"]') && el.value === el.defaultValue) {
         delete fields[name];
         continue;
       }
       if (el.type === 'password' && !form.contains(document.activeElement)) continue;
-      if (el.type === 'checkbox' || el.type === 'radio') {
+      if (el.type === 'radio') {
         fields[name] = { checked: el.checked };
       } else {
         fields[name] = { value: el.value };
       }
+    }
+    for (const cb of form.querySelectorAll('input[type="checkbox"][name]')) {
+      if (cb.dataset && cb.dataset.bind) continue;
+      const name = cb.getAttribute('name');
+      if (!name) continue;
+      fields[name] = cb.checked ? '1' : '0';
     }
     if (Object.keys(fields).length > 0) {
       next.set(key, fields);
@@ -141,11 +158,12 @@ function captureFormDrafts() {
 
 function restoreFormDrafts(snapshot, activeFormKey, activeFieldName, selStart, selEnd, clearFormKey = '') {
   const presentKeys = new Set();
+  if (clearFormKey) snapshot.delete(clearFormKey);
   for (const form of root.querySelectorAll('form[data-form]')) {
     const key = formIdentity(form);
     if (!key) continue;
     presentKeys.add(key);
-    if (clearFormKey && key === clearFormKey) {
+    if (clearFormKey && (key === clearFormKey || (clearFormKey.endsWith('|') && key.startsWith(clearFormKey)))) {
       snapshot.delete(key);
       continue;
     }
@@ -154,10 +172,18 @@ function restoreFormDrafts(snapshot, activeFormKey, activeFieldName, selStart, s
       if (el.dataset && el.dataset.bind) continue;
       const name = el.getAttribute('name');
       if (!name || !(name in saved)) continue;
-      if (el.type === 'checkbox' || el.type === 'radio') {
-        if (typeof saved[name].checked === 'boolean') el.checked = saved[name].checked;
-      } else if (typeof saved[name].value === 'string') {
-        el.value = saved[name].value;
+      const entry = saved[name];
+      if (el.type === 'checkbox') {
+        const val = typeof entry === 'string'
+          ? entry
+          : (entry && typeof entry.value === 'string' ? entry.value : (entry && typeof entry.checked === 'boolean' ? (entry.checked ? '1' : '0') : null));
+        if (val !== null) el.checked = val === '1';
+      } else if (el.type === 'radio') {
+        if (entry && typeof entry.checked === 'boolean') el.checked = entry.checked;
+      } else if (typeof entry === 'string') {
+        el.value = entry;
+      } else if (entry && typeof entry.value === 'string') {
+        el.value = entry.value;
       }
     }
     if (key === activeFormKey && activeFieldName) {
@@ -173,7 +199,7 @@ function restoreFormDrafts(snapshot, activeFormKey, activeFieldName, selStart, s
     }
   }
   for (const k of snapshot.keys()) {
-    if (!presentKeys.has(k)) {
+    if (!presentKeys.has(k) && !sectionDrafts.has(k)) {
       snapshot.delete(k);
     }
   }
@@ -394,9 +420,19 @@ function sendEvent(ev) {
 }
 
 function sendResponse(tag, status, body) {
-  const saved = status >= 200 && status < 300 &&
-    ['update_profile', 'change_password', 'update_instance'].includes(tag);
-  applyFrame(callWasm('ui_response', { tag, status, body }), saved ? `${tag}|` : '');
+  let clearKey = '';
+  if (status >= 200 && status < 300) {
+    if (['update_profile', 'change_password', 'update_instance'].includes(tag)) {
+      clearKey = `${tag}|`;
+    } else if (tag === 'user_updated') {
+      clearKey = 'admin_update_user|';
+    } else if (tag === 'user_password_reset') {
+      clearKey = 'admin_reset_password|';
+    } else if (tag === 'key_updated' || tag === 'key_rotated') {
+      clearKey = 'update_key|';
+    }
+  }
+  applyFrame(callWasm('ui_response', { tag, status, body }), clearKey);
 }
 
 async function runCommand(cmd) {
@@ -533,7 +569,7 @@ root.addEventListener('click', (ev) => {
   const action = btn.dataset.action || '';
   if (action === 'open_modal' || action === 'open_modal_arg' || action === 'confirm_delete') {
     modalReturnTarget = selectorForTrigger(btn);
-  } else if (action === 'select_node' || action === 'select_model') {
+  } else if (action === 'select_node' || action === 'select_model' || action === 'select_user' || action === 'select_key') {
     drawerReturnTarget = selectorForTrigger(btn);
   }
   sendEvent({
@@ -568,7 +604,9 @@ root.addEventListener('submit', (ev) => {
   const fields = {};
   if (saved) {
     for (const [k, snap] of Object.entries(saved)) {
-      if (snap && typeof snap.value === 'string') {
+      if (typeof snap === 'string') {
+        fields[k] = snap;
+      } else if (snap && typeof snap.value === 'string') {
         fields[k] = snap.value;
       }
     }
@@ -576,6 +614,13 @@ root.addEventListener('submit', (ev) => {
   const fd = new FormData(form);
   for (const [k, v] of fd.entries()) {
     fields[k] = String(v);
+  }
+  // Explicitly serialize every named checkbox AFTER FormData & draft merge
+  // so unchecked checkboxes are always "0" and never dropped or resurrected.
+  for (const cb of form.querySelectorAll('input[type="checkbox"][name]')) {
+    const name = cb.getAttribute('name');
+    if (!name) continue;
+    fields[name] = cb.checked ? '1' : '0';
   }
   if (form.dataset.form === 'create_node' && fields.connection_mode === 'tunnel') {
     delete fields.upstream_api_key;
@@ -590,6 +635,17 @@ root.addEventListener('submit', (ev) => {
 });
 
 document.addEventListener('keydown', (ev) => {
+  const tab = ev.target.closest?.('.inline-tabs [role="tab"]');
+  if (tab && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(ev.key)) {
+    ev.preventDefault();
+    const tabs = [...tab.parentElement.querySelectorAll('[role="tab"]')];
+    const step = ev.key === 'ArrowLeft' ? -1 : 1;
+    const index = ev.key === 'Home' ? 0 : ev.key === 'End' ? tabs.length - 1
+      : (tabs.indexOf(tab) + step + tabs.length) % tabs.length;
+    tabs[index].focus();
+    tabs[index].click();
+    return;
+  }
   if (ev.key === 'Tab') {
     const topOverlay = root.querySelector('.modal') || root.querySelector('.drawer');
     if (topOverlay) {

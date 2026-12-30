@@ -1,0 +1,261 @@
+namespace collective.core
+
+pub const PERM_INFERENCE_USE: str = "inference:use"
+pub const PERM_MODELS_READ: str = "models:read"
+pub const PERM_KEYS_MANAGE: str = "keys:manage"
+pub const PERM_KEYS_MANAGE_ALL: str = "keys:manage_all"
+pub const PERM_NODES_MANAGE: str = "nodes:manage"
+pub const PERM_NODES_MANAGE_ALL: str = "nodes:manage_all"
+pub const PERM_INVITES_MANAGE: str = "invites:manage"
+pub const PERM_COMPUTE_MANAGE: str = "compute:manage"
+pub const PERM_FEDERATION_MANAGE: str = "federation:manage"
+pub const PERM_USERS_MANAGE: str = "users:manage"
+pub const PERM_USAGE_READ_ALL: str = "usage:read_all"
+pub const PERM_INSTANCE_MANAGE: str = "instance:manage"
+
+pub const KEY_SCOPE_CHAT: str = "chat"
+pub const KEY_SCOPE_COMPLETIONS: str = "completions"
+pub const KEY_SCOPE_EMBEDDINGS: str = "embeddings"
+pub const KEY_SCOPE_MODELS: str = "models"
+
+pub const SECONDS_PER_DAY: i64 = 86400
+pub const SECONDS_PER_MONTH: i64 = 2592000
+
+pub fn day_bucket(now_s: i64) -> i64 {
+    if now_s <= 0 { 0 } else { now_s / SECONDS_PER_DAY }
+}
+
+pub fn month_bucket(now_s: i64) -> i64 {
+    if now_s <= 0 { 0 } else { now_s / SECONDS_PER_MONTH }
+}
+
+pub fn all_user_permissions() -> Vec<str> {
+    [
+        PERM_INFERENCE_USE,
+        PERM_MODELS_READ,
+        PERM_KEYS_MANAGE,
+        PERM_KEYS_MANAGE_ALL,
+        PERM_NODES_MANAGE,
+        PERM_NODES_MANAGE_ALL,
+        PERM_INVITES_MANAGE,
+        PERM_COMPUTE_MANAGE,
+        PERM_FEDERATION_MANAGE,
+        PERM_USERS_MANAGE,
+        PERM_USAGE_READ_ALL,
+        PERM_INSTANCE_MANAGE,
+    ]
+}
+
+pub fn is_valid_user_permission(scope: str) -> bool {
+    scope == PERM_INFERENCE_USE
+        || scope == PERM_MODELS_READ
+        || scope == PERM_KEYS_MANAGE
+        || scope == PERM_KEYS_MANAGE_ALL
+        || scope == PERM_NODES_MANAGE
+        || scope == PERM_NODES_MANAGE_ALL
+        || scope == PERM_INVITES_MANAGE
+        || scope == PERM_COMPUTE_MANAGE
+        || scope == PERM_FEDERATION_MANAGE
+        || scope == PERM_USERS_MANAGE
+        || scope == PERM_USAGE_READ_ALL
+        || scope == PERM_INSTANCE_MANAGE
+}
+
+pub fn is_valid_role(role: str) -> bool {
+    role == "admin" || role == "member" || role == "guest"
+}
+
+pub fn filter_valid_user_permissions(perms: [str]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0u64..perms.len() {
+        let s = perms[i].trim()
+        if is_valid_user_permission(s) && !seen.contains(s) {
+            let _ = seen.insert(s.clone())
+            out.push(s)
+        }
+    }
+    out
+}
+
+pub fn effective_user_permissions(role: str, custom_permissions: bool, permissions: [str]) -> Vec<str> {
+    if custom_permissions {
+        return filter_valid_user_permissions(permissions)
+    }
+    if role == "admin" {
+        return all_user_permissions()
+    }
+    if role == "member" {
+        return [
+            PERM_INFERENCE_USE,
+            PERM_MODELS_READ,
+            PERM_KEYS_MANAGE,
+            PERM_NODES_MANAGE,
+            PERM_COMPUTE_MANAGE,
+        ]
+    }
+    if role == "guest" {
+        return [
+            PERM_INFERENCE_USE,
+            PERM_MODELS_READ,
+        ]
+    }
+    []
+}
+
+pub fn user_effective_permissions(user: User) -> Vec<str> {
+    if user.disabled {
+        return []
+    }
+    effective_user_permissions(user.role, user.custom_permissions, user.permissions.view_of())
+}
+
+pub fn user_has_perm(user: User, scope: str) -> bool {
+    if user.disabled {
+        return false
+    }
+    if !is_valid_user_permission(scope) {
+        return false
+    }
+    let eff = effective_user_permissions(user.role, user.custom_permissions, user.permissions.view_of())
+    for i in 0u64..eff.len() {
+        if eff[i] == scope {
+            return true
+        }
+    }
+    false
+}
+
+pub fn user_has_admin_access(user: User) -> bool {
+    user_has_perm(user, PERM_USERS_MANAGE)
+        || user_has_perm(user, PERM_INVITES_MANAGE)
+        || user_has_perm(user, PERM_KEYS_MANAGE_ALL)
+        || user_has_perm(user, PERM_NODES_MANAGE_ALL)
+        || user_has_perm(user, PERM_USAGE_READ_ALL)
+        || user_has_perm(user, PERM_INSTANCE_MANAGE)
+}
+
+pub fn all_key_scopes() -> Vec<str> {
+    [
+        KEY_SCOPE_CHAT,
+        KEY_SCOPE_COMPLETIONS,
+        KEY_SCOPE_EMBEDDINGS,
+        KEY_SCOPE_MODELS,
+    ]
+}
+
+pub fn is_valid_key_scope(scope: str) -> bool {
+    scope == KEY_SCOPE_CHAT
+        || scope == KEY_SCOPE_COMPLETIONS
+        || scope == KEY_SCOPE_EMBEDDINGS
+        || scope == KEY_SCOPE_MODELS
+}
+
+pub fn filter_valid_key_scopes(scopes: [str]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0u64..scopes.len() {
+        let s = scopes[i].trim()
+        if is_valid_key_scope(s) && !seen.contains(s) {
+            let _ = seen.insert(s.clone())
+            out.push(s)
+        }
+    }
+    out
+}
+
+pub fn key_has_scope(scopes: [str], scope: str) -> bool {
+    for i in 0u64..scopes.len() {
+        if scopes[i] == scope {
+            return true
+        }
+    }
+    false
+}
+
+/// Glob wildcard matcher supporting `*` anywhere in `pattern`.
+pub fn wildcard_match(pattern: str, value: str) -> bool {
+    let p: [u8] = pattern
+    let v: [u8] = value
+    let pi: u64 = 0
+    let vi: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_vi: u64 = 0
+
+    while vi < v.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star_pi = .Some(pi)
+            star_vi = vi
+            pi += 1
+        } else if pi < p.len() && p[pi] == v[vi] {
+            pi += 1
+            vi += 1
+        } else if star_pi is .Some(sp) {
+            star_vi += 1
+            vi = star_vi
+            pi = sp + 1
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1
+    }
+    pi == p.len()
+}
+
+pub fn key_allows_model(allowed_models: [str], blocked_models: [str], model_id: str) -> bool {
+    for i in 0u64..blocked_models.len() {
+        let pat = blocked_models[i].trim()
+        if !pat.is_empty() && wildcard_match(pat, model_id) {
+            return false
+        }
+    }
+    if allowed_models.len() == 0 {
+        return true
+    }
+    for i in 0u64..allowed_models.len() {
+        let pat = allowed_models[i].trim()
+        if !pat.is_empty() && wildcard_match(pat, model_id) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn key_allows_ip(allowed_ips: [str], client_ip: str) -> bool {
+    if allowed_ips.len() == 0 {
+        return true
+    }
+    let ip = client_ip.trim()
+    if ip.is_empty() {
+        return false
+    }
+    for i in 0u64..allowed_ips.len() {
+        let pat = allowed_ips[i].trim()
+        if !pat.is_empty() && wildcard_match(pat, ip) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn key_allows_node(allowed_nodes: [str], node_id: str, node_name: str) -> bool {
+    if allowed_nodes.len() == 0 {
+        return true
+    }
+    for i in 0u64..allowed_nodes.len() {
+        let pat = allowed_nodes[i].trim()
+        if !pat.is_empty() && (pat == node_id || pat == node_name) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_federated_node(node: Node) -> bool {
+    node.connection_mode == "federated"
+        || node.connection_mode == "peer"
+        || node.visibility == "federated"
+        || node.backend_type == "federated"
+}

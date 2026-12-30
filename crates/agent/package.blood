@@ -1,6 +1,6 @@
 Package {
     name: "collective.agent"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "collective.agent.main"
     deps: [
         Dep { name: "collective.core", caps: [.Clock, .Fs, .Stdio] }

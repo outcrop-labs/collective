@@ -10,7 +10,7 @@ pub struct InstanceInfo {
     pub public_url: str = ""
     pub ed25519_pub_hex: str = ""
     pub org: str = "Outcrop Labs"
-    pub version: str = "0.1.0"
+    pub version: str = "0.2.0"
     pub setup_required: bool = false
 }
 
@@ -23,6 +23,14 @@ pub struct User {
     pub invited_by: str = ""
     pub disabled: bool = false
     pub created_at: i64 = 0
+    pub custom_permissions: bool = false
+    pub permissions: Vec<str> = []
+    pub effective_permissions: Vec<str> = []
+    pub monthly_token_limit: i64 = 0
+    pub tokens_used_month: i64 = 0
+    pub active_sessions: i64 = 0
+    pub key_count: i64 = 0
+    pub node_count: i64 = 0
 }
 
 @derive(std.Json)
@@ -35,6 +43,7 @@ pub struct Invite {
     pub expires_at: i64 = 0
     pub revoked: bool = false
     pub created_at: i64 = 0
+    pub permissions: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -130,15 +139,25 @@ pub struct ApiKey {
     pub user_id: str = ""
     pub owner_username: str = ""
     pub name: str = ""
+    pub description: str = ""
     pub key_prefix: str = ""
+    pub scopes: Vec<str> = ["chat", "completions", "embeddings", "models"]
     pub allowed_models: Vec<str> = []
+    pub blocked_models: Vec<str> = []
+    pub allowed_nodes: Vec<str> = []
+    pub allow_streaming: bool = true
+    pub allow_federated: bool = true
+    pub max_tokens_per_request: i64 = 0
     pub routing_strategy: str = "balanced"
     pub fallback_models: Vec<str> = []
     pub rpm_limit: i64 = 60
     pub tpm_limit: i64 = 200000
+    pub daily_token_limit: i64 = 0
+    pub tokens_used_day: i64 = 0
     pub monthly_token_limit: i64 = 0
     pub tokens_used_month: i64 = 0
     pub max_concurrency: i64 = 4
+    pub allowed_ips: Vec<str> = []
     pub expires_at: i64 = 0
     pub revoked: bool = false
     pub last_used_at: i64 = 0
@@ -238,11 +257,168 @@ pub struct ClusterOverview {
 }
 
 @derive(std.Json)
+pub struct AuditEntry {
+    pub id: str = ""
+    pub actor_user_id: str = ""
+    pub actor_username: str = ""
+    pub action: str = ""
+    pub target_id: str = ""
+    pub detail_json: str = "{}"
+    pub created_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct AdminSummary {
+    pub total_users: i64 = 0
+    pub disabled_users: i64 = 0
+    pub active_sessions: i64 = 0
+    pub total_keys: i64 = 0
+    pub revoked_keys: i64 = 0
+    pub online_nodes: i64 = 0
+    pub offline_nodes: i64 = 0
+    pub disabled_nodes: i64 = 0
+    pub total_requests_24h: i64 = 0
+    pub error_requests_24h: i64 = 0
+    pub total_tokens_24h: i64 = 0
+    pub audit_logs: Vec<AuditEntry> = []
+}
+
+@derive(std.Json)
+pub struct RevokeSessionsResponse {
+    pub ok: bool = true
+    pub revoked: i64 = 0
+}
+
+@derive(std.Json)
 pub struct ChatMessage {
     pub role: str = "user"
     pub content: str = ""
     pub node_name: str = ""
     pub latency_ms: i64 = 0
+}
+
+// --- RBAC & Scope Helpers ---
+
+pub fn all_user_permissions() -> Vec<str> {
+    [
+        "inference:use",
+        "models:read",
+        "keys:manage",
+        "keys:manage_all",
+        "nodes:manage",
+        "nodes:manage_all",
+        "invites:manage",
+        "compute:manage",
+        "federation:manage",
+        "users:manage",
+        "usage:read_all",
+        "instance:manage",
+    ]
+}
+
+pub fn role_default_perms(role: str) -> Vec<str> {
+    if role == "admin" {
+        return all_user_permissions()
+    }
+    if role == "member" {
+        return [
+            "inference:use",
+            "models:read",
+            "keys:manage",
+            "nodes:manage",
+            "compute:manage",
+        ]
+    }
+    if role == "guest" {
+        return [
+            "inference:use",
+            "models:read",
+        ]
+    }
+    []
+}
+
+pub fn str_vec_contains(xs: [str], target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn user_effective_perms(u: User) -> Vec<str> {
+    if u.disabled {
+        return []
+    }
+    if !u.effective_permissions.is_empty() {
+        return u.effective_permissions.clone()
+    }
+    if u.custom_permissions {
+        return u.permissions.clone()
+    }
+    role_default_perms(u.role)
+}
+
+pub fn user_has_perm(u: User, scope: str) -> bool {
+    if u.disabled {
+        return false
+    }
+    let eff = user_effective_perms(u)
+    str_vec_contains(eff.view_of(), scope)
+}
+
+pub fn me_has_perm(s: UiState, scope: str) -> bool {
+    match s.me {
+        .Some(u) => user_has_perm(u, scope),
+        .None => false,
+    }
+}
+
+pub fn user_has_admin_access(u: User) -> bool {
+    if u.disabled {
+        return false
+    }
+    (u.role == "admin" && !u.custom_permissions)
+        || user_has_perm(u, "users:manage")
+        || user_has_perm(u, "invites:manage")
+        || user_has_perm(u, "keys:manage_all")
+        || user_has_perm(u, "nodes:manage_all")
+        || user_has_perm(u, "usage:read_all")
+        || user_has_perm(u, "instance:manage")
+}
+
+pub fn me_has_admin_access(s: UiState) -> bool {
+    match s.me {
+        .Some(u) => user_has_admin_access(u),
+        .None => false,
+    }
+}
+
+pub fn user_can_manage_key(s: UiState, k: ApiKey) -> bool {
+    if me_has_perm(s, "keys:manage_all") {
+        return true
+    }
+    if !me_has_perm(s, "keys:manage") {
+        return false
+    }
+    match s.me {
+        .Some(u) => k.user_id == u.id,
+        .None => false,
+    }
+}
+
+pub fn user_can_manage_node(s: UiState, n: Node) -> bool {
+    if me_has_perm(s, "nodes:manage_all") {
+        return true
+    }
+    if !me_has_perm(s, "nodes:manage") {
+        return false
+    }
+    match s.me {
+        .Some(u) => n.owner_user_id == u.id,
+        .None => false,
+    }
 }
 
 // --- Browser <-> WASM Bridge Envelopes ---
@@ -285,7 +461,8 @@ pub struct UiState {
     pub origin: str
     pub token: str
     pub tab: str
-    pub nodes_subtab: str
+    pub settings_subtab: str
+    pub admin_subtab: str
     pub auth_mode: str
     pub advanced_mode: bool
     pub busy: bool
@@ -293,7 +470,7 @@ pub struct UiState {
     pub toast_kind: str
     pub toast_seq: i64
 
-    /// Active modal dialog: "" | "add_node" | "create_key" | "create_invite" | "add_model" | "create_job" | "create_pool" | "create_peer" | "confirm_delete"
+    /// Active modal dialog: "" | "add_node" | "create_key" | "create_invite" | "add_model" | "create_job" | "create_pool" | "create_peer" | "admin_create_user" | "confirm_delete"
     pub modal: str
     pub modal_arg: str
     pub show_form_advanced: bool
@@ -301,11 +478,14 @@ pub struct UiState {
     /// Active right slide-over drawer selection
     pub selected_node_id: str
     pub selected_model_id: str
+    pub selected_user_id: str
+    pub selected_key_id: str
 
     pub instance: InstanceInfo
     pub me: Option<User>
     pub active_sessions: Option<i64>
     pub overview: ClusterOverview
+    pub admin_summary: AdminSummary
     pub catalog: Vec<CatalogModel>
     pub nodes: Vec<Node>
     pub keys: Vec<ApiKey>
@@ -317,10 +497,18 @@ pub struct UiState {
     pub peers: Vec<FederationPeer>
 
     pub model_filter: str
+    pub admin_audit_filter: str
+    pub admin_user_filter: str
+    pub admin_user_role_filter: str
+    pub admin_user_status_filter: str
+    pub admin_key_filter: str
+    pub admin_key_status_filter: str
     pub new_node_mode: str
     pub revealed_secret_key: str
+    pub revealed_secret_key_label: str
     pub revealed_agent_token: str
     pub revealed_agent_node_name: str
+    pub revealed_invite_code: str
 
     pub pg_model: str
     pub pg_defaults: PlaygroundDefaults
@@ -339,7 +527,8 @@ pub fn UiState.new() -> UiState {
         origin: "http://localhost:8787",
         token: "",
         tab: "overview",
-        nodes_subtab: "nodes",
+        settings_subtab: "account",
+        admin_subtab: "overview",
         auth_mode: "login",
         advanced_mode: false,
         busy: false,
@@ -351,10 +540,13 @@ pub fn UiState.new() -> UiState {
         show_form_advanced: false,
         selected_node_id: "",
         selected_model_id: "",
+        selected_user_id: "",
+        selected_key_id: "",
         instance: InstanceInfo {},
         me: .None,
         active_sessions: .None,
         overview: ClusterOverview {},
+        admin_summary: AdminSummary {},
         catalog: [],
         nodes: [],
         keys: [],
@@ -365,10 +557,18 @@ pub fn UiState.new() -> UiState {
         jobs: [],
         peers: [],
         model_filter: "",
+        admin_audit_filter: "",
+        admin_user_filter: "",
+        admin_user_role_filter: "",
+        admin_user_status_filter: "",
+        admin_key_filter: "",
+        admin_key_status_filter: "",
         new_node_mode: "tunnel",
         revealed_secret_key: "",
+        revealed_secret_key_label: "",
         revealed_agent_token: "",
         revealed_agent_node_name: "",
+        revealed_invite_code: "",
         pg_model: "",
         pg_defaults: PlaygroundDefaults {},
         pg_system: "",

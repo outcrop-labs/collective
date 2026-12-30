@@ -30,6 +30,15 @@ test "json helpers rewrite model and extract usage" {
     let ollama_models = parse_discovered_models(r#"{"models":[{"name":"deepseek-r1:32b"}]}"#)
     assert ollama_models.len() == 1
     assert ollama_models[0] == "deepseek-r1:32b"
+
+    let p_mt = parse_openai_request(r#"{"model":"qwen-32b","max_tokens":512,"max_completion_tokens":null}"#)?
+    assert p_mt.max_tokens == 512
+    assert p_mt.max_completion_tokens == 0
+    assert effective_requested_max_tokens(p_mt) == 512
+
+    let p_mct = parse_openai_request(r#"{"model":"qwen-32b","max_tokens":100,"max_completion_tokens":1024}"#)?
+    assert p_mct.max_completion_tokens == 1024
+    assert effective_requested_max_tokens(p_mct) == 1024
 }
 
 test "end-to-end exchange: setup, invite, node, api key, openai chat with failover and tunnel" {
@@ -257,5 +266,384 @@ test "account settings, session revocation and admin instance updates" {
         assert srv.call(http.TestReq.get(me).bearer(admin.token)).status == 200
         assert srv.post_json(login, credentials).status == 401
         assert srv.post_json(login, collective.core.LoginRequest { username: "alex", password: "new-pass" }).status == 200
+    }
+}
+
+test "RBAC, invite preset permissions, admin user management, last-admin safety, and admin summary" {
+    provide {
+        std.sys.Host,
+        http.Client.Stub(.empty()),
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        CollectiveExchange(ServerLaunchConfig { db_path: ":memory:" }),
+    } {
+        let srv = http.TestServer.new()?
+
+        // 1. Setup founder admin (hydrated with all 12 effective_permissions and 1 active session)
+        let r_setup = srv.post_json("/api/v1/auth/setup", collective.core.SetupRequest {
+            username: "founder",
+            display_name: "Founder",
+            password: "founder-password-1",
+        })
+        assert r_setup.status == 201
+        let founder = r_setup.json<collective.core.AuthResponse>()?
+        assert founder.user.effective_permissions.len() == 12
+        assert founder.user.active_sessions == 1
+
+        // 2. Mint invite with preset custom permissions (including an invalid scope to verify filtering)
+        let r_inv = srv.call(http.TestReq.post("/api/v1/invites").bearer(founder.token).json(collective.core.CreateInviteRequest {
+            role: "guest",
+            max_uses: 2,
+            permissions: ["models:read", "usage:read_all", "bogus:invalid"],
+        }))
+        assert r_inv.status == 201
+        let inv = r_inv.json<collective.core.Invite>()?
+        assert inv.permissions.len() == 2
+
+        let r_reg = srv.post_json("/api/v1/auth/register", collective.core.RegisterRequest {
+            invite_code: inv.code,
+            username: "auditor",
+            display_name: "Auditor",
+            password: "auditor-password-1",
+        })
+        assert r_reg.status == 201
+        let auditor = r_reg.json<collective.core.AuthResponse>()?
+        assert auditor.user.custom_permissions
+        assert auditor.user.permissions.len() == 2
+        assert auditor.user.effective_permissions.len() == 2
+        assert auditor.user.active_sessions == 1
+
+        // Auditor has usage:read_all and models:read -> can list users, read admin summary, and list /v1/models
+        assert srv.call(http.TestReq.get("/api/v1/users").bearer(auditor.token)).status == 200
+        assert srv.call(http.TestReq.get("/api/v1/admin/summary").bearer(auditor.token)).status == 200
+        assert srv.call(http.TestReq.get("/v1/models").bearer(auditor.token)).status == 200
+
+        // Auditor lacks users:manage, keys:manage, nodes:manage, invites:manage, compute:manage, federation:manage, instance:manage, inference:use
+        assert srv.call(http.TestReq.post("/api/v1/users").bearer(auditor.token).body_json(r#"{"username":"x","password":"longpassword"}"#)).status == 403
+        assert srv.call(http.TestReq.post("/api/v1/keys").bearer(auditor.token).body_json(r#"{"name":"nope"}"#)).status == 403
+        assert srv.call(http.TestReq.post("/api/v1/nodes").bearer(auditor.token).body_json(r#"{"name":"nope"}"#)).status == 403
+        assert srv.call(http.TestReq.get("/api/v1/invites").bearer(auditor.token)).status == 403
+        assert srv.call(http.TestReq.post("/api/v1/invites").bearer(auditor.token).body_json(r#"{}"#)).status == 403
+        assert srv.call(http.TestReq.post("/api/v1/compute/pools").bearer(auditor.token).body_json(r#"{"name":"p"}"#)).status == 403
+        assert srv.call(http.TestReq.post("/api/v1/federation/peers").bearer(auditor.token).body_json(r#"{"name":"p","slug":"p","endpoint_url":"http://p"}"#)).status == 403
+        assert srv.call(http.TestReq.patch("/api/v1/instance").bearer(auditor.token).body_json(r#"{"name":"x"}"#)).status == 403
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(auditor.token).body_json(r#"{"model":"qwen-32b","messages":[]}"#)).status == 403
+
+        // 3. Last-admin lockout protection
+        assert srv.call(http.TestReq.patch("/api/v1/users/${founder.user.id}").bearer(founder.token).body_json(r#"{"disabled":true}"#)).status == 400
+        assert srv.call(http.TestReq.patch("/api/v1/users/${founder.user.id}").bearer(founder.token).body_json(r#"{"role":"member"}"#)).status == 400
+        assert srv.call(http.TestReq.patch("/api/v1/users/${founder.user.id}").bearer(founder.token).body_json(r#"{"custom_permissions":true,"permissions":["models:read"]}"#)).status == 400
+        assert srv.call(http.TestReq.delete("/api/v1/users/${founder.user.id}").bearer(founder.token)).status == 400
+
+        // 4. Direct user creation validation + member/admin creation
+        assert srv.call(http.TestReq.post("/api/v1/users").bearer(founder.token).body_json(r#"{"username":"shortpw","password":"1234567"}"#)).status == 400
+        assert srv.call(http.TestReq.post("/api/v1/users").bearer(founder.token).body_json(r#"{"username":"badrole","password":"validpass1","role":"superstar"}"#)).status == 400
+
+        let r_alice = srv.call(http.TestReq.post("/api/v1/users").bearer(founder.token).json(collective.core.AdminCreateUserRequest {
+            username: "alice",
+            password: "alice-password-1",
+            display_name: "Alice",
+            role: "member",
+            monthly_token_limit: 500,
+        }))
+        assert r_alice.status == 201
+        let alice_u = r_alice.json<collective.core.User>()?
+        assert alice_u.role == "member"
+        assert alice_u.effective_permissions.len() == 5
+        assert alice_u.monthly_token_limit == 500
+
+        let r_bob = srv.call(http.TestReq.post("/api/v1/users").bearer(founder.token).json(collective.core.AdminCreateUserRequest {
+            username: "bob",
+            password: "bob-password-1",
+            role: "admin",
+        }))
+        assert r_bob.status == 201
+        let bob_u = r_bob.json<collective.core.User>()?
+        assert bob_u.effective_permissions.len() == 12
+
+        // Demoting bob succeeds while founder remains active admin, then founder is still protected
+        assert srv.call(http.TestReq.patch("/api/v1/users/${bob_u.id}").bearer(founder.token).body_json(r#"{"role":"member"}"#)).status == 200
+        assert srv.call(http.TestReq.patch("/api/v1/users/${founder.user.id}").bearer(founder.token).body_json(r#"{"role":"member"}"#)).status == 400
+
+        // 5. Alice sessions, force revoke-sessions, reset-password, and disable
+        let a_login1 = srv.post_json("/api/v1/auth/login", collective.core.LoginRequest { username: "alice", password: "alice-password-1" }).json<collective.core.AuthResponse>()?
+        let a_login2 = srv.post_json("/api/v1/auth/login", collective.core.LoginRequest { username: "alice", password: "alice-password-1" }).json<collective.core.AuthResponse>()?
+        assert a_login2.user.active_sessions == 2
+
+        // Member cannot access /api/v1/admin/summary or /api/v1/users
+        assert srv.call(http.TestReq.get("/api/v1/admin/summary").bearer(a_login1.token)).status == 403
+        assert srv.call(http.TestReq.get("/api/v1/users").bearer(a_login1.token)).status == 403
+
+        assert srv.call(http.TestReq.get("/api/v1/invites").bearer(a_login1.token)).status == 403
+        assert srv.call(http.TestReq.post("/api/v1/invites").bearer(a_login1.token).body_json(r#"{}"#)).status == 403
+
+        // Member creates key & node; bob (another member) cannot edit/delete alice's key or node
+        let a_key_res = srv.call(http.TestReq.post("/api/v1/keys").bearer(a_login1.token).json(collective.core.CreateApiKeyRequest { name: "alice-key" }))
+        assert a_key_res.status == 201
+        let a_key = a_key_res.json<collective.core.ApiKeyCreated>()?
+
+        let a_node_res = srv.call(http.TestReq.post("/api/v1/nodes").bearer(a_login1.token).json(collective.core.CreateNodeRequest {
+            name: "alice-node",
+            endpoint_url: "http://alice.local:8000",
+        }))
+        assert a_node_res.status == 201
+        let a_node = a_node_res.json<collective.core.NodeCreated>()?
+
+        let bob_login = srv.post_json("/api/v1/auth/login", collective.core.LoginRequest { username: "bob", password: "bob-password-1" }).json<collective.core.AuthResponse>()?
+        assert srv.call(http.TestReq.patch("/api/v1/keys/${a_key.api_key.id}").bearer(bob_login.token).body_json(r#"{"name":"stolen"}"#)).status == 403
+        assert srv.call(http.TestReq.delete("/api/v1/keys/${a_key.api_key.id}").bearer(bob_login.token)).status == 403
+        assert srv.call(http.TestReq.post("/api/v1/keys/${a_key.api_key.id}/rotate").bearer(bob_login.token)).status == 403
+        assert srv.call(http.TestReq.patch("/api/v1/nodes/${a_node.node.id}").bearer(bob_login.token).body_json(r#"{"name":"stolen"}"#)).status == 403
+        assert srv.call(http.TestReq.delete("/api/v1/nodes/${a_node.node.id}").bearer(bob_login.token)).status == 403
+
+        // Delegated inviters can manage codes without access to the user directory.
+        assert srv.call(http.TestReq.patch("/api/v1/users/${bob_u.id}").bearer(founder.token).body_json(r#"{"custom_permissions":true,"permissions":["invites:manage"]}"#)).status == 200
+        assert srv.call(http.TestReq.get("/api/v1/admin/summary").bearer(bob_login.token)).status == 200
+        assert srv.call(http.TestReq.get("/api/v1/users").bearer(bob_login.token)).status == 403
+        assert srv.call(http.TestReq.get("/api/v1/invites").bearer(bob_login.token)).status == 200
+        let delegated = srv.call(http.TestReq.post("/api/v1/invites").bearer(bob_login.token).body_json(r#"{}"#))
+        assert delegated.status == 201
+        let delegated_code = delegated.json<collective.core.Invite>()?.code
+        assert srv.call(http.TestReq.delete("/api/v1/invites/$delegated_code").bearer(bob_login.token)).status == 200
+        assert srv.call(http.TestReq.patch("/api/v1/users/${bob_u.id}").bearer(founder.token).body_json(r#"{"custom_permissions":false}"#)).status == 200
+
+        // Member list keys only sees own keys; admin sees all keys with owner_username
+        let bob_keys = srv.call(http.TestReq.get("/api/v1/keys").bearer(bob_login.token)).json<Vec<collective.core.ApiKey>>()?
+        assert bob_keys.len() == 0
+        let admin_keys = srv.call(http.TestReq.get("/api/v1/keys").bearer(founder.token)).json<Vec<collective.core.ApiKey>>()?
+        assert admin_keys.len() == 1
+        assert admin_keys[0].owner_username == "alice"
+
+        // Force revoke-sessions on alice
+        let r_rev = srv.call(http.TestReq.post("/api/v1/users/${alice_u.id}/revoke-sessions").bearer(founder.token))
+        assert r_rev.status == 200
+        let rev_body = r_rev.json<collective.core.RevokeSessionsResponse>()?
+        assert rev_body.ok
+        assert rev_body.revoked == 2
+        assert srv.call(http.TestReq.get("/api/v1/auth/me").bearer(a_login1.token)).status == 401
+        assert srv.call(http.TestReq.get("/api/v1/auth/me").bearer(a_login2.token)).status == 401
+
+        // Reset password (min 8 chars, revokes sessions)
+        let a_login3 = srv.post_json("/api/v1/auth/login", collective.core.LoginRequest { username: "alice", password: "alice-password-1" }).json<collective.core.AuthResponse>()?
+        assert srv.call(http.TestReq.post("/api/v1/users/${alice_u.id}/reset-password").bearer(founder.token).body_json(r#"{"new_password":"short"}"#)).status == 400
+        assert srv.call(http.TestReq.post("/api/v1/users/${alice_u.id}/reset-password").bearer(founder.token).body_json(r#"{"new_password":"alice-reset-999"}"#)).status == 200
+        assert srv.call(http.TestReq.get("/api/v1/auth/me").bearer(a_login3.token)).status == 401
+        assert srv.post_json("/api/v1/auth/login", collective.core.LoginRequest { username: "alice", password: "alice-password-1" }).status == 401
+        let a_login4 = srv.post_json("/api/v1/auth/login", collective.core.LoginRequest { username: "alice", password: "alice-reset-999" }).json<collective.core.AuthResponse>()?
+        assert a_login4.user.key_count == 1
+        assert a_login4.user.node_count == 1
+
+        // Disabling alice immediately revokes sessions and clears effective_permissions
+        let r_dis = srv.call(http.TestReq.patch("/api/v1/users/${alice_u.id}").bearer(founder.token).body_json(r#"{"disabled":true}"#))
+        assert r_dis.status == 200
+        let alice_dis = r_dis.json<collective.core.User>()?
+        assert alice_dis.disabled
+        assert alice_dis.effective_permissions.len() == 0
+        assert alice_dis.active_sessions == 0
+        assert srv.call(http.TestReq.get("/api/v1/auth/me").bearer(a_login4.token)).status == 401
+
+        // Delete alice (removes user, sessions, keys)
+        assert srv.call(http.TestReq.delete("/api/v1/users/${alice_u.id}").bearer(founder.token)).status == 200
+        let remaining_keys = srv.call(http.TestReq.get("/api/v1/keys").bearer(founder.token)).json<Vec<collective.core.ApiKey>>()?
+        assert remaining_keys.len() == 0
+
+        // Admin summary reflects counts and audit trail
+        let r_sum = srv.call(http.TestReq.get("/api/v1/admin/summary").bearer(founder.token))
+        assert r_sum.status == 200
+        let summary = r_sum.json<collective.core.AdminSummary>()?
+        assert summary.total_users == 3
+        assert summary.disabled_users == 0
+        assert summary.online_nodes == 1
+        assert summary.audit_logs.len() >= 6
+        assert summary.audit_logs[0].action == "user.delete"
+        assert summary.audit_logs[0].actor_username == "founder"
+    }
+}
+
+test "fine-grained API key permissions, scopes, filters, quotas, reset_usage, and key rotation" {
+    provide {
+        std.sys.Host,
+        http.Client.Stub(.empty()),
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        CollectiveExchange(ServerLaunchConfig { db_path: ":memory:" }),
+    } {
+        let srv = http.TestServer.new()?
+
+        // 1. Setup admin and a member with monthly_token_limit = 25
+        let admin = srv.post_json("/api/v1/auth/setup", collective.core.SetupRequest {
+            username: "admin",
+            password: "admin-password-1",
+        }).json<collective.core.AuthResponse>()?
+
+        let dev_u = srv.call(http.TestReq.post("/api/v1/users").bearer(admin.token).json(collective.core.AdminCreateUserRequest {
+            username: "dev",
+            password: "dev-password-1",
+            role: "member",
+            monthly_token_limit: 25,
+        })).json<collective.core.User>()?
+        let dev = srv.post_json("/api/v1/auth/login", collective.core.LoginRequest {
+            username: "dev",
+            password: "dev-password-1",
+        }).json<collective.core.AuthResponse>()?
+
+        // 2. Register local nodes and a federated node
+        let n_a = srv.call(http.TestReq.post("/api/v1/nodes").bearer(admin.token).json(collective.core.CreateNodeRequest {
+            name: "spark-a",
+            connection_mode: "direct",
+            endpoint_url: "http://sparka.local:8000/a",
+            priority: 100,
+        })).json<collective.core.NodeCreated>()?
+        let n_b = srv.call(http.TestReq.post("/api/v1/nodes").bearer(admin.token).json(collective.core.CreateNodeRequest {
+            name: "spark-b",
+            connection_mode: "direct",
+            endpoint_url: "http://sparkb.local:8000/b",
+            priority: 100,
+        })).json<collective.core.NodeCreated>()?
+        let n_fed = srv.call(http.TestReq.post("/api/v1/nodes").bearer(admin.token).json(collective.core.CreateNodeRequest {
+            name: "peer-fed",
+            connection_mode: "federated",
+            endpoint_url: "http://fed.local:8000/f",
+            visibility: "federated",
+            priority: 200,
+        })).json<collective.core.NodeCreated>()?
+
+        let _ = srv.call(http.TestReq.post("/api/v1/nodes/${n_a.node.id}/models").bearer(admin.token).json(collective.core.UpsertModelRequest {
+            upstream_model_id: "qwen-32b",
+            public_model_id: "qwen-32b",
+        }))
+        let _ = srv.call(http.TestReq.post("/api/v1/nodes/${n_a.node.id}/models").bearer(admin.token).json(collective.core.UpsertModelRequest {
+            upstream_model_id: "nomic-embed",
+            public_model_id: "nomic-embed",
+        }))
+        let _ = srv.call(http.TestReq.post("/api/v1/nodes/${n_b.node.id}/models").bearer(admin.token).json(collective.core.UpsertModelRequest {
+            upstream_model_id: "llama-70b",
+            public_model_id: "llama-70b",
+        }))
+        let _ = srv.call(http.TestReq.post("/api/v1/nodes/${n_fed.node.id}/models").bearer(admin.token).json(collective.core.UpsertModelRequest {
+            upstream_model_id: "qwen-32b",
+            public_model_id: "qwen-32b",
+        }))
+        let _ = srv.call(http.TestReq.post("/api/v1/nodes/${n_fed.node.id}/models").bearer(admin.token).json(collective.core.UpsertModelRequest {
+            upstream_model_id: "fed-only-70b",
+            public_model_id: "fed-only-70b",
+        }))
+
+        let ok_chat = r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#
+        let ok_embed = r#"{"object":"list","data":[{"embedding":[0.1]}],"usage":{"prompt_tokens":5,"total_tokens":5}}"#
+        http.ClientStubCtrl.on_post("/a/v1/chat/completions", 200, ok_chat)
+        http.ClientStubCtrl.on_post("/a/v1/completions", 200, ok_chat)
+        http.ClientStubCtrl.on_post("/a/v1/embeddings", 200, ok_embed)
+        http.ClientStubCtrl.on_post("/b/v1/chat/completions", 200, ok_chat)
+        http.ClientStubCtrl.on_post("/f/v1/chat/completions", 200, ok_chat)
+
+        // 3. Scope enforcement: embeddings + models only key
+        let k_emb = srv.call(http.TestReq.post("/api/v1/keys").bearer(admin.token).json(collective.core.CreateApiKeyRequest {
+            name: "embed-only",
+            scopes: ["models", "embeddings"],
+        })).json<collective.core.ApiKeyCreated>()?
+        assert srv.call(http.TestReq.get("/v1/models").bearer(k_emb.secret_key)).status == 200
+        assert srv.call(http.TestReq.post("/v1/embeddings").bearer(k_emb.secret_key).body_json(r#"{"model":"nomic-embed","input":"hi"}"#)).status == 200
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_emb.secret_key).body_json(r#"{"model":"qwen-32b","messages":[]}"#)).status == 403
+        assert srv.call(http.TestReq.post("/v1/completions").bearer(k_emb.secret_key).body_json(r#"{"model":"qwen-32b","prompt":"hi"}"#)).status == 403
+
+        // 4. Restricted key: blocked_models overrides allowed_models, allowed_nodes, allow_federated=false,
+        //    allow_streaming=false, max_tokens_per_request=128, allowed_ips, daily_token_limit=15
+        let k_pol = srv.call(http.TestReq.post("/api/v1/keys").bearer(admin.token).json(collective.core.CreateApiKeyRequest {
+            name: "policy-key",
+            description: "Strict production key",
+            scopes: ["chat", "models"],
+            allowed_models: ["*"],
+            blocked_models: ["llama-*"],
+            allowed_nodes: ["spark-a"],
+            allow_streaming: false,
+            allow_federated: false,
+            max_tokens_per_request: 128,
+            daily_token_limit: 15,
+            allowed_ips: ["10.0.1.*", "203.0.113.9"],
+            routing_strategy: "priority",
+        })).json<collective.core.ApiKeyCreated>()?
+        assert k_pol.api_key.description == "Strict production key"
+
+        // IP check on /v1/models and /v1/chat/completions
+        assert srv.call(http.TestReq.get("/v1/models").bearer(k_pol.secret_key)).status == 403
+        assert srv.call(http.TestReq.get("/v1/models").bearer(k_pol.secret_key).header("X-Forwarded-For", "198.51.100.1, 10.0.1.5")).status == 403
+        let r_pol_mods = srv.call(http.TestReq.get("/v1/models").bearer(k_pol.secret_key).header("X-Real-IP", "203.0.113.9"))
+        assert r_pol_mods.status == 200
+        let pol_mods = r_pol_mods.json<collective.core.OpenAiModelList>()?
+        // Only spark-a models (qwen-32b, nomic-embed); llama-70b & fed-only-70b filtered out!
+        assert pol_mods.data.len() == 2
+
+        // blocked_models denies llama-70b even though allowed_models has "*"
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_pol.secret_key).header("X-Forwarded-For", "10.0.1.42").body_json(r#"{"model":"llama-70b","messages":[]}"#)).status == 403
+
+        // allow_streaming=false denies stream=true
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_pol.secret_key).header("X-Forwarded-For", "10.0.1.42").body_json(r#"{"model":"qwen-32b","stream":true,"messages":[]}"#)).status == 403
+
+        // max_tokens_per_request denies both max_tokens and max_completion_tokens > 128
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_pol.secret_key).header("X-Forwarded-For", "10.0.1.42").body_json(r#"{"model":"qwen-32b","max_tokens":200,"messages":[]}"#)).status == 403
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_pol.secret_key).header("X-Forwarded-For", "10.0.1.42").body_json(r#"{"model":"qwen-32b","max_completion_tokens":200,"messages":[]}"#)).status == 403
+
+        // Valid request routes to spark-a (NOT higher-priority peer-fed) and records 15 tokens
+        let r_ok1 = srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_pol.secret_key).header("X-Forwarded-For", "10.0.1.42, 198.51.100.1").body_json(r#"{"model":"qwen-32b","max_tokens":128,"messages":[]}"#))
+        assert r_ok1.status == 200
+        assert (r_ok1.header("X-Collective-Node") ?? "") == "spark-a"
+
+        // Daily token quota (15) now exhausted -> 429
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_pol.secret_key).header("X-Real-IP", "203.0.113.9").body_json(r#"{"model":"qwen-32b","messages":[]}"#)).status == 429
+
+        // PATCH /api/v1/keys/{id} with reset_usage=true zeroes usage and unblocks
+        let r_reset = srv.call(http.TestReq.patch("/api/v1/keys/${k_pol.api_key.id}").bearer(admin.token).body_json(r#"{"reset_usage":true,"daily_token_limit":100}"#))
+        assert r_reset.status == 200
+        let k_after_reset = r_reset.json<collective.core.ApiKey>()?
+        assert k_after_reset.tokens_used_day == 0
+        assert k_after_reset.tokens_used_month == 0
+        assert k_after_reset.daily_token_limit == 100
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_pol.secret_key).header("X-Real-IP", "203.0.113.9").body_json(r#"{"model":"qwen-32b","messages":[]}"#)).status == 200
+
+        // 5. Key rotation: revoke key, rotate it -> old secret 401, new secret 200 and revoked=false
+        assert srv.call(http.TestReq.patch("/api/v1/keys/${k_pol.api_key.id}").bearer(admin.token).body_json(r#"{"revoked":true}"#)).status == 200
+        assert srv.call(http.TestReq.get("/v1/models").bearer(k_pol.secret_key).header("X-Real-IP", "203.0.113.9")).status == 401
+
+        let r_rot = srv.call(http.TestReq.post("/api/v1/keys/${k_pol.api_key.id}/rotate").bearer(admin.token))
+        assert r_rot.status == 200
+        let rotated = r_rot.json<collective.core.ApiKeyCreated>()?
+        assert !rotated.api_key.revoked
+        assert rotated.secret_key.starts_with("sk-col-")
+        assert rotated.secret_key != k_pol.secret_key
+        assert srv.call(http.TestReq.get("/v1/models").bearer(k_pol.secret_key).header("X-Real-IP", "203.0.113.9")).status == 401
+        assert srv.call(http.TestReq.get("/v1/models").bearer(rotated.secret_key).header("X-Real-IP", "203.0.113.9")).status == 200
+
+        // 6. User monthly_token_limit enforcement across session + API key, usage log scoping, and disabled owner
+        let dev_key = srv.call(http.TestReq.post("/api/v1/keys").bearer(dev.token).json(collective.core.CreateApiKeyRequest {
+            name: "dev-key",
+        })).json<collective.core.ApiKeyCreated>()?
+
+        // Session request: 15 tokens (under 25)
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(dev.token).body_json(r#"{"model":"qwen-32b","messages":[]}"#)).status == 200
+        // API key request: +15 tokens = 30 (>= 25)
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(dev_key.secret_key).body_json(r#"{"model":"qwen-32b","messages":[]}"#)).status == 200
+        // Both session and API key now hit 429 user monthly quota
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(dev.token).body_json(r#"{"model":"qwen-32b","messages":[]}"#)).status == 429
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(dev_key.secret_key).body_json(r#"{"model":"qwen-32b","messages":[]}"#)).status == 429
+
+        // Usage scoping: dev sees only dev's 2 logs; admin sees all logs (admin's + dev's)
+        let dev_logs = srv.call(http.TestReq.get("/api/v1/usage").bearer(dev.token)).json<Vec<collective.core.UsageLog>>()?
+        assert dev_logs.len() == 2
+        let all_logs = srv.call(http.TestReq.get("/api/v1/usage").bearer(admin.token)).json<Vec<collective.core.UsageLog>>()?
+        assert all_logs.len() > dev_logs.len()
+
+        // Admin resets dev's monthly usage -> unblocked
+        let r_dev_reset = srv.call(http.TestReq.patch("/api/v1/users/${dev_u.id}").bearer(admin.token).body_json(r#"{"reset_usage":true}"#))
+        assert r_dev_reset.status == 200
+        assert r_dev_reset.json<collective.core.User>()?.tokens_used_month == 0
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(dev_key.secret_key).body_json(r#"{"model":"qwen-32b","messages":[]}"#)).status == 200
+
+        // Disabling dev immediately blocks dev's API key on /v1/models and /v1/chat/completions
+        assert srv.call(http.TestReq.patch("/api/v1/users/${dev_u.id}").bearer(admin.token).body_json(r#"{"disabled":true}"#)).status == 200
+        assert srv.call(http.TestReq.get("/v1/models").bearer(dev_key.secret_key)).status == 403
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(dev_key.secret_key).body_json(r#"{"model":"qwen-32b","messages":[]}"#)).status == 403
     }
 }

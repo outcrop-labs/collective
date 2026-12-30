@@ -5,6 +5,7 @@ pub enum StoreError {
     NotFound { entity: str }
     Conflict { detail: str }
     Unauthorized { detail: str }
+    Forbidden { detail: str }
     BadInput { detail: str }
 }
 
@@ -49,6 +50,10 @@ priv fn exec_sql(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails 
     } catch {
         e => fail sql_err(e),
     }
+}
+
+priv fn try_alter(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } {
+    let _ = try db.exec(sql)
 }
 
 priv fn exec_p(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { StoreError } {
@@ -112,7 +117,12 @@ pub fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError
             password_hash TEXT NOT NULL,
             invited_by TEXT NOT NULL DEFAULT '',
             disabled INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            custom_permissions INTEGER NOT NULL DEFAULT 0,
+            permissions_json TEXT NOT NULL DEFAULT '[]',
+            monthly_token_limit INTEGER NOT NULL DEFAULT 0,
+            tokens_used_month INTEGER NOT NULL DEFAULT 0,
+            month_bucket INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS invites (
@@ -123,7 +133,8 @@ pub fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError
             uses INTEGER NOT NULL DEFAULT 0,
             expires_at INTEGER NOT NULL DEFAULT 0,
             revoked INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            permissions_json TEXT NOT NULL DEFAULT '[]'
         );
 
         CREATE TABLE IF NOT EXISTS sessions (
@@ -198,7 +209,19 @@ pub fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError
             expires_at INTEGER NOT NULL DEFAULT 0,
             revoked INTEGER NOT NULL DEFAULT 0,
             last_used_at INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            scopes_json TEXT NOT NULL DEFAULT '["chat","completions","embeddings","models"]',
+            blocked_models_json TEXT NOT NULL DEFAULT '[]',
+            allowed_nodes_json TEXT NOT NULL DEFAULT '[]',
+            allow_streaming INTEGER NOT NULL DEFAULT 1,
+            allow_federated INTEGER NOT NULL DEFAULT 1,
+            max_tokens_per_request INTEGER NOT NULL DEFAULT 0,
+            daily_token_limit INTEGER NOT NULL DEFAULT 0,
+            tokens_used_day INTEGER NOT NULL DEFAULT 0,
+            day_bucket INTEGER NOT NULL DEFAULT 0,
+            month_bucket INTEGER NOT NULL DEFAULT 0,
+            allowed_ips_json TEXT NOT NULL DEFAULT '[]'
         );
 
         CREATE TABLE IF NOT EXISTS usage_logs (
@@ -270,7 +293,44 @@ pub fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError
             updated_at INTEGER NOT NULL,
             PRIMARY KEY (peer_id, remote_model_id)
         );
+
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id TEXT PRIMARY KEY,
+            actor_user_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            target_id TEXT NOT NULL DEFAULT '',
+            detail_json TEXT NOT NULL DEFAULT '{}',
+            created_at INTEGER NOT NULL
+        );
     """)?
+
+    // Idempotent column migrations for existing SQLite databases.
+    try_alter(mut db, "ALTER TABLE users ADD COLUMN custom_permissions INTEGER NOT NULL DEFAULT 0")
+    try_alter(mut db, "ALTER TABLE users ADD COLUMN permissions_json TEXT NOT NULL DEFAULT '[]'")
+    try_alter(mut db, "ALTER TABLE users ADD COLUMN monthly_token_limit INTEGER NOT NULL DEFAULT 0")
+    try_alter(mut db, "ALTER TABLE users ADD COLUMN tokens_used_month INTEGER NOT NULL DEFAULT 0")
+    try_alter(mut db, "ALTER TABLE users ADD COLUMN month_bucket INTEGER NOT NULL DEFAULT 0")
+
+    try_alter(mut db, "ALTER TABLE invites ADD COLUMN permissions_json TEXT NOT NULL DEFAULT '[]'")
+
+    try_alter(mut db, "ALTER TABLE api_keys ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+    try_alter(mut db, "ALTER TABLE api_keys ADD COLUMN scopes_json TEXT NOT NULL DEFAULT '[\"chat\",\"completions\",\"embeddings\",\"models\"]'")
+    try_alter(mut db, "ALTER TABLE api_keys ADD COLUMN blocked_models_json TEXT NOT NULL DEFAULT '[]'")
+    try_alter(mut db, "ALTER TABLE api_keys ADD COLUMN allowed_nodes_json TEXT NOT NULL DEFAULT '[]'")
+    try_alter(mut db, "ALTER TABLE api_keys ADD COLUMN allow_streaming INTEGER NOT NULL DEFAULT 1")
+    try_alter(mut db, "ALTER TABLE api_keys ADD COLUMN allow_federated INTEGER NOT NULL DEFAULT 1")
+    try_alter(mut db, "ALTER TABLE api_keys ADD COLUMN max_tokens_per_request INTEGER NOT NULL DEFAULT 0")
+    try_alter(mut db, "ALTER TABLE api_keys ADD COLUMN daily_token_limit INTEGER NOT NULL DEFAULT 0")
+    try_alter(mut db, "ALTER TABLE api_keys ADD COLUMN tokens_used_day INTEGER NOT NULL DEFAULT 0")
+    try_alter(mut db, "ALTER TABLE api_keys ADD COLUMN day_bucket INTEGER NOT NULL DEFAULT 0")
+    try_alter(mut db, "ALTER TABLE api_keys ADD COLUMN month_bucket INTEGER NOT NULL DEFAULT 0")
+    try_alter(mut db, "ALTER TABLE api_keys ADD COLUMN allowed_ips_json TEXT NOT NULL DEFAULT '[]'")
+
+    try_alter(mut db, "ALTER TABLE audit_logs ADD COLUMN actor_user_id TEXT NOT NULL DEFAULT ''")
+    try_alter(mut db, "ALTER TABLE audit_logs ADD COLUMN action TEXT NOT NULL DEFAULT ''")
+    try_alter(mut db, "ALTER TABLE audit_logs ADD COLUMN target_id TEXT NOT NULL DEFAULT ''")
+    try_alter(mut db, "ALTER TABLE audit_logs ADD COLUMN detail_json TEXT NOT NULL DEFAULT '{}'")
+    try_alter(mut db, "ALTER TABLE audit_logs ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0")
 }
 
 // --- Instance Config ---
@@ -356,15 +416,114 @@ pub fn count_users(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails {
     if rows.len() == 0 { 0 } else { cell_i64(rows, 0, 0) }
 }
 
-priv fn user_from_row(rows: bsqlite.RowSet, i: u64) -> User {
+priv const USER_SELECT_COLS: str = "u.id, u.username, u.display_name, u.role, u.invited_by, u.disabled, u.created_at, u.custom_permissions, u.permissions_json, u.monthly_token_limit, u.tokens_used_month, u.month_bucket"
+
+priv fn user_from_row(rows: bsqlite.RowSet, i: u64, now: i64) -> User {
+    let role = cell_str(rows, i, 3)
+    let disabled = cell_bool(rows, i, 5)
+    let custom = cell_bool(rows, i, 7)
+    let perms = filter_valid_user_permissions(decode_str_vec(cell_str(rows, i, 8)).view_of())
+    let raw_toks = cell_i64(rows, i, 10)
+    let stored_mb = cell_i64(rows, i, 11)
+    let cur_mb = month_bucket(now)
+    let used_month = if stored_mb == cur_mb { raw_toks } else { 0 }
+    let eff = if disabled { [] } else { effective_user_permissions(role, custom, perms.view_of()) }
     User {
         id: cell_str(rows, i, 0),
         username: cell_str(rows, i, 1),
         display_name: cell_str(rows, i, 2),
-        role: cell_str(rows, i, 3),
+        role,
         invited_by: cell_str(rows, i, 4),
-        disabled: cell_bool(rows, i, 5),
+        disabled,
         created_at: cell_i64(rows, i, 6),
+        custom_permissions: custom,
+        permissions: perms,
+        effective_permissions: eff,
+        monthly_token_limit: cell_i64(rows, i, 9),
+        tokens_used_month: used_month,
+    }
+}
+
+pub fn hydrate_user(mut db: bsqlite.Database, user: User, now: i64) -> User needs { std.sys.Fs } fails { StoreError } {
+    let s_rows = query_p(mut db, "SELECT COUNT(*) FROM sessions WHERE user_id = ? AND expires_at > ?", [
+        bsqlite.OwnedVal.text(user.id), bsqlite.OwnedVal.Int(now),
+    ])?
+    let k_rows = query_p(mut db, "SELECT COUNT(*) FROM api_keys WHERE user_id = ?", [
+        bsqlite.OwnedVal.text(user.id),
+    ])?
+    let n_rows = query_p(mut db, "SELECT COUNT(*) FROM nodes WHERE owner_user_id = ?", [
+        bsqlite.OwnedVal.text(user.id),
+    ])?
+    let out = user.clone()
+    out.active_sessions = if s_rows.len() > 0 { cell_i64(s_rows, 0, 0) } else { 0 }
+    out.key_count = if k_rows.len() > 0 { cell_i64(k_rows, 0, 0) } else { 0 }
+    out.node_count = if n_rows.len() > 0 { cell_i64(n_rows, 0, 0) } else { 0 }
+    out.effective_permissions = user_effective_permissions(out)
+    out
+}
+
+pub fn create_user_full(
+    mut db: bsqlite.Database,
+    id: str,
+    username: str,
+    display_name: str,
+    role: str,
+    password_hash: str,
+    invited_by: str,
+    custom_permissions: bool,
+    permissions: [str],
+    monthly_token_limit: i64,
+    now: i64,
+) -> User needs { std.sys.Fs } fails { StoreError } {
+    let uname = username.trim()
+    if uname.is_empty() {
+        fail StoreError.BadInput { detail: "username is required" }
+    }
+    let clean_role = role.trim()
+    if !is_valid_role(clean_role) {
+        fail StoreError.BadInput { detail: "invalid role: must be admin, member, or guest" }
+    }
+    if monthly_token_limit < 0 {
+        fail StoreError.BadInput { detail: "monthly_token_limit cannot be negative" }
+    }
+    let dname = if display_name.trim().is_empty() { uname.clone() } else { display_name.trim() }
+    let existing = query_p(mut db, "SELECT id FROM users WHERE username = ?", [bsqlite.OwnedVal.text(uname)])?
+    if existing.len() > 0 {
+        fail StoreError.Conflict { detail: "username already exists" }
+    }
+    let valid_perms = filter_valid_user_permissions(permissions)
+    let mb = month_bucket(now)
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(uname),
+        bsqlite.OwnedVal.text(dname),
+        bsqlite.OwnedVal.text(clean_role),
+        bsqlite.OwnedVal.text(password_hash),
+        bsqlite.OwnedVal.text(invited_by),
+        bsqlite.OwnedVal.Int(now),
+        bsqlite.OwnedVal.Int(if custom_permissions { 1 } else { 0 }),
+        bsqlite.OwnedVal.text(encode_str_vec(valid_perms.view_of())),
+        bsqlite.OwnedVal.Int(monthly_token_limit),
+        bsqlite.OwnedVal.Int(mb),
+    ]
+    let _ = exec_p(mut db, "INSERT INTO users (id, username, display_name, role, password_hash, invited_by, disabled, created_at, custom_permissions, permissions_json, monthly_token_limit, tokens_used_month, month_bucket) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?)", params.view_of())?
+    let eff = effective_user_permissions(clean_role, custom_permissions, valid_perms.view_of())
+    User {
+        id: id.clone(),
+        username: uname,
+        display_name: dname,
+        role: clean_role,
+        invited_by: invited_by.clone(),
+        disabled: false,
+        created_at: now,
+        custom_permissions,
+        permissions: valid_perms,
+        effective_permissions: eff,
+        monthly_token_limit,
+        tokens_used_month: 0,
+        active_sessions: 0,
+        key_count: 0,
+        node_count: 0,
     }
 }
 
@@ -378,46 +537,24 @@ pub fn create_user(
     invited_by: str,
     now: i64,
 ) -> User needs { std.sys.Fs } fails { StoreError } {
-    let uname = username.trim()
-    if uname.is_empty() {
-        fail StoreError.BadInput { detail: "username is required" }
-    }
-    let dname = if display_name.trim().is_empty() { uname.clone() } else { display_name.trim() }
-    let existing = query_p(mut db, "SELECT id FROM users WHERE username = ?", [bsqlite.OwnedVal.text(uname)])?
-    if existing.len() > 0 {
-        fail StoreError.Conflict { detail: "username already exists" }
-    }
-    let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(id),
-        bsqlite.OwnedVal.text(uname),
-        bsqlite.OwnedVal.text(dname),
-        bsqlite.OwnedVal.text(role),
-        bsqlite.OwnedVal.text(password_hash),
-        bsqlite.OwnedVal.text(invited_by),
-        bsqlite.OwnedVal.Int(now),
-    ]
-    let _ = exec_p(mut db, "INSERT INTO users (id, username, display_name, role, password_hash, invited_by, disabled, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)", params.view_of())?
-    User {
-        id: id.clone(),
-        username: uname,
-        display_name: dname,
-        role: role.clone(),
-        invited_by: invited_by.clone(),
-        disabled: false,
-        created_at: now,
-    }
+    create_user_full(mut db, id, username, display_name, role, password_hash, invited_by, false, [], 0, now)?
 }
 
-pub fn get_user_by_id(mut db: bsqlite.Database, id: str) -> Option<User> needs { std.sys.Fs } fails { StoreError } {
-    let rows = query_p(mut db, "SELECT id, username, display_name, role, invited_by, disabled, created_at FROM users WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
+pub fn get_user_by_id_at(mut db: bsqlite.Database, id: str, now: i64) -> Option<User> needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_p(mut db, "SELECT $USER_SELECT_COLS FROM users u WHERE u.id = ?", [bsqlite.OwnedVal.text(id)])?
     if rows.len() == 0 { return .None }
-    .Some(user_from_row(rows, 0))
+    let u = user_from_row(rows, 0, now)
+    .Some(hydrate_user(mut db, u, now)?)
 }
 
-pub fn update_profile(mut db: bsqlite.Database, id: str, req: UpdateProfileRequest) -> User needs { std.sys.Fs } fails { StoreError } {
+pub fn get_user_by_id(mut db: bsqlite.Database, id: str) -> Option<User> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    get_user_by_id_at(mut db, id, now_epoch_s())?
+}
+
+pub fn update_profile(mut db: bsqlite.Database, id: str, req: UpdateProfileRequest, now: i64) -> User needs { std.sys.Fs } fails { StoreError } {
     let username = req.username.trim()
     if username.is_empty() { fail StoreError.BadInput { detail: "Username is required" } }
-    let user = get_user_by_id(mut db, id)? ?? fail StoreError.NotFound { entity: "user" }
+    let user = get_user_by_id_at(mut db, id, now)? ?? fail StoreError.NotFound { entity: "user" }
     if user.username != username {
         let taken = query_p(mut db, "SELECT id FROM users WHERE username = ?", [bsqlite.OwnedVal.text(username)])?
         if taken.len() > 0 { fail StoreError.Conflict { detail: "Username already taken" } }
@@ -427,7 +564,7 @@ pub fn update_profile(mut db: bsqlite.Database, id: str, req: UpdateProfileReque
     let _ = exec_p(mut db, "UPDATE users SET username = ?, display_name = ? WHERE id = ?", [
         bsqlite.OwnedVal.text(user.username), bsqlite.OwnedVal.text(user.display_name), bsqlite.OwnedVal.text(id),
     ])?
-    user
+    hydrate_user(mut db, user, now)?
 }
 
 pub fn get_password_hash(mut db: bsqlite.Database, id: str) -> str needs { std.sys.Fs } fails { StoreError } {
@@ -436,21 +573,236 @@ pub fn get_password_hash(mut db: bsqlite.Database, id: str) -> str needs { std.s
     cell_str(rows, 0, 0)
 }
 
-pub fn get_user_auth(mut db: bsqlite.Database, username: str) -> Option<(User, str)> needs { std.sys.Fs } fails { StoreError } {
-    let rows = query_p(mut db, "SELECT id, username, display_name, role, invited_by, disabled, created_at, password_hash FROM users WHERE username = ?", [bsqlite.OwnedVal.text(username.trim())])?
+pub fn get_user_auth(mut db: bsqlite.Database, username: str, now: i64) -> Option<(User, str)> needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_p(mut db, "SELECT $USER_SELECT_COLS, u.password_hash FROM users u WHERE u.username = ?", [bsqlite.OwnedVal.text(username.trim())])?
     if rows.len() == 0 { return .None }
-    let user = user_from_row(rows, 0)
-    let hash = cell_str(rows, 0, 7)
+    let user = hydrate_user(mut db, user_from_row(rows, 0, now), now)?
+    let hash = cell_str(rows, 0, 12)
     .Some((user, hash))
 }
 
-pub fn list_users(mut db: bsqlite.Database) -> Vec<User> needs { std.sys.Fs } fails { StoreError } {
-    let rows = query_p(mut db, "SELECT id, username, display_name, role, invited_by, disabled, created_at FROM users ORDER BY created_at ASC", [])?
+pub fn list_users_at(mut db: bsqlite.Database, now: i64) -> Vec<User> needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_p(mut db, "SELECT $USER_SELECT_COLS FROM users u ORDER BY u.created_at ASC", [])?
     let out: Vec<User> = []
     for i in 0u64..rows.len() {
-        out.push(user_from_row(rows, i))
+        let u = user_from_row(rows, i, now)
+        out.push(hydrate_user(mut db, u, now)?)
     }
     out
+}
+
+pub fn list_users(mut db: bsqlite.Database) -> Vec<User> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    list_users_at(mut db, now_epoch_s())?
+}
+
+pub fn count_active_users_with_perm(mut db: bsqlite.Database, scope: str) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_p(mut db, "SELECT role, custom_permissions, permissions_json FROM users WHERE disabled = 0", [])?
+    let count: i64 = 0
+    for i in 0u64..rows.len() {
+        let role = cell_str(rows, i, 0)
+        let custom = cell_bool(rows, i, 1)
+        let perms = decode_str_vec(cell_str(rows, i, 2))
+        let eff = effective_user_permissions(role, custom, perms.view_of())
+        let has: bool = false
+        for j in 0u64..eff.len() {
+            if eff[j] == scope {
+                has = true
+                break
+            }
+        }
+        if has {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn admin_update_user(mut db: bsqlite.Database, id: str, req: AdminUpdateUserRequest, now: i64) -> User needs { std.sys.Fs } fails { StoreError } {
+    let cur = get_user_by_id_at(mut db, id, now)? ?? fail StoreError.NotFound { entity: "user" }
+
+    let next_username = match req.username {
+        .Some(u) => {
+            let trimmed = u.trim()
+            if trimmed.is_empty() {
+                fail StoreError.BadInput { detail: "username cannot be empty" }
+            }
+            if trimmed != cur.username {
+                let taken = query_p(mut db, "SELECT id FROM users WHERE username = ? AND id != ?", [
+                    bsqlite.OwnedVal.text(trimmed), bsqlite.OwnedVal.text(id),
+                ])?
+                if taken.len() > 0 {
+                    fail StoreError.Conflict { detail: "username already exists" }
+                }
+            }
+            trimmed
+        },
+        .None => cur.username.clone(),
+    }
+
+    let next_display_name = match req.display_name {
+        .Some(d) => {
+            let trimmed = d.trim()
+            if trimmed.is_empty() { next_username.clone() } else { trimmed }
+        },
+        .None => cur.display_name.clone(),
+    }
+
+    let next_role = match req.role {
+        .Some(r) => {
+            let trimmed = r.trim()
+            if !is_valid_role(trimmed) {
+                fail StoreError.BadInput { detail: "invalid role: must be admin, member, or guest" }
+            }
+            trimmed
+        },
+        .None => cur.role.clone(),
+    }
+
+    let next_disabled = req.disabled ?? cur.disabled
+    let next_custom = req.custom_permissions ?? cur.custom_permissions
+    let next_perms = match req.permissions {
+        .Some(p) => filter_valid_user_permissions(p.view_of()),
+        .None => cur.permissions.clone(),
+    }
+    let next_monthly = match req.monthly_token_limit {
+        .Some(lim) => {
+            if lim < 0 {
+                fail StoreError.BadInput { detail: "monthly_token_limit cannot be negative" }
+            }
+            lim
+        },
+        .None => cur.monthly_token_limit,
+    }
+
+    let proposed = User {
+        id: cur.id.clone(),
+        username: next_username.clone(),
+        display_name: next_display_name.clone(),
+        role: next_role.clone(),
+        invited_by: cur.invited_by.clone(),
+        disabled: next_disabled,
+        created_at: cur.created_at,
+        custom_permissions: next_custom,
+        permissions: next_perms.clone(),
+        monthly_token_limit: next_monthly,
+    }
+
+    // Last-admin lockout protection: never allow removing users:manage from the last active admin.
+    if user_has_perm(cur, PERM_USERS_MANAGE) && !user_has_perm(proposed, PERM_USERS_MANAGE) {
+        if count_active_users_with_perm(mut db, PERM_USERS_MANAGE)? <= 1 {
+            fail StoreError.BadInput { detail: "Cannot disable, demote, or remove users:manage from the last active user with users:manage" }
+        }
+    }
+
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(next_username),
+        bsqlite.OwnedVal.text(next_display_name),
+        bsqlite.OwnedVal.text(next_role),
+        bsqlite.OwnedVal.Int(if next_disabled { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(if next_custom { 1 } else { 0 }),
+        bsqlite.OwnedVal.text(encode_str_vec(next_perms.view_of())),
+        bsqlite.OwnedVal.Int(next_monthly),
+        bsqlite.OwnedVal.text(id),
+    ]
+    let _ = exec_p(mut db, "UPDATE users SET username = ?, display_name = ?, role = ?, disabled = ?, custom_permissions = ?, permissions_json = ?, monthly_token_limit = ? WHERE id = ?", params.view_of())?
+
+    if req.reset_usage is .Some(true) {
+        let mb = month_bucket(now)
+        let _ = exec_p(mut db, "UPDATE users SET tokens_used_month = 0, month_bucket = ? WHERE id = ?", [
+            bsqlite.OwnedVal.Int(mb), bsqlite.OwnedVal.text(id),
+        ])?
+    }
+
+    if next_disabled {
+        let _ = exec_p(mut db, "DELETE FROM sessions WHERE user_id = ?", [bsqlite.OwnedVal.text(id)])?
+    }
+
+    get_user_by_id_at(mut db, id, now)? ?? fail StoreError.NotFound { entity: "user" }
+}
+
+pub fn admin_reset_password(mut db: bsqlite.Database, id: str, new_hash: str) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let existing = query_p(mut db, "SELECT id FROM users WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
+    if existing.len() == 0 {
+        fail StoreError.NotFound { entity: "user" }
+    }
+    let _ = exec_p(mut db, "UPDATE users SET password_hash = ? WHERE id = ?", [
+        bsqlite.OwnedVal.text(new_hash), bsqlite.OwnedVal.text(id),
+    ])?
+    exec_p(mut db, "DELETE FROM sessions WHERE user_id = ?", [bsqlite.OwnedVal.text(id)])?
+}
+
+pub fn revoke_all_user_sessions(mut db: bsqlite.Database, id: str, now: i64) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let existing = query_p(mut db, "SELECT id FROM users WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
+    if existing.len() == 0 {
+        fail StoreError.NotFound { entity: "user" }
+    }
+    let _ = exec_p(mut db, "DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?", [
+        bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.Int(now),
+    ])?
+    exec_p(mut db, "DELETE FROM sessions WHERE user_id = ?", [bsqlite.OwnedVal.text(id)])?
+}
+
+pub fn admin_delete_user(mut db: bsqlite.Database, actor_user_id: str, target_id: str, now: i64) -> User needs { std.sys.Fs } fails { StoreError } {
+    if actor_user_id == target_id {
+        fail StoreError.BadInput { detail: "Cannot delete your own account" }
+    }
+    let target = get_user_by_id_at(mut db, target_id, now)? ?? fail StoreError.NotFound { entity: "user" }
+    if user_has_perm(target, PERM_USERS_MANAGE) {
+        if count_active_users_with_perm(mut db, PERM_USERS_MANAGE)? <= 1 {
+            fail StoreError.BadInput { detail: "Cannot delete the last active user with users:manage" }
+        }
+    }
+    let _ = exec_p(mut db, "DELETE FROM sessions WHERE user_id = ?", [bsqlite.OwnedVal.text(target_id)])?
+    let _ = exec_p(mut db, "DELETE FROM api_keys WHERE user_id = ?", [bsqlite.OwnedVal.text(target_id)])?
+    let _ = exec_p(mut db, "DELETE FROM users WHERE id = ?", [bsqlite.OwnedVal.text(target_id)])?
+    target
+}
+
+pub fn record_user_usage(mut db: bsqlite.Database, user_id: str, total_tokens: i64, now: i64) needs { std.sys.Fs } fails { StoreError } {
+    if total_tokens <= 0 || user_id.is_empty() { return }
+    let mb = month_bucket(now)
+    let _ = exec_p(mut db, "UPDATE users SET tokens_used_month = CASE WHEN month_bucket = ? THEN tokens_used_month + ? ELSE ? END, month_bucket = ? WHERE id = ?", [
+        bsqlite.OwnedVal.Int(mb),
+        bsqlite.OwnedVal.Int(total_tokens),
+        bsqlite.OwnedVal.Int(total_tokens),
+        bsqlite.OwnedVal.Int(mb),
+        bsqlite.OwnedVal.text(user_id),
+    ])?
+}
+
+pub fn create_invite_with_permissions(
+    mut db: bsqlite.Database,
+    code: str,
+    role: str,
+    created_by: str,
+    max_uses: i64,
+    expires_at: i64,
+    permissions: [str],
+    now: i64,
+) -> Invite needs { std.sys.Fs } fails { StoreError } {
+    let uses_cap = if max_uses <= 0 { 1 } else { max_uses }
+    let valid_perms = filter_valid_user_permissions(permissions)
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(code),
+        bsqlite.OwnedVal.text(role),
+        bsqlite.OwnedVal.text(created_by),
+        bsqlite.OwnedVal.Int(uses_cap),
+        bsqlite.OwnedVal.Int(expires_at),
+        bsqlite.OwnedVal.Int(now),
+        bsqlite.OwnedVal.text(encode_str_vec(valid_perms.view_of())),
+    ]
+    let _ = exec_p(mut db, "INSERT INTO invites (code, role, created_by, max_uses, uses, expires_at, revoked, created_at, permissions_json) VALUES (?, ?, ?, ?, 0, ?, 0, ?, ?)", params.view_of())?
+    Invite {
+        code: code.clone(),
+        role: role.clone(),
+        created_by: created_by.clone(),
+        max_uses: uses_cap,
+        uses: 0,
+        expires_at,
+        revoked: false,
+        created_at: now,
+        permissions: valid_perms,
+    }
 }
 
 pub fn create_invite(
@@ -462,30 +814,11 @@ pub fn create_invite(
     expires_at: i64,
     now: i64,
 ) -> Invite needs { std.sys.Fs } fails { StoreError } {
-    let uses_cap = if max_uses <= 0 { 1 } else { max_uses }
-    let params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text(code),
-        bsqlite.OwnedVal.text(role),
-        bsqlite.OwnedVal.text(created_by),
-        bsqlite.OwnedVal.Int(uses_cap),
-        bsqlite.OwnedVal.Int(expires_at),
-        bsqlite.OwnedVal.Int(now),
-    ]
-    let _ = exec_p(mut db, "INSERT INTO invites (code, role, created_by, max_uses, uses, expires_at, revoked, created_at) VALUES (?, ?, ?, ?, 0, ?, 0, ?)", params.view_of())?
-    Invite {
-        code: code.clone(),
-        role: role.clone(),
-        created_by: created_by.clone(),
-        max_uses: uses_cap,
-        uses: 0,
-        expires_at,
-        revoked: false,
-        created_at: now,
-    }
+    create_invite_with_permissions(mut db, code, role, created_by, max_uses, expires_at, [], now)?
 }
 
 pub fn list_invites(mut db: bsqlite.Database) -> Vec<Invite> needs { std.sys.Fs } fails { StoreError } {
-    let rows = query_p(mut db, "SELECT code, role, created_by, max_uses, uses, expires_at, revoked, created_at FROM invites ORDER BY created_at DESC", [])?
+    let rows = query_p(mut db, "SELECT code, role, created_by, max_uses, uses, expires_at, revoked, created_at, permissions_json FROM invites ORDER BY created_at DESC", [])?
     let out: Vec<Invite> = []
     for i in 0u64..rows.len() {
         out.push(Invite {
@@ -497,13 +830,14 @@ pub fn list_invites(mut db: bsqlite.Database) -> Vec<Invite> needs { std.sys.Fs 
             expires_at: cell_i64(rows, i, 5),
             revoked: cell_bool(rows, i, 6),
             created_at: cell_i64(rows, i, 7),
+            permissions: filter_valid_user_permissions(decode_str_vec(cell_str(rows, i, 8)).view_of()),
         })
     }
     out
 }
 
 pub fn redeem_invite(mut db: bsqlite.Database, code: str, now: i64) -> Invite needs { std.sys.Fs } fails { StoreError } {
-    let rows = query_p(mut db, "SELECT code, role, created_by, max_uses, uses, expires_at, revoked, created_at FROM invites WHERE code = ?", [bsqlite.OwnedVal.text(code.trim())])?
+    let rows = query_p(mut db, "SELECT code, role, created_by, max_uses, uses, expires_at, revoked, created_at, permissions_json FROM invites WHERE code = ?", [bsqlite.OwnedVal.text(code.trim())])?
     if rows.len() == 0 {
         fail StoreError.Unauthorized { detail: "invalid invite code" }
     }
@@ -516,6 +850,7 @@ pub fn redeem_invite(mut db: bsqlite.Database, code: str, now: i64) -> Invite ne
         expires_at: cell_i64(rows, 0, 5),
         revoked: cell_bool(rows, 0, 6),
         created_at: cell_i64(rows, 0, 7),
+        permissions: filter_valid_user_permissions(decode_str_vec(cell_str(rows, 0, 8)).view_of()),
     }
     if inv.revoked {
         fail StoreError.Unauthorized { detail: "invite revoked" }
@@ -545,9 +880,10 @@ pub fn create_session(mut db: bsqlite.Database, token_hash: str, user_id: str, e
 }
 
 pub fn get_session_user(mut db: bsqlite.Database, token_hash: str, now: i64) -> Option<User> needs { std.sys.Fs } fails { StoreError } {
-    let rows = query_p(mut db, "SELECT u.id, u.username, u.display_name, u.role, u.invited_by, u.disabled, u.created_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0", [bsqlite.OwnedVal.text(token_hash), bsqlite.OwnedVal.Int(now)])?
+    let rows = query_p(mut db, "SELECT $USER_SELECT_COLS FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0", [bsqlite.OwnedVal.text(token_hash), bsqlite.OwnedVal.Int(now)])?
     if rows.len() == 0 { return .None }
-    .Some(user_from_row(rows, 0))
+    let u = user_from_row(rows, 0, now)
+    .Some(hydrate_user(mut db, u, now)?)
 }
 
 pub fn delete_session(mut db: bsqlite.Database, token_hash: str) needs { std.sys.Fs } fails { StoreError } {
@@ -652,8 +988,14 @@ pub fn create_node(
     agent_token_hash: str,
     now: i64,
 ) -> Node needs { std.sys.Fs } fails { StoreError } {
-    let mode = if req.connection_mode == "tunnel" { "tunnel" } else { "direct" }
-    let init_status = if mode == "direct" && !req.endpoint_url.trim().is_empty() { "online" } else { "offline" }
+    let mode = if req.connection_mode == "tunnel" {
+        "tunnel"
+    } else if req.connection_mode == "federated" || req.connection_mode == "peer" {
+        req.connection_mode.clone()
+    } else {
+        "direct"
+    }
+    let init_status = if mode != "tunnel" && !req.endpoint_url.trim().is_empty() { "online" } else { "offline" }
     let max_c = if req.max_concurrency <= 0 { 4 } else { req.max_concurrency }
     let prio = if req.priority <= 0 { 100 } else { req.priority }
     let wt = if req.weight <= 0 { 100 } else { req.weight }
@@ -889,21 +1231,48 @@ pub fn replace_node_gpus(mut db: bsqlite.Database, node_id: str, gpus: [AgentGpu
 
 // --- API Keys ---
 
-priv fn api_key_from_row(rows: bsqlite.RowSet, i: u64) -> ApiKey {
+priv const API_KEY_SELECT_COLS: str = "k.id, k.user_id, k.name, k.key_prefix, k.allowed_models_json, k.routing_strategy, k.fallback_models_json, k.rpm_limit, k.tpm_limit, k.monthly_token_limit, k.tokens_used_month, k.max_concurrency, k.expires_at, k.revoked, k.last_used_at, COALESCE(u.username, ''), k.created_at, k.description, k.scopes_json, k.blocked_models_json, k.allowed_nodes_json, k.allow_streaming, k.allow_federated, k.max_tokens_per_request, k.daily_token_limit, k.tokens_used_day, k.day_bucket, k.month_bucket, k.allowed_ips_json"
+
+priv fn api_key_from_row(rows: bsqlite.RowSet, i: u64, now: i64) -> ApiKey {
+    let scopes_raw = cell_str(rows, i, 18)
+    let scopes = if scopes_raw.trim().is_empty() {
+        all_key_scopes()
+    } else {
+        filter_valid_key_scopes(decode_str_vec(scopes_raw).view_of())
+    }
+    let cur_db = day_bucket(now)
+    let cur_mb = month_bucket(now)
+    let stored_db = cell_i64(rows, i, 26)
+    let stored_mb = cell_i64(rows, i, 27)
+    let raw_day = cell_i64(rows, i, 25)
+    let raw_month = cell_i64(rows, i, 10)
+    let used_day = if stored_db == cur_db { raw_day } else { 0 }
+    let used_month = if stored_mb == 0 || stored_mb == cur_mb { raw_month } else { 0 }
+
     ApiKey {
         id: cell_str(rows, i, 0),
         user_id: cell_str(rows, i, 1),
         owner_username: cell_str(rows, i, 15),
         name: cell_str(rows, i, 2),
+        description: cell_str(rows, i, 17),
         key_prefix: cell_str(rows, i, 3),
+        scopes,
         allowed_models: decode_str_vec(cell_str(rows, i, 4)),
+        blocked_models: decode_str_vec(cell_str(rows, i, 19)),
+        allowed_nodes: decode_str_vec(cell_str(rows, i, 20)),
+        allow_streaming: cell_bool(rows, i, 21),
+        allow_federated: cell_bool(rows, i, 22),
+        max_tokens_per_request: cell_i64(rows, i, 23),
         routing_strategy: cell_str(rows, i, 5),
         fallback_models: decode_str_vec(cell_str(rows, i, 6)),
         rpm_limit: cell_i64(rows, i, 7),
         tpm_limit: cell_i64(rows, i, 8),
+        daily_token_limit: cell_i64(rows, i, 24),
+        tokens_used_day: used_day,
         monthly_token_limit: cell_i64(rows, i, 9),
-        tokens_used_month: cell_i64(rows, i, 10),
+        tokens_used_month: used_month,
         max_concurrency: cell_i64(rows, i, 11),
+        allowed_ips: decode_str_vec(cell_str(rows, i, 28)),
         expires_at: cell_i64(rows, i, 12),
         revoked: cell_bool(rows, i, 13),
         last_used_at: cell_i64(rows, i, 14),
@@ -921,7 +1290,20 @@ pub fn create_api_key(
     now: i64,
 ) -> ApiKey needs { std.sys.Fs } fails { StoreError } {
     let strat = if req.routing_strategy.is_empty() { "balanced" } else { req.routing_strategy }
-    let expires_at: i64 = if req.expires_in_days > 0 { now + req.expires_in_days * 86400 } else { 0 }
+    let expires_at: i64 = if req.expires_at > 0 {
+        req.expires_at
+    } else if req.expires_in_days > 0 {
+        now + req.expires_in_days * 86400
+    } else {
+        0
+    }
+    let clean_scopes = filter_valid_key_scopes(req.scopes.view_of())
+    let max_tok = if req.max_tokens_per_request < 0 { 0 } else { req.max_tokens_per_request }
+    let daily_lim = if req.daily_token_limit < 0 { 0 } else { req.daily_token_limit }
+    let monthly_lim = if req.monthly_token_limit < 0 { 0 } else { req.monthly_token_limit }
+    let dbkt = day_bucket(now)
+    let mbkt = month_bucket(now)
+
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(id),
         bsqlite.OwnedVal.text(user_id),
@@ -933,65 +1315,168 @@ pub fn create_api_key(
         bsqlite.OwnedVal.text(encode_str_vec(req.fallback_models.view_of())),
         bsqlite.OwnedVal.Int(req.rpm_limit),
         bsqlite.OwnedVal.Int(req.tpm_limit),
-        bsqlite.OwnedVal.Int(req.monthly_token_limit),
+        bsqlite.OwnedVal.Int(monthly_lim),
         bsqlite.OwnedVal.Int(req.max_concurrency),
         bsqlite.OwnedVal.Int(expires_at),
         bsqlite.OwnedVal.Int(now),
+        bsqlite.OwnedVal.text(req.description.trim()),
+        bsqlite.OwnedVal.text(encode_str_vec(clean_scopes.view_of())),
+        bsqlite.OwnedVal.text(encode_str_vec(req.blocked_models.view_of())),
+        bsqlite.OwnedVal.text(encode_str_vec(req.allowed_nodes.view_of())),
+        bsqlite.OwnedVal.Int(if req.allow_streaming { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(if req.allow_federated { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(max_tok),
+        bsqlite.OwnedVal.Int(daily_lim),
+        bsqlite.OwnedVal.Int(dbkt),
+        bsqlite.OwnedVal.Int(mbkt),
+        bsqlite.OwnedVal.text(encode_str_vec(req.allowed_ips.view_of())),
     ]
-    let _ = exec_p(mut db, "INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, allowed_models_json, routing_strategy, fallback_models_json, rpm_limit, tpm_limit, monthly_token_limit, tokens_used_month, max_concurrency, expires_at, revoked, last_used_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 0, ?)", params.view_of())?
-    get_api_key_by_id(mut db, id)? ?? fail StoreError.NotFound { entity: "api_key" }
+    let _ = exec_p(mut db, "INSERT INTO api_keys (id, user_id, name, key_prefix, key_hash, allowed_models_json, routing_strategy, fallback_models_json, rpm_limit, tpm_limit, monthly_token_limit, tokens_used_month, max_concurrency, expires_at, revoked, last_used_at, created_at, description, scopes_json, blocked_models_json, allowed_nodes_json, allow_streaming, allow_federated, max_tokens_per_request, daily_token_limit, tokens_used_day, day_bucket, month_bucket, allowed_ips_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)", params.view_of())?
+    get_api_key_by_id_at(mut db, id, now)? ?? fail StoreError.NotFound { entity: "api_key" }
 }
 
-pub fn get_api_key_by_id(mut db: bsqlite.Database, id: str) -> Option<ApiKey> needs { std.sys.Fs } fails { StoreError } {
-    let rows = query_p(mut db, "SELECT k.id, k.user_id, k.name, k.key_prefix, k.allowed_models_json, k.routing_strategy, k.fallback_models_json, k.rpm_limit, k.tpm_limit, k.monthly_token_limit, k.tokens_used_month, k.max_concurrency, k.expires_at, k.revoked, k.last_used_at, COALESCE(u.username, ''), k.created_at FROM api_keys k LEFT JOIN users u ON u.id = k.user_id WHERE k.id = ?", [bsqlite.OwnedVal.text(id)])?
+pub fn get_api_key_by_id_at(mut db: bsqlite.Database, id: str, now: i64) -> Option<ApiKey> needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_p(mut db, "SELECT $API_KEY_SELECT_COLS FROM api_keys k LEFT JOIN users u ON u.id = k.user_id WHERE k.id = ?", [bsqlite.OwnedVal.text(id)])?
     if rows.len() == 0 { return .None }
-    .Some(api_key_from_row(rows, 0))
+    .Some(api_key_from_row(rows, 0, now))
 }
 
-pub fn get_api_key_by_hash(mut db: bsqlite.Database, key_hash: str) -> Option<ApiKey> needs { std.sys.Fs } fails { StoreError } {
-    let rows = query_p(mut db, "SELECT k.id, k.user_id, k.name, k.key_prefix, k.allowed_models_json, k.routing_strategy, k.fallback_models_json, k.rpm_limit, k.tpm_limit, k.monthly_token_limit, k.tokens_used_month, k.max_concurrency, k.expires_at, k.revoked, k.last_used_at, COALESCE(u.username, ''), k.created_at FROM api_keys k LEFT JOIN users u ON u.id = k.user_id WHERE k.key_hash = ?", [bsqlite.OwnedVal.text(key_hash)])?
+pub fn get_api_key_by_id(mut db: bsqlite.Database, id: str) -> Option<ApiKey> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    get_api_key_by_id_at(mut db, id, now_epoch_s())?
+}
+
+pub fn get_api_key_by_hash_at(mut db: bsqlite.Database, key_hash: str, now: i64) -> Option<ApiKey> needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_p(mut db, "SELECT $API_KEY_SELECT_COLS FROM api_keys k LEFT JOIN users u ON u.id = k.user_id WHERE k.key_hash = ?", [bsqlite.OwnedVal.text(key_hash)])?
     if rows.len() == 0 { return .None }
-    .Some(api_key_from_row(rows, 0))
+    .Some(api_key_from_row(rows, 0, now))
 }
 
-pub fn list_api_keys(mut db: bsqlite.Database, user_id_filter: Option<str>) -> Vec<ApiKey> needs { std.sys.Fs } fails { StoreError } {
+pub fn get_api_key_by_hash(mut db: bsqlite.Database, key_hash: str) -> Option<ApiKey> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    get_api_key_by_hash_at(mut db, key_hash, now_epoch_s())?
+}
+
+pub fn list_api_keys_at(mut db: bsqlite.Database, user_id_filter: Option<str>, now: i64) -> Vec<ApiKey> needs { std.sys.Fs } fails { StoreError } {
     let rows = match user_id_filter {
-        .Some(uid) => query_p(mut db, "SELECT k.id, k.user_id, k.name, k.key_prefix, k.allowed_models_json, k.routing_strategy, k.fallback_models_json, k.rpm_limit, k.tpm_limit, k.monthly_token_limit, k.tokens_used_month, k.max_concurrency, k.expires_at, k.revoked, k.last_used_at, COALESCE(u.username, ''), k.created_at FROM api_keys k LEFT JOIN users u ON u.id = k.user_id WHERE k.user_id = ? ORDER BY k.created_at DESC", [bsqlite.OwnedVal.text(uid)])?,
-        .None => query_p(mut db, "SELECT k.id, k.user_id, k.name, k.key_prefix, k.allowed_models_json, k.routing_strategy, k.fallback_models_json, k.rpm_limit, k.tpm_limit, k.monthly_token_limit, k.tokens_used_month, k.max_concurrency, k.expires_at, k.revoked, k.last_used_at, COALESCE(u.username, ''), k.created_at FROM api_keys k LEFT JOIN users u ON u.id = k.user_id ORDER BY k.created_at DESC", [])?,
+        .Some(uid) => query_p(mut db, "SELECT $API_KEY_SELECT_COLS FROM api_keys k LEFT JOIN users u ON u.id = k.user_id WHERE k.user_id = ? ORDER BY k.created_at DESC", [bsqlite.OwnedVal.text(uid)])?,
+        .None => query_p(mut db, "SELECT $API_KEY_SELECT_COLS FROM api_keys k LEFT JOIN users u ON u.id = k.user_id ORDER BY k.created_at DESC", [])?,
     }
     let out: Vec<ApiKey> = []
     for i in 0u64..rows.len() {
-        out.push(api_key_from_row(rows, i))
+        out.push(api_key_from_row(rows, i, now))
     }
     out
 }
 
-pub fn update_api_key(mut db: bsqlite.Database, id: str, req: UpdateApiKeyRequest) -> ApiKey needs { std.sys.Fs } fails { StoreError } {
-    let cur = get_api_key_by_id(mut db, id)? ?? fail StoreError.NotFound { entity: "api_key" }
-    let name = if req.name.trim().is_empty() { cur.name } else { req.name.trim() }
+pub fn list_api_keys(mut db: bsqlite.Database, user_id_filter: Option<str>) -> Vec<ApiKey> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    list_api_keys_at(mut db, user_id_filter, now_epoch_s())?
+}
+
+pub fn update_api_key(mut db: bsqlite.Database, id: str, req: UpdateApiKeyRequest, now: i64) -> ApiKey needs { std.sys.Fs } fails { StoreError } {
+    let cur = get_api_key_by_id_at(mut db, id, now)? ?? fail StoreError.NotFound { entity: "api_key" }
+    let name = match req.name {
+        .Some(n) => if n.trim().is_empty() { cur.name } else { n.trim() },
+        .None => cur.name,
+    }
+    let description = match req.description {
+        .Some(d) => d.trim(),
+        .None => cur.description,
+    }
+    let scopes = match req.scopes {
+        .Some(sc) => filter_valid_key_scopes(sc.view_of()),
+        .None => cur.scopes,
+    }
     let allowed = req.allowed_models ?? cur.allowed_models
-    let strat = if req.routing_strategy.trim().is_empty() { cur.routing_strategy } else { req.routing_strategy.trim() }
+    let blocked = req.blocked_models ?? cur.blocked_models
+    let allowed_nodes = req.allowed_nodes ?? cur.allowed_nodes
+    let allow_streaming = req.allow_streaming ?? cur.allow_streaming
+    let allow_federated = req.allow_federated ?? cur.allow_federated
+    let max_tok = match req.max_tokens_per_request {
+        .Some(v) => if v >= 0 { v } else { cur.max_tokens_per_request },
+        .None => cur.max_tokens_per_request,
+    }
+    let strat = match req.routing_strategy {
+        .Some(s) => if s.trim().is_empty() { cur.routing_strategy } else { s.trim() },
+        .None => cur.routing_strategy,
+    }
     let fallbacks = req.fallback_models ?? cur.fallback_models
-    let rpm = if req.rpm_limit >= 0 { req.rpm_limit } else { cur.rpm_limit }
-    let tpm = if req.tpm_limit >= 0 { req.tpm_limit } else { cur.tpm_limit }
-    let monthly = if req.monthly_token_limit >= 0 { req.monthly_token_limit } else { cur.monthly_token_limit }
-    let max_c = if req.max_concurrency >= 0 { req.max_concurrency } else { cur.max_concurrency }
+    let rpm = match req.rpm_limit {
+        .Some(v) => if v >= 0 { v } else { cur.rpm_limit },
+        .None => cur.rpm_limit,
+    }
+    let tpm = match req.tpm_limit {
+        .Some(v) => if v >= 0 { v } else { cur.tpm_limit },
+        .None => cur.tpm_limit,
+    }
+    let daily = match req.daily_token_limit {
+        .Some(v) => if v >= 0 { v } else { cur.daily_token_limit },
+        .None => cur.daily_token_limit,
+    }
+    let monthly = match req.monthly_token_limit {
+        .Some(v) => if v >= 0 { v } else { cur.monthly_token_limit },
+        .None => cur.monthly_token_limit,
+    }
+    let max_c = match req.max_concurrency {
+        .Some(v) => if v >= 0 { v } else { cur.max_concurrency },
+        .None => cur.max_concurrency,
+    }
+    let allowed_ips = req.allowed_ips ?? cur.allowed_ips
+    let expires_at = match req.expires_at {
+        .Some(v) => if v >= 0 { v } else { cur.expires_at },
+        .None => cur.expires_at,
+    }
     let revoked = req.revoked ?? cur.revoked
 
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text(description),
+        bsqlite.OwnedVal.text(encode_str_vec(scopes.view_of())),
         bsqlite.OwnedVal.text(encode_str_vec(allowed.view_of())),
+        bsqlite.OwnedVal.text(encode_str_vec(blocked.view_of())),
+        bsqlite.OwnedVal.text(encode_str_vec(allowed_nodes.view_of())),
+        bsqlite.OwnedVal.Int(if allow_streaming { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(if allow_federated { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(max_tok),
         bsqlite.OwnedVal.text(strat),
         bsqlite.OwnedVal.text(encode_str_vec(fallbacks.view_of())),
         bsqlite.OwnedVal.Int(rpm),
         bsqlite.OwnedVal.Int(tpm),
+        bsqlite.OwnedVal.Int(daily),
         bsqlite.OwnedVal.Int(monthly),
         bsqlite.OwnedVal.Int(max_c),
+        bsqlite.OwnedVal.text(encode_str_vec(allowed_ips.view_of())),
+        bsqlite.OwnedVal.Int(expires_at),
         bsqlite.OwnedVal.Int(if revoked { 1 } else { 0 }),
         bsqlite.OwnedVal.text(id),
     ]
-    let _ = exec_p(mut db, "UPDATE api_keys SET name = ?, allowed_models_json = ?, routing_strategy = ?, fallback_models_json = ?, rpm_limit = ?, tpm_limit = ?, monthly_token_limit = ?, max_concurrency = ?, revoked = ? WHERE id = ?", params.view_of())?
-    get_api_key_by_id(mut db, id)? ?? fail StoreError.NotFound { entity: "api_key" }
+    let _ = exec_p(mut db, "UPDATE api_keys SET name = ?, description = ?, scopes_json = ?, allowed_models_json = ?, blocked_models_json = ?, allowed_nodes_json = ?, allow_streaming = ?, allow_federated = ?, max_tokens_per_request = ?, routing_strategy = ?, fallback_models_json = ?, rpm_limit = ?, tpm_limit = ?, daily_token_limit = ?, monthly_token_limit = ?, max_concurrency = ?, allowed_ips_json = ?, expires_at = ?, revoked = ? WHERE id = ?", params.view_of())?
+
+    if req.reset_usage is .Some(true) {
+        let dbkt = day_bucket(now)
+        let mbkt = month_bucket(now)
+        let _ = exec_p(mut db, "UPDATE api_keys SET tokens_used_day = 0, day_bucket = ?, tokens_used_month = 0, month_bucket = ? WHERE id = ?", [
+            bsqlite.OwnedVal.Int(dbkt),
+            bsqlite.OwnedVal.Int(mbkt),
+            bsqlite.OwnedVal.text(id),
+        ])?
+    }
+
+    get_api_key_by_id_at(mut db, id, now)? ?? fail StoreError.NotFound { entity: "api_key" }
+}
+
+pub fn rotate_api_key(
+    mut db: bsqlite.Database,
+    id: str,
+    new_prefix: str,
+    new_hash: str,
+    now: i64,
+) -> ApiKey needs { std.sys.Fs } fails { StoreError } {
+    let _ = get_api_key_by_id_at(mut db, id, now)? ?? fail StoreError.NotFound { entity: "api_key" }
+    let _ = exec_p(mut db, "UPDATE api_keys SET key_prefix = ?, key_hash = ?, revoked = 0 WHERE id = ?", [
+        bsqlite.OwnedVal.text(new_prefix),
+        bsqlite.OwnedVal.text(new_hash),
+        bsqlite.OwnedVal.text(id),
+    ])?
+    get_api_key_by_id_at(mut db, id, now)? ?? fail StoreError.NotFound { entity: "api_key" }
 }
 
 pub fn delete_api_key(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fails { StoreError } {
@@ -999,7 +1484,103 @@ pub fn delete_api_key(mut db: bsqlite.Database, id: str) needs { std.sys.Fs } fa
 }
 
 pub fn record_api_key_usage(mut db: bsqlite.Database, key_id: str, total_tokens: i64, now: i64) needs { std.sys.Fs } fails { StoreError } {
-    let _ = exec_p(mut db, "UPDATE api_keys SET tokens_used_month = tokens_used_month + ?, last_used_at = ? WHERE id = ?", [bsqlite.OwnedVal.Int(total_tokens), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.text(key_id)])?
+    let dbkt = day_bucket(now)
+    let mbkt = month_bucket(now)
+    let toks = if total_tokens < 0 { 0 } else { total_tokens }
+    let _ = exec_p(mut db, "UPDATE api_keys SET tokens_used_day = CASE WHEN day_bucket = ? THEN tokens_used_day + ? ELSE ? END, day_bucket = ?, tokens_used_month = CASE WHEN month_bucket = 0 OR month_bucket = ? THEN tokens_used_month + ? ELSE ? END, month_bucket = ?, last_used_at = ? WHERE id = ?", [
+        bsqlite.OwnedVal.Int(dbkt),
+        bsqlite.OwnedVal.Int(toks),
+        bsqlite.OwnedVal.Int(toks),
+        bsqlite.OwnedVal.Int(dbkt),
+        bsqlite.OwnedVal.Int(mbkt),
+        bsqlite.OwnedVal.Int(toks),
+        bsqlite.OwnedVal.Int(toks),
+        bsqlite.OwnedVal.Int(mbkt),
+        bsqlite.OwnedVal.Int(now),
+        bsqlite.OwnedVal.text(key_id),
+    ])?
+}
+
+// --- Audit Logs & Admin Summary ---
+
+pub fn record_audit_log(
+    mut db: bsqlite.Database,
+    id: str,
+    actor_user_id: str,
+    action: str,
+    target_id: str,
+    detail_json: str,
+    now: i64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let detail = if detail_json.trim().is_empty() { "{}" } else { detail_json }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(actor_user_id),
+        bsqlite.OwnedVal.text(action),
+        bsqlite.OwnedVal.text(target_id),
+        bsqlite.OwnedVal.text(detail),
+        bsqlite.OwnedVal.Int(now),
+    ]
+    let _ = exec_p(mut db, "INSERT INTO audit_logs (id, actor_user_id, action, target_id, detail_json, created_at) VALUES (?, ?, ?, ?, ?, ?)", params.view_of())?
+}
+
+pub fn list_audit_logs(mut db: bsqlite.Database, limit: i64) -> Vec<AuditEntry> needs { std.sys.Fs } fails { StoreError } {
+    let lim = if limit <= 0 || limit > 500 { 50 } else { limit }
+    let rows = query_p(mut db, "SELECT a.id, a.actor_user_id, COALESCE(u.username, ''), a.action, a.target_id, a.detail_json, a.created_at FROM audit_logs a LEFT JOIN users u ON u.id = a.actor_user_id ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?", [bsqlite.OwnedVal.Int(lim)])?
+    let out: Vec<AuditEntry> = []
+    for i in 0u64..rows.len() {
+        out.push(AuditEntry {
+            id: cell_str(rows, i, 0),
+            actor_user_id: cell_str(rows, i, 1),
+            actor_username: cell_str(rows, i, 2),
+            action: cell_str(rows, i, 3),
+            target_id: cell_str(rows, i, 4),
+            detail_json: cell_str(rows, i, 5),
+            created_at: cell_i64(rows, i, 6),
+        })
+    }
+    out
+}
+
+pub fn get_admin_summary(mut db: bsqlite.Database, now: i64) -> AdminSummary needs { std.sys.Fs } fails { StoreError } {
+    let u_rows = query_p(mut db, "SELECT COUNT(*), COALESCE(SUM(CASE WHEN disabled != 0 THEN 1 ELSE 0 END), 0) FROM users", [])?
+    let total_users = if u_rows.len() > 0 { cell_i64(u_rows, 0, 0) } else { 0 }
+    let disabled_users = if u_rows.len() > 0 { cell_i64(u_rows, 0, 1) } else { 0 }
+
+    let s_rows = query_p(mut db, "SELECT COUNT(*) FROM sessions WHERE expires_at > ?", [bsqlite.OwnedVal.Int(now)])?
+    let active_sessions = if s_rows.len() > 0 { cell_i64(s_rows, 0, 0) } else { 0 }
+
+    let k_rows = query_p(mut db, "SELECT COUNT(*), COALESCE(SUM(CASE WHEN revoked != 0 THEN 1 ELSE 0 END), 0) FROM api_keys", [])?
+    let total_keys = if k_rows.len() > 0 { cell_i64(k_rows, 0, 0) } else { 0 }
+    let revoked_keys = if k_rows.len() > 0 { cell_i64(k_rows, 0, 1) } else { 0 }
+
+    let n_rows = query_p(mut db, "SELECT COALESCE(SUM(CASE WHEN enabled != 0 AND status = 'online' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN enabled != 0 AND status != 'online' THEN 1 ELSE 0 END), 0), COALESCE(SUM(CASE WHEN enabled = 0 THEN 1 ELSE 0 END), 0) FROM nodes", [])?
+    let online_nodes = if n_rows.len() > 0 { cell_i64(n_rows, 0, 0) } else { 0 }
+    let offline_nodes = if n_rows.len() > 0 { cell_i64(n_rows, 0, 1) } else { 0 }
+    let disabled_nodes = if n_rows.len() > 0 { cell_i64(n_rows, 0, 2) } else { 0 }
+
+    let since = now - SECONDS_PER_DAY
+    let l_rows = query_p(mut db, "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status_code >= 400 OR error_code != '' THEN 1 ELSE 0 END), 0), COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM usage_logs WHERE created_at >= ?", [bsqlite.OwnedVal.Int(since)])?
+    let total_requests_24h = if l_rows.len() > 0 { cell_i64(l_rows, 0, 0) } else { 0 }
+    let error_requests_24h = if l_rows.len() > 0 { cell_i64(l_rows, 0, 1) } else { 0 }
+    let total_tokens_24h = if l_rows.len() > 0 { cell_i64(l_rows, 0, 2) } else { 0 }
+
+    let audit_logs = list_audit_logs(mut db, 50)?
+
+    AdminSummary {
+        total_users,
+        disabled_users,
+        active_sessions,
+        total_keys,
+        revoked_keys,
+        online_nodes,
+        offline_nodes,
+        disabled_nodes,
+        total_requests_24h,
+        error_requests_24h,
+        total_tokens_24h,
+        audit_logs,
+    }
 }
 
 // --- Usage Logs ---
@@ -1024,9 +1605,7 @@ pub fn insert_usage_log(mut db: bsqlite.Database, log: UsageLog) needs { std.sys
     let _ = exec_p(mut db, "INSERT INTO usage_logs (id, api_key_id, user_id, node_id, requested_model, served_model, prompt_tokens, completion_tokens, latency_ms, ttft_ms, status_code, streamed, error_code, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params.view_of())?
 }
 
-pub fn list_usage_logs(mut db: bsqlite.Database, limit: i64) -> Vec<UsageLog> needs { std.sys.Fs } fails { StoreError } {
-    let lim = if limit <= 0 || limit > 500 { 50 } else { limit }
-    let rows = query_p(mut db, "SELECT l.id, l.api_key_id, l.user_id, l.node_id, COALESCE(n.name, l.node_id), l.requested_model, l.served_model, l.prompt_tokens, l.completion_tokens, l.latency_ms, l.ttft_ms, l.status_code, l.streamed, l.error_code, l.created_at FROM usage_logs l LEFT JOIN nodes n ON n.id = l.node_id ORDER BY l.created_at DESC LIMIT ?", [bsqlite.OwnedVal.Int(lim)])?
+priv fn usage_logs_from_rows(rows: bsqlite.RowSet) -> Vec<UsageLog> {
     let out: Vec<UsageLog> = []
     for i in 0u64..rows.len() {
         out.push(UsageLog {
@@ -1048,6 +1627,18 @@ pub fn list_usage_logs(mut db: bsqlite.Database, limit: i64) -> Vec<UsageLog> ne
         })
     }
     out
+}
+
+pub fn list_usage_logs(mut db: bsqlite.Database, limit: i64) -> Vec<UsageLog> needs { std.sys.Fs } fails { StoreError } {
+    let lim = if limit <= 0 || limit > 500 { 50 } else { limit }
+    let rows = query_p(mut db, "SELECT l.id, l.api_key_id, l.user_id, l.node_id, COALESCE(n.name, l.node_id), l.requested_model, l.served_model, l.prompt_tokens, l.completion_tokens, l.latency_ms, l.ttft_ms, l.status_code, l.streamed, l.error_code, l.created_at FROM usage_logs l LEFT JOIN nodes n ON n.id = l.node_id ORDER BY l.created_at DESC, l.rowid DESC LIMIT ?", [bsqlite.OwnedVal.Int(lim)])?
+    usage_logs_from_rows(rows)
+}
+
+pub fn list_usage_logs_for_user(mut db: bsqlite.Database, user_id: str, limit: i64) -> Vec<UsageLog> needs { std.sys.Fs } fails { StoreError } {
+    let lim = if limit <= 0 || limit > 500 { 50 } else { limit }
+    let rows = query_p(mut db, "SELECT l.id, l.api_key_id, l.user_id, l.node_id, COALESCE(n.name, l.node_id), l.requested_model, l.served_model, l.prompt_tokens, l.completion_tokens, l.latency_ms, l.ttft_ms, l.status_code, l.streamed, l.error_code, l.created_at FROM usage_logs l LEFT JOIN nodes n ON n.id = l.node_id WHERE l.user_id = ? ORDER BY l.created_at DESC, l.rowid DESC LIMIT ?", [bsqlite.OwnedVal.text(user_id), bsqlite.OwnedVal.Int(lim)])?
+    usage_logs_from_rows(rows)
 }
 
 // --- Compute Pools & Training Jobs (Pillar 2) ---
