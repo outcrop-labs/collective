@@ -1,0 +1,351 @@
+namespace collective.core
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FileConfig {
+    // [instance]
+    pub instance_name: str = "Collective"
+    pub instance_slug: str = "outcrop-labs"
+    pub public_url: str = ""
+
+    // [server]
+    pub host: str = "0.0.0.0"
+    pub port: u16 = 8080u16
+    pub db_path: str = "./collective.db"
+    pub assets_dir: str = "./assets"
+    pub trusted_proxies: Vec<str> = []
+    pub allow_private_nodes: bool = true
+
+    // [security]
+    pub admin_user: str = ""
+    pub admin_pass: str = ""
+    pub setup_token: str = ""
+    pub session_ttl_hours: i64 = 168
+
+    // [routing]
+    pub default_strategy: str = "balanced"
+    pub max_fallbacks: u64 = 3u64
+    pub upstream_timeout_ms: i64 = 120_000
+    pub stale_node_seconds: i64 = 60
+}
+
+pub fn FileConfig.default() -> FileConfig {
+    FileConfig {}
+}
+
+priv fn strip_toml_comment(line: str) -> str {
+    let bytes: [u8] = line
+    let in_double: bool = false
+    let in_single: bool = false
+    let escaped: bool = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+        } else if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == '#' {
+            return line[0..i].clone()
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+priv fn has_unclosed_bracket(val: str) -> bool {
+    let bytes: [u8] = val
+    let in_double: bool = false
+    let in_single: bool = false
+    let escaped: bool = false
+    let depth: i64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+        } else if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == '[' {
+            depth += 1
+        } else if b == ']' && depth > 0 {
+            depth -= 1
+        }
+        i += 1
+    }
+    depth > 0
+}
+
+priv fn unquote_toml_str(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        let inner: [u8] = s[1..s.len() - 1]
+        let buf = std.bytes.Bytes.with_capacity(inner.len())
+        let i: u64 = 0
+        while i < inner.len() {
+            let b = inner[i]
+            if b == '\\' && i + 1 < inner.len() {
+                let nxt = inner[i + 1]
+                if nxt == '"' {
+                    buf.push_byte('"')
+                } else if nxt == '\\' {
+                    buf.push_byte('\\')
+                } else if nxt == 'n' {
+                    buf.push_byte('\n')
+                } else if nxt == 'r' {
+                    buf.push_byte('\r')
+                } else if nxt == 't' {
+                    buf.push_byte('\t')
+                } else {
+                    buf.push_byte(nxt)
+                }
+                i += 2
+            } else {
+                buf.push_byte(b)
+                i += 1
+            }
+        }
+        return (try buf.to_str()).ok() ?? s[1..s.len() - 1].clone()
+    }
+    if s.len() >= 2 && s.starts_with("'") && s.ends_with("'") {
+        return s[1..s.len() - 1].clone()
+    }
+    s.clone()
+}
+
+priv fn parse_toml_bool(raw: str) -> Option<bool> {
+    let low = std.text.ascii_lower_str(unquote_toml_str(raw).trim())
+    if low == "true" || low == "1" || low == "yes" {
+        return .Some(true)
+    }
+    if low == "false" || low == "0" || low == "no" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn parse_toml_i64(raw: str) -> Option<i64> {
+    let cleaned = unquote_toml_str(raw).trim().replace("_", "")
+    if cleaned.is_empty() {
+        return .None
+    }
+    (try std.num.parse_i64(cleaned)).ok()
+}
+
+pub fn parse_string_list(raw: str) -> Vec<str> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return []
+    }
+    let body = if s.len() >= 2 && s.starts_with("[") && s.ends_with("]") {
+        s[1..s.len() - 1].trim()
+    } else {
+        unquote_toml_str(s)
+    }
+    if body.is_empty() {
+        return []
+    }
+
+    let bytes: [u8] = body
+    let items: Vec<str> = []
+    let start: u64 = 0
+    let in_double: bool = false
+    let in_single: bool = false
+    let escaped: bool = false
+    let i: u64 = 0
+
+    while i < bytes.len() {
+        let b = bytes[i]
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+        } else if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == ',' {
+            let tok = unquote_toml_str(body[start..i]).trim()
+            if !tok.is_empty() {
+                items.push(tok)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+
+    if start <= bytes.len() {
+        let tail = unquote_toml_str(body[start..bytes.len()]).trim()
+        if !tail.is_empty() {
+            items.push(tail)
+        }
+    }
+    items
+}
+
+priv fn apply_toml_kv(mut cfg: FileConfig, section: str, key: str, val: str) {
+    let sec = std.text.ascii_lower_str(section.trim())
+    let k = std.text.ascii_lower_str(key.trim())
+
+    if sec == "instance" || (sec.is_empty() && (k == "instance_name" || k == "instance_slug" || k == "public_url")) {
+        if k == "name" || k == "instance_name" {
+            let v = unquote_toml_str(val).trim()
+            if !v.is_empty() { cfg.instance_name = v }
+        } else if k == "slug" || k == "instance_slug" {
+            let v = unquote_toml_str(val).trim()
+            if !v.is_empty() { cfg.instance_slug = v }
+        } else if k == "public_url" {
+            cfg.public_url = unquote_toml_str(val).trim()
+        }
+    } else if sec == "server" || sec.is_empty() {
+        if k == "host" {
+            let v = unquote_toml_str(val).trim()
+            if !v.is_empty() { cfg.host = v }
+        } else if k == "port" {
+            if parse_toml_i64(val) is .Some(p) {
+                if p >= 1 && p <= 65535 {
+                    cfg.port = p.to_u16()
+                }
+            }
+        } else if k == "db_path" {
+            let v = unquote_toml_str(val).trim()
+            if !v.is_empty() { cfg.db_path = v }
+        } else if k == "assets_dir" {
+            let v = unquote_toml_str(val).trim()
+            if !v.is_empty() { cfg.assets_dir = v }
+        } else if k == "trusted_proxies" {
+            cfg.trusted_proxies = parse_string_list(val)
+        } else if k == "allow_private_nodes" {
+            if parse_toml_bool(val) is .Some(b) {
+                cfg.allow_private_nodes = b
+            }
+        }
+    }
+
+    if sec == "security" || sec.is_empty() {
+        if k == "admin_user" {
+            cfg.admin_user = unquote_toml_str(val).trim()
+        } else if k == "admin_pass" {
+            cfg.admin_pass = unquote_toml_str(val)
+        } else if k == "setup_token" {
+            cfg.setup_token = unquote_toml_str(val).trim()
+        } else if k == "session_ttl_hours" {
+            if parse_toml_i64(val) is .Some(h) {
+                if h > 0 {
+                    cfg.session_ttl_hours = h
+                }
+            }
+        }
+    }
+
+    if sec == "routing" || sec.is_empty() {
+        if k == "default_strategy" {
+            let s = std.text.ascii_lower_str(unquote_toml_str(val).trim())
+            if s == "balanced" || s == "lowest_latency" || s == "priority" || s == "random" {
+                cfg.default_strategy = s
+            }
+        } else if k == "max_fallbacks" {
+            if parse_toml_i64(val) is .Some(n) {
+                if n >= 0 {
+                    cfg.max_fallbacks = n.to_u64()
+                }
+            }
+        } else if k == "upstream_timeout_ms" {
+            if parse_toml_i64(val) is .Some(ms) {
+                if ms > 0 {
+                    cfg.upstream_timeout_ms = ms
+                }
+            }
+        } else if k == "stale_node_seconds" {
+            if parse_toml_i64(val) is .Some(secs) {
+                if secs >= 0 {
+                    cfg.stale_node_seconds = secs
+                }
+            }
+        }
+    }
+}
+
+pub fn parse_collective_toml(text: str) -> FileConfig {
+    let cfg = FileConfig {}
+    let section: str = ""
+    let lines = text.lines()
+    let i: u64 = 0
+
+    while i < lines.len() {
+        let clean = strip_toml_comment(lines[i]).trim()
+        i += 1
+        if clean.is_empty() {
+            continue
+        }
+        if clean.starts_with("[") && clean.ends_with("]") && clean.len() >= 2 {
+            section = clean[1..clean.len() - 1].trim()
+            continue
+        }
+        let eq_pos = match (try clean.find("=")) {
+            .Ok(pos) => pos,
+            .Err(_) => continue,
+        }
+        let key = clean[0..eq_pos].trim()
+        if key.is_empty() {
+            continue
+        }
+        let val = clean[eq_pos + 1..clean.len()].trim()
+        while val.starts_with("[") && has_unclosed_bracket(val) && i < lines.len() {
+            let next_part = strip_toml_comment(lines[i]).trim()
+            i += 1
+            if !next_part.is_empty() {
+                val.push(" ")
+                val.push(next_part)
+            }
+        }
+        apply_toml_kv(mut cfg, section, key, val)
+    }
+    cfg
+}
+
+pub fn load_server_config(toml_path: str) -> FileConfig needs { std.sys.Fs } {
+    let path = toml_path.trim()
+    if path.is_empty() {
+        return FileConfig {}
+    }
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) {
+        return FileConfig {}
+    }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    match text_opt {
+        .Some(text) => parse_collective_toml(text),
+        .None => FileConfig {},
+    }
+}

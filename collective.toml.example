@@ -1,5 +1,6 @@
 # Outcrop Labs // Collective — Server Configuration
-# Copy to collective.toml or configure via COLLECTIVE_* environment variables.
+# Copy to collective.toml (or set COLLECTIVE_CONFIG=/path/to/collective.toml).
+# Precedence: COLLECTIVE_* environment variables override values in this file.
 
 [instance]
 name = "Collective"
@@ -10,15 +11,26 @@ public_url = "http://localhost:8080"
 host = "0.0.0.0"
 port = 8080
 db_path = "./collective.db"
+assets_dir = "./assets"
+# Socket peer IPs trusted to supply X-Forwarded-For / X-Real-IP headers for allowed_ips checks.
+# Leave empty when exposed directly to prevent X-Forwarded-For spoofing.
+trusted_proxies = []
+# Allow direct GPU node URLs pointing at loopback or RFC1918/private addresses (LAN/Tailscale).
+# Set to false on public multi-tenant hubs to restrict direct nodes to public IPs.
+allow_private_nodes = true
 
 [security]
-# Optional initial founder credentials (if DB has zero users).
-# If unset, the server prints a one-time founder setup token on stdout.
+# Optional headless founder bootstrap when the SQLite database has zero users.
+# If unset, a one-time founder setup token is printed to stdout on first boot.
 # admin_user = "founder"
 # admin_pass = "change-me"
+# setup_token = "COL-XXXX-XXXX-XXXX"
 session_ttl_hours = 168
 
 [routing]
+# Candidate scoring mode: "balanced", "lowest_latency", "priority", or "random".
 default_strategy = "balanced"
 max_fallbacks = 3
 upstream_timeout_ms = 120000
+# Seconds without a heartbeat before a tunnel node is marked offline.
+stale_node_seconds = 60

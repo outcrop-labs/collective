@@ -9,7 +9,7 @@ test "ui renders headerless toolbars, standard vs advanced disclosure, modals, a
     let _ = apply_response(mut s, UiApiResponse {
         tag: "instance",
         status: 200,
-        body: r#"{"instance_id":"i1","name":"Outcrop <West>","slug":"outcrop-west","public_url":"http://localhost:8787","ed25519_pub_hex":"deadbeef","org":"Outcrop Labs","version":"0.2.0","setup_required":true}"#,
+        body: r#"{"instance_id":"i1","name":"Outcrop <West>","slug":"outcrop-west","public_url":"http://localhost:8787","ed25519_pub_hex":"deadbeef","org":"Outcrop Labs","version":"0.2.1","setup_required":true}"#,
     })
     let auth_html = render_app(s)
     assert auth_html.contains("Initialize node")
@@ -244,7 +244,7 @@ test "settings show one personal section at a time even for administrators" {
             assert html.contains("Shift+A")
         } else {
             assert html.contains("About Collective")
-            assert html.contains("v0.2.0")
+            assert html.contains("v0.2.1")
             assert html.contains("class=\"about-credit muted\"")
             assert html.contains("MIT + NO CLAUDE (MITNC-1.0)")
             assert html.contains("SEIZE THE MEANS OF COMPUTE")
@@ -405,6 +405,7 @@ test "instance updates refresh About and defaults apply to new playground chats"
     let _ = apply_event(mut s, UiEvent { kind: "action", name: "clear_chat" })
     assert !s.pg_stream
     s.pg_model = "test"
+    s.catalog = [CatalogModel { id: "test", online_nodes: 1 }]
     let chat: Map<str, str> = Map.new()
     chat.insert("prompt", "ping")
     let send = apply_event(mut s, UiEvent { kind: "submit", name: "playground_send", fields: chat })
@@ -658,4 +659,161 @@ test "delegated invite access opens Admin without requesting or rendering a user
     let _ = apply_event(mut s, UiEvent { kind: "action", name: "admin_subtab", arg: "instance" })
     assert render_app(s).contains("Instance identity")
     assert !render_app(s).contains("update_instance")
+}
+
+test "Playground streams reasoning first, escapes fenced code and drops empty replies" {
+    let s = UiState.new()
+    s.me = .Some(User { id: "tester" })
+    s.tab = "playground"
+    s.catalog = [CatalogModel { id: "unavailable" }]
+    assert render_app(s).contains("title=\"Send prompt (Ctrl+Enter)\" disabled")
+    s.catalog.push(CatalogModel { id: "muse-glimmer", online_nodes: 1 })
+    let fields: Map<str, str> = Map.new()
+    fields.insert("prompt", "Show code")
+    let send = apply_event(mut s, UiEvent { kind: "submit", name: "playground_send", fields: fields.clone() })
+    assert send[0].kind == "stream_chat"
+    assert send[0].body.contains("muse-glimmer")
+    assert !send[0].body.contains("max_tokens") && !send[0].body.contains("temperature") && !send[0].body.contains("reasoning_effort")
+    let waiting = render_app(s)
+    assert waiting.contains("data-action=\"stop_stream\"") && waiting.contains("Thinking")
+    let trace: Map<str, str> = Map.new()
+    trace.insert("reasoning", "Reason <one>")
+    let _ = apply_event(mut s, UiEvent { kind: "stream_chunk", fields: trace })
+    let thinking = render_app(s)
+    assert thinking.contains("<details class=\"pg-reasoning\"")
+    assert thinking.contains("Reason &lt;one&gt;")
+    assert s.pg_messages[1].content.is_empty()
+    let _ = apply_event(mut s, UiEvent { kind: "stream_chunk", value: "First <img>\n```html\n<script>alert(1)</script>\n```\nLast & done" })
+    let _ = apply_event(mut s, UiEvent { kind: "stream_done" })
+    let html = render_app(s)
+    assert html.contains("Thought trace") && html.contains("First &lt;img&gt;")
+    assert html.contains("<pre class=\"pg-code\"><code>&lt;script&gt;alert(1)&lt;/script&gt;</code></pre>")
+    assert !html.contains("<script>") && html.contains("Last &amp; done")
+    assert !html.contains("Telemetry") && !html.contains("telemetry")
+    let next = apply_event(mut s, UiEvent { kind: "submit", name: "playground_send", fields: fields.clone() })
+    assert !next[0].body.contains("Reason <one>")
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "stop_stream" })
+    assert !s.pg_streaming && s.pg_messages.len() == 3
+    let _ = apply_event(mut s, UiEvent { kind: "stream_chunk", value: "late" })
+    assert s.pg_messages[2].content == "Show code"
+    let _ = apply_event(mut s, UiEvent { kind: "submit", name: "playground_send", fields: fields.clone() })
+    let _ = apply_event(mut s, UiEvent { kind: "stream_error", value: "Request failed" })
+    assert s.pg_messages.len() == 4 && !s.pg_streaming
+    let _ = apply_event(mut s, UiEvent { kind: "submit", name: "playground_send", fields })
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "clear_chat" })
+    assert !s.pg_streaming && s.pg_messages.is_empty()
+}
+
+test "Playground saves per-account optional parameters as numeric request fields" {
+    let s = UiState.new()
+    s.me = .Some(User { id: "tester" })
+    s.tab = "playground"
+    s.pg_show_params = true
+    s.catalog = [CatalogModel { id: "muse-glimmer", online_nodes: 1 }]
+    let defaults: Map<str, str> = Map.new()
+    defaults.insert("max_tokens", "8192")
+    defaults.insert("temperature", "0.25")
+    defaults.insert("reasoning_effort", "xhigh")
+    let cmds = apply_event(mut s, UiEvent { kind: "submit", name: "playground_defaults", fields: defaults })
+    assert cmds[0].tag == "playground_tester"
+    let _ = apply_event(mut s, UiEvent { kind: "load_playground", value: cmds[0].text.clone() })
+    assert render_app(s).contains("value=\"xhigh\" selected")
+    let prompt: Map<str, str> = Map.new()
+    prompt.insert("prompt", "test")
+    let send = apply_event(mut s, UiEvent { kind: "submit", name: "playground_send", fields: prompt })
+    assert send[0].body.contains("\"max_tokens\":8192")
+    assert send[0].body.contains("\"temperature\":0.25")
+    assert send[0].body.contains("\"reasoning_effort\":\"xhigh\"")
+}
+
+test "Compute lists pools and includes the requested pool in training jobs" {
+    let s = UiState.new()
+    s.me = .Some(User { role: "admin" })
+    s.tab = "compute"
+    s.modal = "create_job"
+    let empty = render_app(s)
+    assert empty.contains("No compute pools yet") && !empty.contains("name=\"pool_id\"")
+    s.pools = [ComputePool { id: "pool-1", name: "Team <A>", description: "Fine-tuning", visibility: "private" }]
+    let html = render_app(s)
+    assert html.contains("Team &lt;A&gt;") && html.contains("Fine-tuning") && html.contains("private")
+    assert html.contains("Copy pool ID") && html.contains("<select name=\"pool_id\">")
+    assert html.contains("<option value=\"pool-1\">")
+    assert !html.contains("Telemetry") && !html.contains("telemetry")
+    let fields: Map<str, str> = Map.new()
+    fields.insert("pool_id", "pool-1")
+    let create = apply_event(mut s, UiEvent { kind: "submit", name: "create_job", fields })
+    assert create[0].body.contains("\"pool_id\":\"pool-1\"")
+}
+
+test "Node inspector edits direct nodes and model capabilities with encoded URLs" {
+    let s = UiState.new()
+    s.me = .Some(User { role: "admin" })
+    s.tab = "nodes"
+    let _ = apply_response(mut s, UiApiResponse {
+        tag: "nodes", status: 200,
+        body: r#"[{"id":"n/1","owner_user_id":"ops","name":"West","backend_type":"vllm","endpoint_url":"http://worker","has_upstream_key":true,"models":[{"id":"m|1","upstream_model_id":"labs/model","public_model_id":"alias","supports_reasoning":true,"supports_vision":true,"context_length":1048576}],"gpus":[{"vendor":"AMD","gpu_uuid":"GPU-1"}]}]"#,
+    })
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "select_node", arg: "n/1" })
+    let html = render_app(s)
+    assert html.contains("data-form=\"update_node\"") && html.contains("name=\"clear_upstream_api_key\"")
+    assert html.contains("name=\"endpoint_url\"") && html.contains("max=\"1000\"")
+    assert html.contains("Edit model") && html.contains("Reasoning") && html.contains("AMD")
+    assert !html.contains("Telemetry") && !html.contains("telemetry")
+    let fields: Map<str, str> = Map.new()
+    fields.insert("name", "West")
+    fields.insert("priority", "1000")
+    fields.insert("clear_upstream_api_key", "1")
+    fields.insert("upstream_api_key", "ignored")
+    let patch = apply_event(mut s, UiEvent { kind: "submit", name: "update_node", arg: "n/1", fields })
+    assert patch[0].url == "/api/v1/nodes/n%2F1" && patch[0].method == "PATCH"
+    assert patch[0].body.contains("\"clear_upstream_api_key\":true") && !patch[0].body.contains("ignored")
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "open_modal_arg", arg: "edit_model|m|1" })
+    let form = render_app(s)
+    assert form.contains("data-form=\"edit_model\"") && form.contains("value=\"labs/model\" readonly")
+    assert form.contains("value=\"1048576\"") && form.contains("name=\"supports_tools\"")
+    let edit: Map<str, str> = Map.new()
+    edit.insert("upstream_model_id", "labs/model")
+    edit.insert("context_length", "460800")
+    edit.insert("enabled", "0")
+    edit.insert("supports_streaming", "0")
+    let post = apply_event(mut s, UiEvent { kind: "submit", name: "edit_model", arg: "n/1", fields: edit })
+    assert post[0].url == "/api/v1/nodes/n%2F1/models" && post[0].method == "POST"
+    assert post[0].body.contains("\"context_length\":460800")
+    assert post[0].body.contains("\"enabled\":false") && post[0].body.contains("\"supports_streaming\":false")
+    s.me = .Some(User { id: "other" })
+    s.modal = ""
+    assert !render_app(s).contains("data-form=\"update_node\"")
+}
+
+test "Identity avoids duplicate API suffixes and copied shell JSON quotes model names" {
+    let s = UiState.new()
+    s.me = .Some(User { role: "admin" })
+    s.tab = "settings"
+    s.settings_subtab = "about"
+    s.instance.public_url = "https://example.org/v1/"
+    assert render_app(s).contains("data-arg=\"https://example.org/v1\"")
+    s.instance.public_url = "https://example.org/v1"
+    assert !render_app(s).contains("/v1/v1")
+    s.tab = "models"
+    s.catalog = [CatalogModel { id: "team's \"model\"" }]
+    s.selected_model_id = "team's \"model\""
+    assert render_app(s).contains("team&#39;\\&#39;&#39;s \\&quot;model\\&quot;")
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "confirm_delete", arg: "delete_node|n?1|West | East" })
+    assert render_app(s).contains("West | East")
+    let cmds = apply_event(mut s, UiEvent { kind: "action", name: "execute_confirmed_delete" })
+    assert cmds[0].url == "/api/v1/nodes/n%3F1"
+}
+
+test "Navigation clears one-time values including on an Admin section change" {
+    let s = UiState.new()
+    s.me = .Some(User { role: "admin" })
+    s.tab = "keys"
+    s.revealed_secret_key = "secret"
+    s.revealed_agent_token = "agent"
+    s.revealed_invite_code = "invite"
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "nav", arg: "admin" })
+    assert s.revealed_secret_key.is_empty() && s.revealed_agent_token.is_empty() && s.revealed_invite_code.is_empty()
+    s.revealed_invite_code = "invite"
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "admin_subtab", arg: "users" })
+    assert s.revealed_invite_code.is_empty()
 }

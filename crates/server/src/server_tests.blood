@@ -8,7 +8,10 @@ test "json helpers rewrite model and extract usage" {
     assert parsed.fallback_models.len() == 1
     assert parsed.fallback_models[0] == "qwen-32b"
 
-    let rewritten = rewrite_model_field(body, "nemochonk-flash-422b")
+    let rewritten = match prepare_openai_upstream_body(body, "nemochonk-flash-422b", false, 0) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
     let parsed2 = parse_openai_request(rewritten)?
     assert parsed2.model == "nemochonk-flash-422b"
     assert parsed2.stream
@@ -19,17 +22,17 @@ test "json helpers rewrite model and extract usage" {
     assert tok.1 == 28
 
     let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":11}}\n\ndata: [DONE]\n\n"
-    let stok = extract_usage_from_sse(sse)
-    assert stok.0 == 9
-    assert stok.1 == 11
+    let (_, spt, sct) = extract_usage_from_sse_buffered("", sse, true)
+    assert spt == 9
+    assert sct == 11
 
-    let oai_models = parse_discovered_models(r#"{"data":[{"id":"qwen-32b"},{"id":"llama-70b"}]}"#)
+    let oai_models = parse_discovered_models_v2(r#"{"data":[{"id":"qwen-32b"},{"id":"llama-70b"}]}"#)
     assert oai_models.len() == 2
-    assert oai_models[0] == "qwen-32b"
+    assert oai_models[0].upstream_model_id == "qwen-32b"
 
-    let ollama_models = parse_discovered_models(r#"{"models":[{"name":"deepseek-r1:32b"}]}"#)
+    let ollama_models = parse_discovered_models_v2(r#"{"models":[{"name":"deepseek-r1:32b"}]}"#)
     assert ollama_models.len() == 1
-    assert ollama_models[0] == "deepseek-r1:32b"
+    assert ollama_models[0].upstream_model_id == "deepseek-r1:32b"
 
     let p_mt = parse_openai_request(r#"{"model":"qwen-32b","max_tokens":512,"max_completion_tokens":null}"#)?
     assert p_mt.max_tokens == 512
@@ -397,11 +400,13 @@ test "RBAC, invite preset permissions, admin user management, last-admin safety,
         assert srv.call(http.TestReq.patch("/api/v1/nodes/${a_node.node.id}").bearer(bob_login.token).body_json(r#"{"name":"stolen"}"#)).status == 403
         assert srv.call(http.TestReq.delete("/api/v1/nodes/${a_node.node.id}").bearer(bob_login.token)).status == 403
 
-        // Delegated inviters can manage codes without access to the user directory.
-        assert srv.call(http.TestReq.patch("/api/v1/users/${bob_u.id}").bearer(founder.token).body_json(r#"{"custom_permissions":true,"permissions":["invites:manage"]}"#)).status == 200
+        // Delegated inviters can manage codes within their own scopes without access to the user directory.
+        assert srv.call(http.TestReq.patch("/api/v1/users/${bob_u.id}").bearer(founder.token).body_json(r#"{"custom_permissions":true,"permissions":["invites:manage","inference:use","models:read","keys:manage","nodes:manage","compute:manage"]}"#)).status == 200
         assert srv.call(http.TestReq.get("/api/v1/admin/summary").bearer(bob_login.token)).status == 200
         assert srv.call(http.TestReq.get("/api/v1/users").bearer(bob_login.token)).status == 403
         assert srv.call(http.TestReq.get("/api/v1/invites").bearer(bob_login.token)).status == 200
+        assert srv.call(http.TestReq.post("/api/v1/invites").bearer(bob_login.token).body_json(r#"{"role":"admin"}"#)).status == 403
+        assert srv.call(http.TestReq.post("/api/v1/invites").bearer(bob_login.token).body_json(r#"{"permissions":["users:manage"]}"#)).status == 403
         let delegated = srv.call(http.TestReq.post("/api/v1/invites").bearer(bob_login.token).body_json(r#"{}"#))
         assert delegated.status == 201
         let delegated_code = delegated.json<collective.core.Invite>()?.code
@@ -443,18 +448,18 @@ test "RBAC, invite preset permissions, admin user management, last-admin safety,
         assert alice_dis.active_sessions == 0
         assert srv.call(http.TestReq.get("/api/v1/auth/me").bearer(a_login4.token)).status == 401
 
-        // Delete alice (removes user, sessions, keys)
+        // Delete alice (cascades user, sessions, keys, and nodes)
         assert srv.call(http.TestReq.delete("/api/v1/users/${alice_u.id}").bearer(founder.token)).status == 200
         let remaining_keys = srv.call(http.TestReq.get("/api/v1/keys").bearer(founder.token)).json<Vec<collective.core.ApiKey>>()?
         assert remaining_keys.len() == 0
 
-        // Admin summary reflects counts and audit trail
+        // Admin summary reflects counts (Alice's online node cascaded -> online_nodes == 0) and audit trail
         let r_sum = srv.call(http.TestReq.get("/api/v1/admin/summary").bearer(founder.token))
         assert r_sum.status == 200
         let summary = r_sum.json<collective.core.AdminSummary>()?
         assert summary.total_users == 3
         assert summary.disabled_users == 0
-        assert summary.online_nodes == 1
+        assert summary.online_nodes == 0
         assert summary.audit_logs.len() >= 6
         assert summary.audit_logs[0].action == "user.delete"
         assert summary.audit_logs[0].actor_username == "founder"
@@ -468,7 +473,10 @@ test "fine-grained API key permissions, scopes, filters, quotas, reset_usage, an
         http.SseHub.None,
         http.WorkerLane.None,
         http.PipeLane.None,
-        CollectiveExchange(ServerLaunchConfig { db_path: ":memory:" }),
+        CollectiveExchange(ServerLaunchConfig {
+            db_path: ":memory:",
+            trusted_proxies: ["198.51.100.1"],
+        }),
     } {
         let srv = http.TestServer.new()?
 
@@ -517,6 +525,8 @@ test "fine-grained API key permissions, scopes, filters, quotas, reset_usage, an
         let _ = srv.call(http.TestReq.post("/api/v1/nodes/${n_a.node.id}/models").bearer(admin.token).json(collective.core.UpsertModelRequest {
             upstream_model_id: "nomic-embed",
             public_model_id: "nomic-embed",
+            supports_completions: false,
+            supports_embeddings: true,
         }))
         let _ = srv.call(http.TestReq.post("/api/v1/nodes/${n_b.node.id}/models").bearer(admin.token).json(collective.core.UpsertModelRequest {
             upstream_model_id: "llama-70b",
@@ -567,9 +577,10 @@ test "fine-grained API key permissions, scopes, filters, quotas, reset_usage, an
         })).json<collective.core.ApiKeyCreated>()?
         assert k_pol.api_key.description == "Strict production key"
 
-        // IP check on /v1/models and /v1/chat/completions
+        // Right-to-left XFF check with trusted_proxies = ["198.51.100.1"]
         assert srv.call(http.TestReq.get("/v1/models").bearer(k_pol.secret_key)).status == 403
-        assert srv.call(http.TestReq.get("/v1/models").bearer(k_pol.secret_key).header("X-Forwarded-For", "198.51.100.1, 10.0.1.5")).status == 403
+        assert srv.call(http.TestReq.get("/v1/models").bearer(k_pol.secret_key).header("X-Forwarded-For", "10.0.1.5, 198.51.100.2")).status == 403
+        assert srv.call(http.TestReq.get("/v1/models").bearer(k_pol.secret_key).header("X-Forwarded-For", "10.0.1.42, 198.51.100.1")).status == 200
         let r_pol_mods = srv.call(http.TestReq.get("/v1/models").bearer(k_pol.secret_key).header("X-Real-IP", "203.0.113.9"))
         assert r_pol_mods.status == 200
         let pol_mods = r_pol_mods.json<collective.core.OpenAiModelList>()?
@@ -577,14 +588,14 @@ test "fine-grained API key permissions, scopes, filters, quotas, reset_usage, an
         assert pol_mods.data.len() == 2
 
         // blocked_models denies llama-70b even though allowed_models has "*"
-        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_pol.secret_key).header("X-Forwarded-For", "10.0.1.42").body_json(r#"{"model":"llama-70b","messages":[]}"#)).status == 403
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_pol.secret_key).header("X-Forwarded-For", "10.0.1.42, 198.51.100.1").body_json(r#"{"model":"llama-70b","messages":[]}"#)).status == 403
 
         // allow_streaming=false denies stream=true
-        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_pol.secret_key).header("X-Forwarded-For", "10.0.1.42").body_json(r#"{"model":"qwen-32b","stream":true,"messages":[]}"#)).status == 403
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_pol.secret_key).header("X-Forwarded-For", "10.0.1.42, 198.51.100.1").body_json(r#"{"model":"qwen-32b","stream":true,"messages":[]}"#)).status == 403
 
         // max_tokens_per_request denies both max_tokens and max_completion_tokens > 128
-        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_pol.secret_key).header("X-Forwarded-For", "10.0.1.42").body_json(r#"{"model":"qwen-32b","max_tokens":200,"messages":[]}"#)).status == 403
-        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_pol.secret_key).header("X-Forwarded-For", "10.0.1.42").body_json(r#"{"model":"qwen-32b","max_completion_tokens":200,"messages":[]}"#)).status == 403
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_pol.secret_key).header("X-Forwarded-For", "10.0.1.42, 198.51.100.1").body_json(r#"{"model":"qwen-32b","max_tokens":200,"messages":[]}"#)).status == 403
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_pol.secret_key).header("X-Forwarded-For", "10.0.1.42, 198.51.100.1").body_json(r#"{"model":"qwen-32b","max_completion_tokens":200,"messages":[]}"#)).status == 403
 
         // Valid request routes to spark-a (NOT higher-priority peer-fed) and records 15 tokens
         let r_ok1 = srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_pol.secret_key).header("X-Forwarded-For", "10.0.1.42, 198.51.100.1").body_json(r#"{"model":"qwen-32b","max_tokens":128,"messages":[]}"#))
@@ -603,10 +614,8 @@ test "fine-grained API key permissions, scopes, filters, quotas, reset_usage, an
         assert k_after_reset.daily_token_limit == 100
         assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(k_pol.secret_key).header("X-Real-IP", "203.0.113.9").body_json(r#"{"model":"qwen-32b","messages":[]}"#)).status == 200
 
-        // 5. Key rotation: revoke key, rotate it -> old secret 401, new secret 200 and revoked=false
-        assert srv.call(http.TestReq.patch("/api/v1/keys/${k_pol.api_key.id}").bearer(admin.token).body_json(r#"{"revoked":true}"#)).status == 200
-        assert srv.call(http.TestReq.get("/v1/models").bearer(k_pol.secret_key).header("X-Real-IP", "203.0.113.9")).status == 401
-
+        // 5. Key rotation: rotating an active key returns 200 and invalidates old secret;
+        //    rotating a revoked key returns 400.
         let r_rot = srv.call(http.TestReq.post("/api/v1/keys/${k_pol.api_key.id}/rotate").bearer(admin.token))
         assert r_rot.status == 200
         let rotated = r_rot.json<collective.core.ApiKeyCreated>()?
@@ -615,6 +624,10 @@ test "fine-grained API key permissions, scopes, filters, quotas, reset_usage, an
         assert rotated.secret_key != k_pol.secret_key
         assert srv.call(http.TestReq.get("/v1/models").bearer(k_pol.secret_key).header("X-Real-IP", "203.0.113.9")).status == 401
         assert srv.call(http.TestReq.get("/v1/models").bearer(rotated.secret_key).header("X-Real-IP", "203.0.113.9")).status == 200
+
+        assert srv.call(http.TestReq.patch("/api/v1/keys/${k_pol.api_key.id}").bearer(admin.token).body_json(r#"{"revoked":true}"#)).status == 200
+        assert srv.call(http.TestReq.get("/v1/models").bearer(rotated.secret_key).header("X-Real-IP", "203.0.113.9")).status == 401
+        assert srv.call(http.TestReq.post("/api/v1/keys/${k_pol.api_key.id}/rotate").bearer(admin.token)).status == 400
 
         // 6. User monthly_token_limit enforcement across session + API key, usage log scoping, and disabled owner
         let dev_key = srv.call(http.TestReq.post("/api/v1/keys").bearer(dev.token).json(collective.core.CreateApiKeyRequest {
@@ -645,5 +658,991 @@ test "fine-grained API key permissions, scopes, filters, quotas, reset_usage, an
         assert srv.call(http.TestReq.patch("/api/v1/users/${dev_u.id}").bearer(admin.token).body_json(r#"{"disabled":true}"#)).status == 200
         assert srv.call(http.TestReq.get("/v1/models").bearer(dev_key.secret_key)).status == 403
         assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(dev_key.secret_key).body_json(r#"{"model":"qwen-32b","messages":[]}"#)).status == 403
+    }
+}
+
+test "v0.2.1 json_helpers: model metadata, upstream body prep, buffered SSE usage, SSRF, and trusted proxies" {
+    // 1. parse_discovered_models_v2 (OpenAI rich metadata + capabilities array + Ollama /api/tags)
+    let oai_raw = r#"{"data":[
+        {"id":"qwen3-vl-72b","max_model_len":131072,"capabilities":{"tools":true,"vision":true,"reasoning":true}},
+        {"id":"bge-m3","capabilities":["embedding"],"context_window":8192},
+        {"id":"gemma-3","capabilities":{"limits":{"context_window":65536}},"architecture":{"input_modalities":["text","image"]}}
+    ]}"#
+    let v2 = parse_discovered_models_v2(oai_raw)
+    assert v2.len() == 3
+    assert v2[0].upstream_model_id == "qwen3-vl-72b"
+    assert v2[0].context_length == 131072
+    assert v2[0].supports_tools && v2[0].supports_vision && v2[0].supports_reasoning && v2[0].supports_completions
+    assert v2[1].upstream_model_id == "bge-m3"
+    assert v2[1].context_length == 8192
+    assert v2[1].supports_embeddings && !v2[1].supports_completions
+    assert v2[2].upstream_model_id == "gemma-3"
+    assert v2[2].context_length == 65536
+    assert v2[2].supports_vision
+
+    let tags_raw = r#"{"models":[{"name":"deepseek-r1:70b"}]}"#
+    let v2_tags = parse_discovered_models_v2(tags_raw)
+    assert v2_tags.len() == 1
+    assert v2_tags[0].upstream_model_id == "deepseek-r1:70b"
+    assert v2_tags[0].context_length == 32768
+
+    // 2. parse_ollama_show_metadata
+    let show_chat = parse_ollama_show_metadata(
+        "qwen3:32b",
+        r#"{"capabilities":["completion","tools","vision","thinking"],"model_info":{"qwen3.context_length":65536}}"#,
+    )
+    assert show_chat.upstream_model_id == "qwen3:32b"
+    assert show_chat.context_length == 65536
+    assert show_chat.supports_completions && show_chat.supports_tools && show_chat.supports_vision && show_chat.supports_reasoning
+    assert !show_chat.supports_embeddings
+
+    let show_emb = parse_ollama_show_metadata(
+        "nomic-embed-text",
+        r#"{"capabilities":["embedding"],"model_info":{"nomic-bert.context_length":8192}}"#,
+    )
+    assert show_emb.context_length == 8192
+    assert show_emb.supports_embeddings && !show_emb.supports_completions
+
+    // 3. prepare_openai_upstream_body
+    assert prepare_openai_upstream_body("", "m", false, 0) is .Err(_)
+    assert prepare_openai_upstream_body("[]", "m", false, 0) is .Err(_)
+    assert prepare_openai_upstream_body("{bad", "m", false, 0) is .Err(_)
+    assert prepare_openai_upstream_body(r#"{"model":"a"} trailing"#, "m", false, 0) is .Err(_)
+
+    let prep_stream = match prepare_openai_upstream_body(
+        r#"{"model":"old","model":"dup","stream":true,"stream_options":{"include_usage":false,"foo":1},"max_tokens":null,"messages":[]}"#,
+        "real-upstream-70b",
+        true,
+        256,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => { assert false; e },
+    }
+    assert prep_stream.contains(r#""model":"real-upstream-70b""#)
+    assert !prep_stream.contains(r#""old""#) && !prep_stream.contains(r#""dup""#)
+    assert prep_stream.contains(r#""include_usage":true"#)
+    assert prep_stream.contains(r#""foo":1"#)
+    assert prep_stream.contains(r#""max_tokens":256"#)
+
+    let prep_explicit = match prepare_openai_upstream_body(
+        r#"{"model":"x","max_completion_tokens":64,"messages":[]}"#,
+        "up-x",
+        false,
+        512,
+    ) {
+        .Ok(s) => s,
+        .Err(e) => { assert false; e },
+    }
+    assert prep_explicit.contains(r#""max_completion_tokens":64"#)
+    assert !prep_explicit.contains(r#""max_tokens":512"#)
+
+    // 4. extract_usage_from_sse_buffered across arbitrary chunk splits
+    let c1 = "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\ndata: {\"usage\":{\"prompt_tok"
+    let c2 = "ens\":31,\"completion_tokens\":47}}"
+    let c3 = "\n\ndata: [DONE]\n\n"
+    let s1 = extract_usage_from_sse_buffered("", c1, false)
+    assert s1.1 == 0 && s1.2 == 0 && !s1.0.is_empty()
+    let s2 = extract_usage_from_sse_buffered(s1.0, c2, false)
+    assert s2.1 == 0 && s2.2 == 0 && !s2.0.is_empty()
+    let s3 = extract_usage_from_sse_buffered(s2.0, c3, true)
+    assert s3.0.is_empty() && s3.1 == 31 && s3.2 == 47
+
+    let s_tail = extract_usage_from_sse_buffered("", "data: {\"usage\":{\"input_tokens\":12,\"output_tokens\":19}}", true)
+    assert s_tail.1 == 12 && s_tail.2 == 19
+
+    // 5. validate_upstream_endpoint_url & parse_bind_ipv4
+    assert validate_upstream_endpoint_url("http://192.168.1.50:8000/v1", 8080u16, true) is .Ok(_)
+    assert validate_upstream_endpoint_url("http://127.0.0.1:11434", 8080u16, true) is .Ok(_)
+    assert validate_upstream_endpoint_url("http://127.0.0.1:8080/v1", 8080u16, true) is .Err(_)
+    assert validate_upstream_endpoint_url("http://localhost:8080", 8080u16, true) is .Err(_)
+    assert validate_upstream_endpoint_url("http://[::1]:8080", 8080u16, true) is .Err(_)
+    assert validate_upstream_endpoint_url("http://0.0.0.0:8000", 8080u16, true) is .Err(_)
+    assert validate_upstream_endpoint_url("http://[::]:8000", 8080u16, true) is .Err(_)
+    assert validate_upstream_endpoint_url("http://169.254.169.254/latest/meta-data/", 8080u16, true) is .Err(_)
+    assert validate_upstream_endpoint_url("http://[::ffff:169.254.169.254]/latest", 8080u16, true) is .Err(_)
+    assert validate_upstream_endpoint_url("http://[fe80::1]:8000", 8080u16, true) is .Err(_)
+    assert validate_upstream_endpoint_url("http://metadata.google.internal/computeMetadata/v1/", 8080u16, true) is .Err(_)
+    assert validate_upstream_endpoint_url("ftp://example.com:8000", 8080u16, true) is .Err(_)
+    assert validate_upstream_endpoint_url("http://secret@example.com:8000", 8080u16, true) is .Err(_)
+
+    // allow_private_nodes = false blocks RFC1918, loopback, CGNAT, ULA, and legacy inet_aton literals
+    assert validate_upstream_endpoint_url("http://10.0.0.5:8000", 8080u16, false) is .Err(_)
+    assert validate_upstream_endpoint_url("http://172.16.5.4:8000", 8080u16, false) is .Err(_)
+    assert validate_upstream_endpoint_url("http://192.168.1.20:8000", 8080u16, false) is .Err(_)
+    assert validate_upstream_endpoint_url("http://100.64.10.2:8000", 8080u16, false) is .Err(_)
+    assert validate_upstream_endpoint_url("http://127.0.0.1:11434", 8080u16, false) is .Err(_)
+    assert validate_upstream_endpoint_url("http://localhost:11434", 8080u16, false) is .Err(_)
+    assert validate_upstream_endpoint_url("http://[fd00::1234]:8000", 8080u16, false) is .Err(_)
+    assert validate_upstream_endpoint_url("http://0x7f000001:11434", 8080u16, false) is .Err(_)
+    assert validate_upstream_endpoint_url("http://2130706433:11434", 8080u16, false) is .Err(_)
+    assert validate_upstream_endpoint_url("https://gpu.example.org:8443/v1", 8080u16, false) is .Ok(_)
+
+    assert parse_bind_ipv4("0.0.0.0") == .Some(http.ANY_ADDR)
+    assert parse_bind_ipv4("127.0.0.1") == .Some(http.LOOPBACK)
+    assert parse_bind_ipv4("localhost") == .Some(http.LOOPBACK)
+    assert parse_bind_ipv4("10.20.30.40") == .Some(0x0A141E28u32)
+    assert parse_bind_ipv4("999.0.0.1") is .None
+    assert parse_bind_ipv4("not-an-ip") is .None
+
+    // 5b. apply_env_overrides overlays all COLLECTIVE_* env vars cleanly
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("COLLECTIVE_HOST", "127.0.0.1")
+        std.sys.Env.Test.set("COLLECTIVE_PORT", "9191")
+        std.sys.Env.Test.set("COLLECTIVE_DB", "/tmp/col.db")
+        std.sys.Env.Test.set("COLLECTIVE_ASSETS_DIR", "/srv/assets")
+        std.sys.Env.Test.set("COLLECTIVE_NAME", "Spark Hub")
+        std.sys.Env.Test.set("COLLECTIVE_SLUG", "spark-hub")
+        std.sys.Env.Test.set("COLLECTIVE_PUBLIC_URL", "https://hub.example.org")
+        std.sys.Env.Test.set("COLLECTIVE_ADMIN_USER", "root_admin")
+        std.sys.Env.Test.set("COLLECTIVE_ADMIN_PASS", "root_secret_pw")
+        std.sys.Env.Test.set("COLLECTIVE_SETUP_TOKEN", "COL-ENV-1234-5678")
+        std.sys.Env.Test.set("COLLECTIVE_SESSION_TTL_HOURS", "72")
+        std.sys.Env.Test.set("COLLECTIVE_TRUSTED_PROXIES", "10.0.0.1, 192.168.0.0/16")
+        std.sys.Env.Test.set("COLLECTIVE_ALLOW_PRIVATE_NODES", "false")
+        std.sys.Env.Test.set("COLLECTIVE_DEFAULT_STRATEGY", "lowest_latency")
+        std.sys.Env.Test.set("COLLECTIVE_MAX_FALLBACKS", "5")
+        std.sys.Env.Test.set("COLLECTIVE_UPSTREAM_TIMEOUT_MS", "45_000")
+        std.sys.Env.Test.set("COLLECTIVE_STALE_NODE_SECONDS", "90")
+
+        let cfg = collective.core.FileConfig {}
+        apply_env_overrides(mut cfg)
+        assert cfg.host == "127.0.0.1"
+        assert cfg.port == 9191u16
+        assert cfg.db_path == "/tmp/col.db"
+        assert cfg.assets_dir == "/srv/assets"
+        assert cfg.instance_name == "Spark Hub"
+        assert cfg.instance_slug == "spark-hub"
+        assert cfg.public_url == "https://hub.example.org"
+        assert cfg.admin_user == "root_admin"
+        assert cfg.admin_pass == "root_secret_pw"
+        assert cfg.setup_token == "COL-ENV-1234-5678"
+        assert cfg.session_ttl_hours == 72
+        assert cfg.trusted_proxies.len() == 2 && cfg.trusted_proxies[0] == "10.0.0.1" && cfg.trusted_proxies[1] == "192.168.0.0/16"
+        assert !cfg.allow_private_nodes
+        assert cfg.default_strategy == "lowest_latency"
+        assert cfg.max_fallbacks == 5u64
+        assert cfg.upstream_timeout_ms == 45_000
+        assert cfg.stale_node_seconds == 90
+    }
+
+    // 6. resolve_trusted_client_ip
+    assert resolve_trusted_client_ip("10.0.1.5", "10.0.1.5", []) == ""
+    assert resolve_trusted_client_ip("10.0.1.5, 198.51.100.2", "", ["198.51.100.1"]) == "198.51.100.2"
+    assert resolve_trusted_client_ip("203.0.113.50, 10.1.2.3, 198.51.100.1", "", ["198.51.100.1", "10.0.0.0/8"]) == "203.0.113.50"
+    assert resolve_trusted_client_ip("", "203.0.113.9", ["198.51.100.1"]) == "203.0.113.9"
+    assert resolve_trusted_client_ip("2001:db8::42, fd00::1", "", ["fd00::/8"]) == "2001:db8::42"
+}
+
+test "v0.2.1 tunnel broker: push_chunk_at, peek_head, take_completed, idle timeout SSE framing, purge_node, reap_stale, cleanup_request" {
+    let broker = TunnelBroker.new()
+
+    // 1. Enqueue, poll_next, peek_head, push_chunk_at, take_completed
+    broker.enqueue("node_a", 101u64, collective.core.TunnelJob {
+        job_id: "job_101",
+        method: "POST",
+        path: "/v1/chat/completions",
+        upstream_model: "qwen-32b",
+        body: "{}",
+        stream: false,
+    }, 1000)
+
+    let polled = broker.poll_next("node_a")
+    assert polled is .Some(pj) && pj.job_id == "job_101"
+    assert broker.poll_next("node_a") is .None
+
+    let p0 = broker.peek_head("job_101")
+    assert p0 is .Some((hr0, st0, _, dn0, _)) && !hr0 && st0 == 200 && !dn0
+
+    // Wrong node_id rejected
+    assert !broker.push_chunk_at("job_101", "wrong_node", collective.core.TunnelChunkRequest {
+        status: 200,
+        data: "nope",
+        done: true,
+    }, 1050)
+
+    assert broker.push_chunk_at("job_101", "node_a", collective.core.TunnelChunkRequest {
+        status: 200,
+        content_type: "application/json; charset=utf-8",
+        data: "{\"id\":\"1\",",
+        done: false,
+        is_head: true,
+    }, 1100)
+    let p1 = broker.peek_head("job_101")
+    assert p1 is .Some((hr1, st1, ct1, dn1, _)) && hr1 && st1 == 200 && ct1 == "application/json; charset=utf-8" && !dn1
+
+    assert broker.push_chunk_at("job_101", "node_a", collective.core.TunnelChunkRequest {
+        status: 200,
+        data: "\"ok\":true}",
+        done: true,
+        prompt_tokens: 7,
+        completion_tokens: 13,
+    }, 1200)
+
+    let taken = broker.take_completed(101u64)
+    assert taken is .Some((tc_st, tc_ct, tc_body, tc_pt, tc_ctok, tc_err))
+        && tc_st == 200
+        && tc_ct == "application/json; charset=utf-8"
+        && tc_body == "{\"id\":\"1\",\"ok\":true}"
+        && tc_pt == 7
+        && tc_ctok == 13
+        && tc_err.is_empty()
+    assert broker.peek_head("job_101") is .None
+
+    // 2. drain_for_request idle timeout uses last_activity_ms and emits SSE error framing when stream=true
+    broker.enqueue("node_a", 202u64, collective.core.TunnelJob {
+        job_id: "job_202",
+        method: "POST",
+        path: "/v1/chat/completions",
+        upstream_model: "qwen-32b",
+        body: "{}",
+        stream: true,
+    }, 1000)
+    assert broker.push_chunk_at("job_202", "node_a", collective.core.TunnelChunkRequest {
+        status: 200,
+        content_type: "text/event-stream",
+        data: "data: {\"delta\":\"a\"}\n\n",
+        done: false,
+        is_head: true,
+    }, 1800)
+
+    let out1 = std.bytes.Bytes.new()
+    let (step1, _, _, _, err1) = broker.drain_for_request(202u64, 2200, 1000, mut out1)
+    assert step1 is .More && err1.is_empty() && out1.len() > 0u64
+
+    // At t=2500 (700ms after last_activity_ms=1800, <= 1000ms timeout): still waiting, NOT timed out
+    let out2 = std.bytes.Bytes.new()
+    let (step2, _, _, _, _) = broker.drain_for_request(202u64, 2500, 1000, mut out2)
+    assert step2 is .Wait && out2.len() == 0u64
+
+    // At t=2900 (1100ms after last_activity_ms=1800, > 1000ms timeout): times out with SSE framing
+    let out3 = std.bytes.Bytes.new()
+    let (step3, _, _, _, err3) = broker.drain_for_request(202u64, 2900, 1000, mut out3)
+    assert step3 is .Done && err3 == "tunnel_timeout"
+    let sse_err_txt = out3.to_str() ?? ""
+    assert sse_err_txt.starts_with("data: ") && sse_err_txt.ends_with("\n\ndata: [DONE]\n\n")
+    assert sse_err_txt.contains("tunnel_timeout")
+
+    // 3. purge_node marks active flights as node_deleted and drops queued jobs
+    broker.enqueue("node_del", 303u64, collective.core.TunnelJob {
+        job_id: "job_303",
+        method: "POST",
+        path: "/v1/chat/completions",
+        upstream_model: "m",
+        body: "{}",
+        stream: false,
+    }, 3000)
+    broker.purge_node("node_del")
+    assert broker.poll_next("node_del") is .None
+    let out_del = std.bytes.Bytes.new()
+    let (step_del, _, _, _, err_del) = broker.drain_for_request(303u64, 3010, 5000, mut out_del)
+    assert step_del is .Done && err_del == "node_deleted"
+
+    // 4. reap_stale and cleanup_request
+    broker.enqueue("node_b", 404u64, collective.core.TunnelJob {
+        job_id: "job_404",
+        method: "POST",
+        path: "/v1/chat/completions",
+        upstream_model: "m",
+        body: "{}",
+        stream: false,
+    }, 1000)
+    broker.enqueue("node_b", 405u64, collective.core.TunnelJob {
+        job_id: "job_405",
+        method: "POST",
+        path: "/v1/chat/completions",
+        upstream_model: "m",
+        body: "{}",
+        stream: false,
+    }, 5000)
+    broker.reap_stale(2500, 1000)
+    assert broker.peek_head("job_404") is .None
+    assert broker.peek_head("job_405") is .Some(_)
+    broker.cleanup_request(405u64)
+    assert broker.peek_head("job_405") is .None
+    assert broker.poll_next("node_b") is .None
+}
+
+test "v0.2.1 P0/P1 security: setup/password bounds, atomic register, escalation guards, fail-closed XFF, SSRF, and auth rate limiting" {
+    provide {
+        std.sys.Host,
+        http.Client.Stub(.empty()),
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        CollectiveExchange(ServerLaunchConfig {
+            db_path: ":memory:",
+            setup_token: "COL-SEC-9999",
+            listen_port: 8080u16,
+            allow_private_nodes: false,
+        }),
+    } {
+        let srv = http.TestServer.new()?
+        let overlong_pw = std.text.repeat("a", 257u64)
+
+        // 1. Setup token mismatch (401) and >256-byte password rejected (400)
+        assert srv.post_json("/api/v1/auth/setup", collective.core.SetupRequest {
+            setup_token: "COL-SEC-9999",
+            username: "founder",
+            password: overlong_pw.clone(),
+        }).status == 400
+
+        assert srv.post_json("/api/v1/auth/setup", collective.core.SetupRequest {
+            setup_token: "COL-WRONG-TOKEN",
+            username: "founder",
+            password: "founder-password-1",
+        }).status == 401
+
+        let founder = srv.post_json("/api/v1/auth/setup", collective.core.SetupRequest {
+            setup_token: "COL-SEC-9999",
+            username: "founder",
+            password: "founder-password-1",
+        }).json<collective.core.AuthResponse>()?
+
+        // 2. Atomic R_AUTH_REGISTER preserves single-use invite when duplicate username returns 409
+        let single_inv = srv.call(http.TestReq.post("/api/v1/invites").bearer(founder.token).json(collective.core.CreateInviteRequest {
+            role: "member",
+            max_uses: 1,
+        })).json<collective.core.Invite>()?
+
+        assert srv.post_json("/api/v1/auth/register", collective.core.RegisterRequest {
+            invite_code: single_inv.code.clone(),
+            username: "founder",
+            password: "member-password-1",
+        }).status == 409
+
+        let ok_reg = srv.post_json("/api/v1/auth/register", collective.core.RegisterRequest {
+            invite_code: single_inv.code.clone(),
+            username: "comrade_one",
+            password: "member-password-1",
+        })
+        assert ok_reg.status == 201
+        let member = ok_reg.json<collective.core.AuthResponse>()?
+
+        // Single-use invite is now exhausted
+        assert srv.post_json("/api/v1/auth/register", collective.core.RegisterRequest {
+            invite_code: single_inv.code,
+            username: "comrade_two",
+            password: "member-password-1",
+        }).status == 401
+
+        // 3. Privilege escalation guards on invites and user management
+        let mgr_u = srv.call(http.TestReq.post("/api/v1/users").bearer(founder.token).json(collective.core.AdminCreateUserRequest {
+            username: "sub_mgr",
+            password: "submgr-password-1",
+            role: "member",
+            custom_permissions: true,
+            permissions: ["users:manage", "invites:manage", "inference:use", "models:read"],
+            monthly_token_limit: 1000,
+        })).json<collective.core.User>()?
+        let mgr = srv.post_json("/api/v1/auth/login", collective.core.LoginRequest {
+            username: "sub_mgr",
+            password: "submgr-password-1",
+        }).json<collective.core.AuthResponse>()?
+
+        // Invite escalation denied (403)
+        assert srv.call(http.TestReq.post("/api/v1/invites").bearer(mgr.token).json(collective.core.CreateInviteRequest {
+            role: "admin",
+        })).status == 403
+        assert srv.call(http.TestReq.post("/api/v1/invites").bearer(mgr.token).json(collective.core.CreateInviteRequest {
+            role: "member",
+        })).status == 403
+        assert srv.call(http.TestReq.post("/api/v1/invites").bearer(mgr.token).json(collective.core.CreateInviteRequest {
+            role: "guest",
+            permissions: ["instance:manage"],
+        })).status == 403
+        assert srv.call(http.TestReq.post("/api/v1/invites").bearer(mgr.token).json(collective.core.CreateInviteRequest {
+            role: "guest",
+        })).status == 201
+
+        // User creation escalation denied (403)
+        assert srv.call(http.TestReq.post("/api/v1/users").bearer(mgr.token).json(collective.core.AdminCreateUserRequest {
+            username: "rogue_admin",
+            password: "rogue-password-1",
+            role: "admin",
+        })).status == 403
+        assert srv.call(http.TestReq.post("/api/v1/users").bearer(mgr.token).json(collective.core.AdminCreateUserRequest {
+            username: "rogue_inst",
+            password: "rogue-password-1",
+            role: "guest",
+            custom_permissions: true,
+            permissions: ["instance:manage"],
+        })).status == 403
+        let guest_res = srv.call(http.TestReq.post("/api/v1/users").bearer(mgr.token).json(collective.core.AdminCreateUserRequest {
+            username: "valid_guest",
+            password: "guest-password-1",
+            role: "guest",
+        }))
+        assert guest_res.status == 201
+        let guest_u = guest_res.json<collective.core.User>()?
+
+        // User update / reset / revoke / delete escalation denied (403), missing target returns 404
+        assert srv.call(http.TestReq.patch("/api/v1/users/usr_nonexistent").bearer(mgr.token).body_json(r#"{"display_name":"x"}"#)).status == 404
+        assert srv.call(http.TestReq.post("/api/v1/users/usr_nonexistent/reset-password").bearer(mgr.token).body_json(r#"{"new_password":"validpassword1"}"#)).status == 404
+        assert srv.call(http.TestReq.post("/api/v1/users/usr_nonexistent/revoke-sessions").bearer(mgr.token)).status == 404
+        assert srv.call(http.TestReq.delete("/api/v1/users/usr_nonexistent").bearer(mgr.token)).status == 404
+
+        assert srv.call(http.TestReq.patch("/api/v1/users/${founder.user.id}").bearer(mgr.token).body_json(r#"{"disabled":true}"#)).status == 403
+        assert srv.call(http.TestReq.post("/api/v1/users/${founder.user.id}/reset-password").bearer(mgr.token).body_json(r#"{"new_password":"hackedpassword1"}"#)).status == 403
+        assert srv.call(http.TestReq.post("/api/v1/users/${founder.user.id}/revoke-sessions").bearer(mgr.token)).status == 403
+        assert srv.call(http.TestReq.delete("/api/v1/users/${founder.user.id}").bearer(mgr.token)).status == 403
+
+        // Cannot promote guest to admin or grant unpossessed scopes, or raise/reset own quota
+        assert srv.call(http.TestReq.patch("/api/v1/users/${guest_u.id}").bearer(mgr.token).body_json(r#"{"role":"admin"}"#)).status == 403
+        assert srv.call(http.TestReq.patch("/api/v1/users/${guest_u.id}").bearer(mgr.token).body_json(r#"{"custom_permissions":true,"permissions":["federation:manage"]}"#)).status == 403
+        assert srv.call(http.TestReq.patch("/api/v1/users/${mgr_u.id}").bearer(mgr.token).body_json(r#"{"monthly_token_limit":5000}"#)).status == 403
+        assert srv.call(http.TestReq.patch("/api/v1/users/${mgr_u.id}").bearer(mgr.token).body_json(r#"{"monthly_token_limit":0}"#)).status == 403
+        assert srv.call(http.TestReq.patch("/api/v1/users/${mgr_u.id}").bearer(mgr.token).body_json(r#"{"reset_usage":true}"#)).status == 403
+
+        // 4. Empty trusted_proxies fails closed even when X-Forwarded-For / X-Real-IP are spoofed
+        let ip_key = srv.call(http.TestReq.post("/api/v1/keys").bearer(founder.token).json(collective.core.CreateApiKeyRequest {
+            name: "ip-locked",
+            allowed_ips: ["10.0.1.*"],
+        })).json<collective.core.ApiKeyCreated>()?
+        assert srv.call(http.TestReq.get("/v1/models").bearer(ip_key.secret_key).header("X-Forwarded-For", "10.0.1.9").header("X-Real-IP", "10.0.1.9")).status == 403
+
+        // 5. SSRF validation on node & federation peer routes (allow_private_nodes = false)
+        assert srv.call(http.TestReq.post("/api/v1/nodes").bearer(member.token).json(collective.core.CreateNodeRequest {
+            name: "imds-node",
+            endpoint_url: "http://169.254.169.254/latest",
+        })).status == 400
+        assert srv.call(http.TestReq.post("/api/v1/nodes").bearer(member.token).json(collective.core.CreateNodeRequest {
+            name: "self-loop",
+            endpoint_url: "http://127.0.0.1:8080/v1",
+        })).status == 400
+        assert srv.call(http.TestReq.post("/api/v1/nodes").bearer(member.token).json(collective.core.CreateNodeRequest {
+            name: "lan-blocked",
+            endpoint_url: "http://192.168.1.50:8000/v1",
+        })).status == 400
+        let pub_node = srv.call(http.TestReq.post("/api/v1/nodes").bearer(member.token).json(collective.core.CreateNodeRequest {
+            name: "public-rig",
+            endpoint_url: "https://gpu.example.org:8443",
+        }))
+        assert pub_node.status == 201
+        let pn = pub_node.json<collective.core.NodeCreated>()?
+        assert srv.call(http.TestReq.patch("/api/v1/nodes/${pn.node.id}").bearer(member.token).body_json(r#"{"endpoint_url":"http://10.0.0.2:8000"}"#)).status == 400
+
+        assert srv.call(http.TestReq.post("/api/v1/federation/peers").bearer(founder.token).json(collective.core.CreateFederationPeerRequest {
+            name: "bad-peer",
+            slug: "bad-peer",
+            endpoint_url: "http://169.254.169.254/",
+        })).status == 400
+        assert srv.call(http.TestReq.post("/api/v1/federation/peers").bearer(founder.token).json(collective.core.CreateFederationPeerRequest {
+            name: "good-peer",
+            slug: "good-peer",
+            endpoint_url: "https://east.collective.org",
+        })).status == 201
+
+        // 6. Tunnel auth brute-force rate limiting returns 429 with Retry-After
+        let saw_429: bool = false
+        for _ in 0u64..30u64 {
+            let r_bad_tun = srv.call(http.TestReq.get("/tunnel/v1/next").bearer("agt-col-invalid-brute"))
+            if r_bad_tun.status == 429u16 {
+                assert (r_bad_tun.header("Retry-After") ?? "") != ""
+                saw_429 = true
+                break
+            }
+        }
+        assert saw_429
+    }
+}
+
+test "v0.2.1 routing classification, discovery enrichment & non-2xx rejection, heartbeat pruning & GPU clearing, backup, and static ETag/headers" {
+    provide { std.sys.Host } {
+    let pid_rand = (try collective.core.random_hex(6)).ok() ?? "static"
+    let tmp_assets = "/tmp/collective_test_assets_$pid_rand"
+    let _ = try std.sys.Fs.make_dir_all(tmp_assets)
+    defer {
+        let _ = try std.sys.Fs.remove("$tmp_assets/index.html")
+        let _ = try std.sys.Fs.remove("$tmp_assets/app.js")
+        let _ = try std.sys.Fs.remove(tmp_assets)
+    }
+    let _ = try std.sys.write_text("$tmp_assets/index.html", "<!doctype html><title>Collective</title>")
+    let _ = try std.sys.write_text("$tmp_assets/app.js", "console.log('solidarity');")
+
+    let state = open_runtime_state(ServerLaunchConfig {
+        db_path: ":memory:",
+        assets_dir: tmp_assets.clone(),
+        instance_slug: "outcrop-west",
+        stale_node_seconds: 60,
+    })?
+    defer close_runtime_state(move state)
+
+    provide {
+        http.Client.Stub(.empty()),
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        CollectiveExchangeWithState(state),
+    } {
+        let srv = http.TestServer.new()?
+
+        // 1. Security headers + Cache-Control: no-store on API vs ETag / 304 on static assets
+        let r_health = srv.get("/api/v1/health")
+        assert r_health.status == 200
+        assert (r_health.header("X-Content-Type-Options") ?? "") == "nosniff"
+        assert (r_health.header("X-Frame-Options") ?? "") == "DENY"
+        assert (r_health.header("Referrer-Policy") ?? "") == "same-origin"
+        assert (r_health.header("Access-Control-Max-Age") ?? "") == "86400"
+        assert (r_health.header("Cache-Control") ?? "") == "no-store"
+
+        let r_idx = srv.get("/")
+        assert r_idx.status == 200
+        assert (r_idx.header("Cache-Control") ?? "") == "no-cache"
+        let idx_etag = (r_idx.header("ETag") ?? "").to_owned()
+        assert idx_etag.starts_with("W/\"")
+
+        let r_idx_304 = srv.call(http.TestReq.get("/").header("If-None-Match", idx_etag))
+        assert r_idx_304.status == 304
+        assert r_idx_304.body.len() == 0u64
+
+        let r_js = srv.get("/assets/app.js")
+        assert r_js.status == 200
+        assert (r_js.header("Cache-Control") ?? "") == "public, max-age=300"
+        let js_etag = (r_js.header("ETag") ?? "").to_owned()
+        assert srv.call(http.TestReq.get("/assets/app.js").header("If-None-Match", js_etag)).status == 304
+
+        // 2. Setup admin + member + no-models-read user
+        let admin = srv.post_json("/api/v1/auth/setup", collective.core.SetupRequest {
+            username: "admin",
+            password: "admin-password-1",
+        }).json<collective.core.AuthResponse>()?
+
+        let _ = srv.call(http.TestReq.post("/api/v1/users").bearer(admin.token).json(collective.core.AdminCreateUserRequest {
+            username: "member",
+            password: "member-password-1",
+            role: "member",
+        }))
+        let member = srv.post_json("/api/v1/auth/login", collective.core.LoginRequest {
+            username: "member",
+            password: "member-password-1",
+        }).json<collective.core.AuthResponse>()?
+
+        let _ = srv.call(http.TestReq.post("/api/v1/users").bearer(admin.token).json(collective.core.AdminCreateUserRequest {
+            username: "blind",
+            password: "blind-password-1",
+            role: "guest",
+            custom_permissions: true,
+            permissions: ["inference:use"],
+        }))
+        let blind = srv.post_json("/api/v1/auth/login", collective.core.LoginRequest {
+            username: "blind",
+            password: "blind-password-1",
+        }).json<collective.core.AuthResponse>()?
+
+        // R_CATALOG requires models:read
+        assert srv.call(http.TestReq.get("/api/v1/catalog").bearer(blind.token)).status == 403
+        assert srv.call(http.TestReq.get("/api/v1/catalog").bearer(member.token)).status == 200
+
+        // 3. Discovery non-2xx rejection + Ollama /api/tags & /api/show enrichment + pruning
+        let ol_node = srv.call(http.TestReq.post("/api/v1/nodes").bearer(admin.token).json(collective.core.CreateNodeRequest {
+            name: "ollama-box",
+            connection_mode: "direct",
+            endpoint_url: "http://ollama.local:11434",
+            backend_type: "ollama",
+            max_concurrency: 1,
+        })).json<collective.core.NodeCreated>()?
+
+        // Mark node offline first to verify non-2xx discovery does NOT flip it back online
+        Shared.with_mutex(state) { mut st =>
+            let _ = try collective.core.touch_node_heartbeat(mut st.db, ol_node.node.id, "offline", "", 100)
+        }
+        http.ClientStubCtrl.on_get("/api/tags", 500, r#"{"error":"ollama down"}"#)
+        assert srv.call(http.TestReq.post("/api/v1/nodes/${ol_node.node.id}/discover").bearer(admin.token)).status == 502
+        let nodes_after_err = srv.call(http.TestReq.get("/api/v1/nodes").bearer(admin.token)).json<Vec<collective.core.Node>>()?
+        assert nodes_after_err[0].status == "offline"
+        assert nodes_after_err[0].models.len() == 0
+
+        // Now return 200 on /api/tags with 2 models, and enrich via POST /api/show
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/api/tags", 200, r#"{"models":[{"name":"qwen3-vl:32b"},{"name":"bge-embed:latest"}]}"#)
+        http.ClientStubCtrl.on_post("/api/show", 200, r#"{"capabilities":["completion","tools","vision","thinking"],"model_info":{"qwen3.context_length":131072}}"#)
+        let disc_ok = srv.call(http.TestReq.post("/api/v1/nodes/${ol_node.node.id}/discover").bearer(admin.token))
+        assert disc_ok.status == 200
+        let disc_node = disc_ok.json<collective.core.Node>()?
+        assert disc_node.status == "online"
+        assert disc_node.models.len() == 2
+        assert disc_node.models[0].context_length == 131072
+        assert disc_node.models[0].supports_vision && disc_node.models[0].supports_reasoning
+
+        // Re-discover with only 1 model + embedding-only metadata -> second model pruned (enabled == false)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/api/tags", 200, r#"{"models":[{"name":"bge-embed:latest"}]}"#)
+        http.ClientStubCtrl.on_post("/api/show", 200, r#"{"capabilities":["embedding"],"model_info":{"bert.context_length":8192}}"#)
+        let disc2 = srv.call(http.TestReq.post("/api/v1/nodes/${ol_node.node.id}/discover").bearer(admin.token)).json<collective.core.Node>()?
+        let enabled_count: u64 = 0u64
+        for i in 0u64..disc2.models.len() {
+            if disc2.models[i].enabled {
+                enabled_count += 1u64
+                assert disc2.models[i].upstream_model_id == "bge-embed:latest"
+                assert disc2.models[i].supports_embeddings && !disc2.models[i].supports_completions
+            }
+        }
+        assert enabled_count == 1u64
+
+        // Add an active chat model as well to test routing classification
+        let chat_mdl = srv.call(http.TestReq.post("/api/v1/nodes/${ol_node.node.id}/models").bearer(admin.token).json(collective.core.UpsertModelRequest {
+            upstream_model_id: "qwen3-chat",
+            public_model_id: "qwen3-chat",
+            max_concurrency: 1,
+            context_length: 65536,
+            supports_vision: true,
+            supports_reasoning: true,
+        })).json<collective.core.NodeModel>()?
+
+        // 4. Rich GET /v1/models metadata + routing classification (404 / 503 / 429)
+        let r_oai_mods = srv.call(http.TestReq.get("/v1/models").bearer(admin.token))
+        assert r_oai_mods.status == 200
+        let oai_mods = r_oai_mods.json<collective.core.OpenAiModelList>()?
+        assert oai_mods.data.len() == 2
+        let saw_rich_chat: bool = false
+        for i in 0u64..oai_mods.data.len() {
+            let m = oai_mods.data[i]
+            assert m.owned_by == "outcrop-west"
+            if m.id == "qwen3-chat" {
+                assert m.context_length == 65536 && m.max_model_len == 65536
+                assert m.supports_vision && m.supports_reasoning && m.supports_completions && !m.supports_embeddings
+                saw_rich_chat = true
+            }
+        }
+        assert saw_rich_chat
+
+        // Unknown model -> 404 model_not_found
+        let r_404 = srv.call(http.TestReq.post("/v1/chat/completions").bearer(admin.token).body_json(r#"{"model":"does-not-exist","messages":[]}"#))
+        assert r_404.status == 404
+
+        // Embedding-only model on /v1/chat/completions -> 503 no_available_node; on /v1/embeddings -> 200
+        http.ClientStubCtrl.on_post("/v1/embeddings", 200, r#"{"object":"list","data":[{"embedding":[0.5]}],"usage":{"prompt_tokens":4,"total_tokens":4}}"#)
+        assert srv.call(http.TestReq.post("/v1/chat/completions").bearer(admin.token).body_json(r#"{"model":"bge-embed:latest","messages":[]}"#)).status == 503
+        assert srv.call(http.TestReq.post("/v1/embeddings").bearer(admin.token).body_json(r#"{"model":"bge-embed:latest","input":"hello"}"#)).status == 200
+
+        // Occupy the single concurrency slot -> 429 concurrency_limit + Retry-After: 1
+        Shared.with_mutex(state) { mut st =>
+            assert st.slots.try_acquire(ol_node.node.id, 1, chat_mdl.id, 1, "hold", 0)
+        }
+        let r_429 = srv.call(http.TestReq.post("/v1/chat/completions").bearer(admin.token).body_json(r#"{"model":"qwen3-chat","messages":[]}"#))
+        assert r_429.status == 429
+        assert (r_429.header("Retry-After") ?? "") == "1"
+        Shared.with_mutex(state) { mut st =>
+            st.slots.release(ol_node.node.id, chat_mdl.id, "hold")
+        }
+
+        // 5. Tunnel heartbeat model pruning, empty GPU clearing, stale filtering, and poll_next no-write
+        let tun = srv.call(http.TestReq.post("/api/v1/nodes").bearer(admin.token).json(collective.core.CreateNodeRequest {
+            name: "tun-rig",
+            connection_mode: "tunnel",
+            backend_type: "ollama",
+            max_concurrency: 2,
+        })).json<collective.core.NodeCreated>()?
+
+        assert srv.call(http.TestReq.post("/tunnel/v1/heartbeat").bearer(tun.agent_token).json(collective.core.TunnelHeartbeatRequest {
+            hostname: "tun-host",
+            backend_type: "ollama",
+            models: [
+                collective.core.AgentModelReport { upstream_model_id: "tun-m1", context_length: 16384 },
+                collective.core.AgentModelReport { upstream_model_id: "tun-m2", context_length: 32768 },
+            ],
+            gpus: [collective.core.AgentGpuReport {
+                gpu_index: 0,
+                model_name: "RTX 5090",
+                vram_total_mb: 32768,
+                vram_free_mb: 30000,
+                gpu_uuid: "GPU-5090-UUID",
+            }],
+        })).status == 200
+
+        let gpus_1 = srv.call(http.TestReq.get("/api/v1/compute/gpus").bearer(admin.token)).json<Vec<collective.core.NodeGpu>>()?
+        assert gpus_1.len() == 1
+
+        // Second heartbeat drops tun-m2 and reports empty gpus: [] -> tun-m2 disabled and GPUs cleared!
+        assert srv.call(http.TestReq.post("/tunnel/v1/heartbeat").bearer(tun.agent_token).json(collective.core.TunnelHeartbeatRequest {
+            hostname: "tun-host",
+            backend_type: "ollama",
+            models: [collective.core.AgentModelReport { upstream_model_id: "tun-m1", context_length: 16384 }],
+            gpus: [],
+        })).status == 200
+
+        let gpus_2 = srv.call(http.TestReq.get("/api/v1/compute/gpus").bearer(admin.token)).json<Vec<collective.core.NodeGpu>>()?
+        assert gpus_2.len() == 0
+
+        let mods_after_prune = srv.call(http.TestReq.get("/v1/models").bearer(admin.token)).json<collective.core.OpenAiModelList>()?
+        let saw_m1: bool = false
+        let saw_m2: bool = false
+        for i in 0u64..mods_after_prune.data.len() {
+            if mods_after_prune.data[i].id == "tun-m1" { saw_m1 = true }
+            if mods_after_prune.data[i].id == "tun-m2" { saw_m2 = true }
+        }
+        assert saw_m1 && !saw_m2
+
+        // Age tunnel node heartbeat past stale_node_seconds; verify GET /tunnel/v1/next does NOT refresh heartbeat
+        Shared.with_mutex(state) { mut st =>
+            let _ = try collective.core.touch_node_heartbeat(mut st.db, tun.node.id, "online", "", 1000)
+        }
+        assert srv.call(http.TestReq.get("/tunnel/v1/next").bearer(tun.agent_token)).status == 204
+        let mods_stale = srv.call(http.TestReq.get("/v1/models").bearer(admin.token)).json<collective.core.OpenAiModelList>()?
+        for i in 0u64..mods_stale.data.len() {
+            assert mods_stale.data[i].id != "tun-m1"
+        }
+        // Maintenance tick reaps stale tunnel node to offline
+        run_maintenance_tick(state, true)
+        let tun_reaped = Shared.with_mutex(state) { mut st =>
+            (try collective.core.get_node(mut st.db, tun.node.id)).ok() ?? .None
+        }
+        assert tun_reaped is .Some(tn_after) && tn_after.status == "offline"
+
+        // 6. Compute pool/job scoping and R_COMPUTE_JOBS_UPDATE ownership + status validation
+        let priv_pool = srv.call(http.TestReq.post("/api/v1/compute/pools").bearer(admin.token).json(collective.core.CreatePoolRequest {
+            name: "secret-pool",
+            visibility: "private",
+        })).json<collective.core.ComputePool>()?
+        assert srv.call(http.TestReq.get("/api/v1/compute/pools").bearer(member.token)).json<Vec<collective.core.ComputePool>>()?.len() == 0
+
+        let mem_job = srv.call(http.TestReq.post("/api/v1/compute/jobs").bearer(member.token).json(collective.core.CreateTrainingJobRequest {
+            name: "lora-run-1",
+            base_model: "qwen3-chat",
+        })).json<collective.core.TrainingJob>()?
+        let adm_priv_job = srv.call(http.TestReq.post("/api/v1/compute/jobs").bearer(admin.token).json(collective.core.CreateTrainingJobRequest {
+            pool_id: priv_pool.id,
+            name: "admin-secret-job",
+            base_model: "qwen3-chat",
+        })).json<collective.core.TrainingJob>()?
+
+        assert srv.call(http.TestReq.get("/api/v1/compute/jobs").bearer(member.token)).json<Vec<collective.core.TrainingJob>>()?.len() == 1
+        assert srv.call(http.TestReq.patch("/api/v1/compute/jobs/job_missing").bearer(member.token).body_json(r#"{"status":"running"}"#)).status == 404
+        assert srv.call(http.TestReq.patch("/api/v1/compute/jobs/${adm_priv_job.id}").bearer(member.token).body_json(r#"{"status":"cancelled"}"#)).status == 403
+        assert srv.call(http.TestReq.patch("/api/v1/compute/jobs/${mem_job.id}").bearer(member.token).body_json(r#"{"status":"bogus"}"#)).status == 400
+        assert srv.call(http.TestReq.patch("/api/v1/compute/jobs/${mem_job.id}").bearer(member.token).body_json(r#"{"status":"running"}"#)).status == 200
+        assert srv.call(http.TestReq.patch("/api/v1/compute/jobs/${mem_job.id}").bearer(admin.token).body_json(r#"{"status":"completed"}"#)).status == 200
+
+        // 7. GET /api/v1/admin/backup (403 for member, 200 valid SQLite snapshot for admin)
+        assert srv.call(http.TestReq.get("/api/v1/admin/backup").bearer(member.token)).status == 403
+        let r_bak = srv.call(http.TestReq.get("/api/v1/admin/backup").bearer(admin.token))
+        assert r_bak.status == 200
+        assert (r_bak.header("Content-Type") ?? "") == "application/vnd.sqlite3"
+        assert (r_bak.header("Content-Disposition") ?? "") == "attachment; filename=\"collective-backup.db\""
+        assert (r_bak.header("Cache-Control") ?? "") == "no-store"
+        assert r_bak.body.len() >= 16u64
+        assert std.text.from_utf8_lossy(r_bak.body.view_of()[0..15]) == "SQLite format 3"
+
+        let sum = srv.call(http.TestReq.get("/api/v1/admin/summary").bearer(admin.token)).json<collective.core.AdminSummary>()?
+        assert sum.audit_logs.len() > 0 && sum.audit_logs[0].action == "admin.backup"
+    }
+    }
+}
+
+priv fn run_worker_pool_test_client(port: u16) -> bool needs { std.sys.Clock, std.tasks.Tasks, http.Client } {
+    let base = "http://127.0.0.1:$port"
+    let inner_res: Result<bool, http.ClientError> = try {
+        // Setup admin, two tunnel nodes (prio 200 fails with 500, prio 100 succeeds with 200)
+        let r_set = http.Client.execute(
+            http.ClientRequest.post("$base/api/v1/auth/setup")
+                .with_json(collective.core.SetupRequest { username: "admin", password: "admin-password-1" })
+        )?
+        let auth = match (try std.json.decode_bytes<collective.core.AuthResponse>(r_set.bytes())) {
+            .Ok(a) => a,
+            .Err(_) => return false,
+        }
+
+        let r_t1 = http.Client.execute(
+            attach_bearer(
+                http.ClientRequest.post("$base/api/v1/nodes")
+                    .with_json(collective.core.CreateNodeRequest {
+                        name: "tun-bad",
+                        connection_mode: "tunnel",
+                        priority: 200,
+                    }),
+                auth.token,
+            )
+        )?
+        let t1 = match (try std.json.decode_bytes<collective.core.NodeCreated>(r_t1.bytes())) {
+            .Ok(n) => n,
+            .Err(_) => return false,
+        }
+
+        let r_t2 = http.Client.execute(
+            attach_bearer(
+                http.ClientRequest.post("$base/api/v1/nodes")
+                    .with_json(collective.core.CreateNodeRequest {
+                        name: "tun-good",
+                        connection_mode: "tunnel",
+                        priority: 100,
+                    }),
+                auth.token,
+            )
+        )?
+        let t2 = match (try std.json.decode_bytes<collective.core.NodeCreated>(r_t2.bytes())) {
+            .Ok(n) => n,
+            .Err(_) => return false,
+        }
+
+        let _ = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base/tunnel/v1/heartbeat").with_json(collective.core.TunnelHeartbeatRequest {
+                hostname: "h1",
+                models: [collective.core.AgentModelReport { upstream_model_id: "qwen-tun" }],
+            }),
+            t1.agent_token,
+        ))?
+        let _ = http.Client.execute(attach_bearer(
+            http.ClientRequest.post("$base/tunnel/v1/heartbeat").with_json(collective.core.TunnelHeartbeatRequest {
+                hostname: "h2",
+                models: [collective.core.AgentModelReport { upstream_model_id: "qwen-tun" }],
+            }),
+            t2.agent_token,
+        ))?
+
+        let tok_t1 = t1.agent_token.clone()
+        let tok_t2 = t2.agent_token.clone()
+
+        // Background simulated agents for tun-bad (returns 500) and tun-good (returns 200)
+        // plus non-200 status propagation (404 from tun-good)
+        let (chat_status, chat_node, status_404) = scope {
+            let t_agents = fork {
+                let served_good: u64 = 0u64
+                for _ in 0u64..80u64 {
+                    if (try http.Client.execute(attach_bearer(http.ClientRequest.get("$base/tunnel/v1/next"), tok_t1))) is .Ok(p1) {
+                        if p1.status == 200u16 {
+                            if (try std.json.decode_bytes<collective.core.TunnelJob>(p1.bytes())) is .Ok(j1) {
+                                let _ = try http.Client.execute(attach_bearer(
+                                    http.ClientRequest.post("$base/tunnel/v1/jobs/${j1.job_id}/chunk")
+                                        .with_json(collective.core.TunnelChunkRequest {
+                                            status: 500,
+                                            data: r#"{"error":"gpu oom"}"#,
+                                            done: true,
+                                        }),
+                                    tok_t1,
+                                ))
+                            }
+                        }
+                    }
+                    if (try http.Client.execute(attach_bearer(http.ClientRequest.get("$base/tunnel/v1/next"), tok_t2))) is .Ok(p2) {
+                        if p2.status == 200u16 {
+                            if (try std.json.decode_bytes<collective.core.TunnelJob>(p2.bytes())) is .Ok(j2) {
+                                if served_good == 0u64 {
+                                    let _ = try http.Client.execute(attach_bearer(
+                                        http.ClientRequest.post("$base/tunnel/v1/jobs/${j2.job_id}/chunk")
+                                            .with_json(collective.core.TunnelChunkRequest {
+                                                status: 200,
+                                                data: r#"{"id":"ok","choices":[{"message":{"role":"assistant","content":"from-tun-good"}}],"usage":{"prompt_tokens":6,"completion_tokens":4}}"#,
+                                                done: true,
+                                                prompt_tokens: 6,
+                                                completion_tokens: 4,
+                                            }),
+                                        tok_t2,
+                                    ))
+                                    served_good = 1u64
+                                } else {
+                                    let _ = try http.Client.execute(attach_bearer(
+                                        http.ClientRequest.post("$base/tunnel/v1/jobs/${j2.job_id}/chunk")
+                                            .with_json(collective.core.TunnelChunkRequest {
+                                                status: 404,
+                                                data: r#"{"error":{"message":"upstream missing","type":"invalid_request_error","code":"not_found"}}"#,
+                                                done: true,
+                                            }),
+                                        tok_t2,
+                                    ))
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    let _ = try std.tasks.sleep(std.time.millis(10))
+                }
+            }
+
+            let r_chat_opt = (try http.Client.execute(attach_bearer(
+                http.ClientRequest.post("$base/v1/chat/completions")
+                    .with_json_body(r#"{"model":"qwen-tun","messages":[{"role":"user","content":"hi"}]}"#),
+                auth.token,
+            ))).ok()
+            let r_404_opt = (try http.Client.execute(attach_bearer(
+                http.ClientRequest.post("$base/v1/chat/completions")
+                    .with_json_body(r#"{"model":"qwen-tun","messages":[{"role":"user","content":"second"}]}"#),
+                auth.token,
+            ))).ok()
+            std.tasks.Task.join_ok<()>(move t_agents)
+            let c_st: u16 = match r_chat_opt { .Some(r) => r.status, .None => 0u16 }
+            let c_nd: str = match r_chat_opt { .Some(r) => r.header("X-Collective-Node") ?? "", .None => "" }
+            let s_404: u16 = match r_404_opt { .Some(r) => r.status, .None => 0u16 }
+            (c_st, c_nd, s_404)
+        }
+
+        chat_status == 200u16 && chat_node == "tun-good" && status_404 == 404u16
+    }
+    inner_res.ok() ?? false
+}
+
+test "v0.2.1 WorkerPool + BoundServer concurrent tunnel pre-first-byte failover and upstream status propagation" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.Client.Stub(.empty()),
+        http.SseHub.None,
+    } {
+        if http.WorkerPool.max_workers() < 2u64 { return }
+
+        let state = open_runtime_state(ServerLaunchConfig {
+            db_path: ":memory:",
+            upstream_timeout_ms: 3000,
+        })?
+        defer close_runtime_state(move state)
+
+        let pool = http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 16u64, retry_after_secs: .Some(1u64) },
+            workers: 2u64,
+            max_response_bytes: 4 * 1024 * 1024u64,
+        })?
+        defer pool.release()
+
+        provide { CollectiveWorkerHandler(state) } {
+            scope {
+                let t_pool = fork { pool.run() }
+                defer pool.close()
+
+                let inner_res: Result<bool, std.sys.IoError> = try {
+                    provide {
+                        http.WorkerLane.FromPool(pool),
+                        http.PipeLane.None,
+                        CollectiveTicker(state),
+                        CollectiveExchangeWithState(state),
+                    } {
+                        let (srv, handle) = http.BoundServer.bind(http.ServerConfig {
+                            addr: http.LOOPBACK,
+                            port: 0u16,
+                            tick_ms: .Some(25u64),
+                            drain_ms: 500u64,
+                        })?
+                        defer handle.release()
+                        let port = srv.port()
+                        let h_cli = handle.share()
+                        defer h_cli.release()
+
+                        let (_, client_ok) = scope {
+                            let t_cli = fork {
+                                let ok: bool = provide {
+                                    tls.Unaudited,
+                                    http.LiteralLookup,
+                                    http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                                } {
+                                    run_worker_pool_test_client(port)
+                                }
+                                h_cli.shutdown()
+                                ok
+                            }
+
+                            let s_ok: bool = {
+                                let r: Option<()> = try srv.run()
+                                r is .Some(())
+                            }
+                            let c_ok = std.tasks.Task.join_ok<bool>(move t_cli)
+                            (s_ok, c_ok)
+                        }
+                        client_ok
+                    }
+                }
+
+                pool.close()
+                std.tasks.Task.join_ok<()>(move t_pool)
+                assert (inner_res.ok() ?? false)
+            }
+        }
     }
 }

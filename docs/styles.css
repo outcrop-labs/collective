@@ -463,7 +463,7 @@ kbd {
   width: 100%;
   min-width: 0;
   height: 38px;
-  padding: 6px 56px 6px 32px;
+  padding: 6px 46px 6px 32px;
   border: 1px solid var(--rule);
   background: var(--well);
   color: var(--ink);
@@ -473,6 +473,7 @@ kbd {
 .search-input::placeholder {
   color: var(--muted);
   opacity: 1;
+  text-overflow: ellipsis;
 }
 
 .search-input:focus {

@@ -135,6 +135,44 @@ pub fn user_has_admin_access(user: User) -> bool {
         || user_has_perm(user, PERM_INSTANCE_MANAGE)
 }
 
+pub fn caller_can_grant_scopes(caller: User, scopes: [str]) -> bool {
+    if caller.disabled {
+        return false
+    }
+    for i in 0u64..scopes.len() {
+        let s = scopes[i]
+        if !is_valid_user_permission(s) {
+            return false
+        }
+        if !user_has_perm(caller, s) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn caller_can_manage_target(caller: User, target: User) -> bool {
+    if caller.disabled {
+        return false
+    }
+    if user_has_perm(caller, PERM_INSTANCE_MANAGE) {
+        return true
+    }
+    if !user_has_perm(caller, PERM_USERS_MANAGE) {
+        return false
+    }
+    if target.role == "admin" || user_has_perm(target, PERM_INSTANCE_MANAGE) {
+        return false
+    }
+    let raw_eff = effective_user_permissions(target.role, target.custom_permissions, target.permissions.view_of())
+    for i in 0u64..raw_eff.len() {
+        if raw_eff[i] == PERM_INSTANCE_MANAGE {
+            return false
+        }
+    }
+    true
+}
+
 pub fn all_key_scopes() -> Vec<str> {
     [
         KEY_SCOPE_CHAT,
@@ -204,12 +242,22 @@ pub fn wildcard_match(pattern: str, value: str) -> bool {
     pi == p.len()
 }
 
-pub fn key_allows_model(allowed_models: [str], blocked_models: [str], model_id: str) -> bool {
+pub fn is_model_blocked(blocked_models: [str], model_id: str) -> bool {
+    if model_id.is_empty() {
+        return false
+    }
     for i in 0u64..blocked_models.len() {
         let pat = blocked_models[i].trim()
         if !pat.is_empty() && wildcard_match(pat, model_id) {
-            return false
+            return true
         }
+    }
+    false
+}
+
+pub fn key_allows_model(allowed_models: [str], blocked_models: [str], model_id: str) -> bool {
+    if is_model_blocked(blocked_models, model_id) {
+        return false
     }
     if allowed_models.len() == 0 {
         return true
@@ -221,6 +269,22 @@ pub fn key_allows_model(allowed_models: [str], blocked_models: [str], model_id: 
         }
     }
     false
+}
+
+pub fn key_allows_model_pair(
+    allowed_models: [str],
+    blocked_models: [str],
+    public_model_id: str,
+    upstream_model_id: str,
+) -> bool {
+    if is_model_blocked(blocked_models, public_model_id) || is_model_blocked(blocked_models, upstream_model_id) {
+        return false
+    }
+    if allowed_models.len() == 0 {
+        return true
+    }
+    key_allows_model(allowed_models, [], public_model_id)
+        || key_allows_model(allowed_models, [], upstream_model_id)
 }
 
 pub fn key_allows_ip(allowed_ips: [str], client_ip: str) -> bool {

@@ -184,6 +184,10 @@ priv fn icon_svg(name: str) -> str {
         "M1 4H5V2H10V4H19V7H10V9H5V7H1ZM1 13H11V11H16V13H19V16H16V18H11V16H1Z"
     } else if name == "send" {
         "M1 1L20 10L1 19V12L13 10L1 8Z"
+    } else if name == "stop" {
+        "M3 3H17V17H3Z"
+    } else if name == "edit" {
+        "M2 13L12 3L17 8L7 18H2ZM14 1L15 0L20 5L19 6Z"
     } else if name == "delete" {
         "M7 1H13V3H18V6H2V3H7ZM4 8H16V17L14 19H6L4 17ZM7 10V16H9V10ZM11 10V16H13V10Z"
     } else if name == "revoke" {
@@ -713,6 +717,55 @@ priv fn render_models(s: UiState, mut out: std.bytes.Bytes) {
 }
 
 // Playground
+priv fn selected(active: bool) -> str {
+    if active { " selected" } else { "" }
+}
+
+priv fn generation_controls(p: PlaygroundDefaults, live: bool) -> str {
+    let tokens = if live { " data-bind=\"pg_max_tokens\"" } else { "" }
+    let temp = if live { " data-bind=\"pg_temperature\"" } else { "" }
+    let effort = if live { " data-bind=\"pg_reasoning_effort\"" } else { "" }
+    """
+    <label class="field"><span>Reasoning effort</span><select name="reasoning_effort"$effort>
+      <option value="default">Default</option>
+      <option value="low"${selected(p.reasoning_effort == "low")}>Low</option>
+      <option value="medium"${selected(p.reasoning_effort == "medium")}>Medium</option>
+      <option value="high"${selected(p.reasoning_effort == "high")}>High</option>
+      <option value="xhigh"${selected(p.reasoning_effort == "xhigh")}>Extra high</option>
+    </select></label>
+    <label class="field"><span>Max tokens</span><input name="max_tokens"$tokens inputmode="numeric" pattern="[1-9][0-9]*" placeholder="Model default" value="${esc(p.max_tokens)}" /></label>
+    <label class="field"><span>Temperature</span><input name="temperature"$temp inputmode="decimal" pattern="([01]([.][0-9]+)?|[.][0-9]+|2([.]0+)?)" title="Enter a number from 0 to 2" placeholder="Model default" value="${esc(p.temperature)}" /></label>
+    """
+}
+
+// Only line fences are markup. Never include the language hint in an HTML attribute.
+priv fn render_message_content(content: str, mut out: std.bytes.Bytes) {
+    if !content.contains("```") {
+        out.push_str(esc(content))
+        return
+    }
+    let lines = content.split("\n")
+    let code = false
+    let newline = false
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        if (!code && line.starts_with("```")) || (code && line.trim() == "```") {
+            if code {
+                out.push_str("</code></pre>")
+            } else {
+                out.push_str("<pre class=\"pg-code\"><code>")
+            }
+            code = !code
+            newline = false
+        } else {
+            if newline { out.push_str("\n") }
+            out.push_str(esc(line))
+            newline = true
+        }
+    }
+    if code { out.push_str("</code></pre>") }
+}
+
 priv fn render_playground(s: UiState, mut out: std.bytes.Bytes) {
     let can_infer = me_has_perm(s, "inference:use")
     out.push_str("<div class=\"pg-shell\">")
@@ -720,12 +773,14 @@ priv fn render_playground(s: UiState, mut out: std.bytes.Bytes) {
     out.push_str("<div class=\"pg-bar\">")
     out.push_str("<div class=\"pg-bar-left\">")
     out.push_str("<select class=\"model-select mono\" aria-label=\"Target model\" data-bind=\"pg_model\">")
-    if s.catalog.is_empty() {
+    let model = online_model(s)
+    if model.is_empty() {
         out.push_str("<option value=\"\">No online models</option>")
     } else {
         for i in 0u64..s.catalog.len() {
             let m = s.catalog[i]
-            let sel = if s.pg_model == m.id || (s.pg_model.is_empty() && i == 0) { " selected" } else { "" }
+            if m.online_nodes <= 0 { continue }
+            let sel = selected(model == m.id)
             out.push_str("<option value=\"${esc(m.id)}\"$sel>${esc(m.id)}</option>")
         }
     }
@@ -738,7 +793,9 @@ priv fn render_playground(s: UiState, mut out: std.bytes.Bytes) {
     if !s.pg_last_node.is_empty() {
         out.push_str("<span class=\"route-pill mono\">")
         out.push_str(led("ok"))
-        out.push_str("<span class=\"route-node\" title=\"${esc(s.pg_last_node)}\">${esc(s.pg_last_node)}</span><span>${s.pg_last_latency_ms} ms</span></span>")
+        out.push_str("<span class=\"route-node\" title=\"${esc(s.pg_last_node)}\">${esc(s.pg_last_node)}</span>")
+        if s.pg_last_latency_ms > 0 { out.push_str("<span>${s.pg_last_latency_ms} ms</span>") }
+        out.push_str("</span>")
     }
     let param_exp = if s.pg_show_params { "true" } else { "false" }
     out.push_str("""
@@ -750,18 +807,21 @@ priv fn render_playground(s: UiState, mut out: std.bytes.Bytes) {
     out.push_str("</div></div>")
 
     if s.pg_show_params {
-        out.push_str("<div class=\"pg-params\">")
-        out.push_str("<label class=\"field\"><span>Streaming</span><select data-bind=\"pg_stream\"><option value=\"1\"")
-        if s.pg_stream { out.push_str(" selected") }
-        out.push_str(">SSE live stream</option><option value=\"0\"")
-        if !s.pg_stream { out.push_str(" selected") }
-        out.push_str(">Buffered JSON (+ failover)</option></select></label>")
-        if s.advanced_mode || !s.pg_defaults.system.is_empty() {
-            out.push_str("<label class=\"field\"><span>System prompt</span><textarea data-bind=\"pg_system\" rows=\"1\" placeholder=\"Optional instructions\">")
-            out.push_str(esc(s.pg_system))
-            out.push_str("</textarea></label>")
+        let current = PlaygroundDefaults {
+            stream: s.pg_stream, system: s.pg_system.clone(), max_tokens: s.pg_max_tokens.clone(),
+            temperature: s.pg_temperature.clone(), reasoning_effort: s.pg_reasoning_effort.clone(),
         }
-        out.push_str("</div>")
+        out.push_str("""
+        <form class="pg-params" data-form="playground_defaults" data-arg="chat" data-scroll-id="pg-params">
+          <label class="field"><span>Streaming</span><select name="stream" data-bind="pg_stream">
+            <option value="1"${selected(s.pg_stream)}>SSE live stream</option>
+            <option value="0"${selected(!s.pg_stream)}>Buffered JSON</option>
+          </select></label>
+          ${generation_controls(current, true)}
+          <label class="field pg-system"><span>System prompt</span><textarea name="system" data-bind="pg_system" rows="1" placeholder="Optional">${esc(s.pg_system)}</textarea></label>
+          <button class="btn btn-secondary" type="submit">Save defaults</button>
+        </form>
+        """)
     }
 
     out.push_str("<div class=\"pg-messages\" data-scroll-id=\"pg-chat\" data-autoscroll=\"bottom\">")
@@ -770,7 +830,7 @@ priv fn render_playground(s: UiState, mut out: std.bytes.Bytes) {
         out.push_str(plate_svg("optic"))
         if !can_infer {
             out.push_str("<div class=\"reticle-mark mono\">Inference restricted</div><p>Your account lacks the inference:use permission</p>")
-        } else if s.catalog.is_empty() {
+        } else if model.is_empty() {
             out.push_str("<div class=\"reticle-mark mono\">No models online</div><p>Connect a node to start a conversation</p>")
         } else {
             out.push_str("<div class=\"reticle-mark mono\">Ready to chat</div><p>Select a model and send a prompt</p>")
@@ -786,9 +846,22 @@ priv fn render_playground(s: UiState, mut out: std.bytes.Bytes) {
             if !msg.node_name.is_empty() {
                 out.push_str("<span class=\"ok-txt\">${esc(msg.node_name)}</span>")
             }
-            out.push_str("</div><div class=\"msg-body\">")
-            out.push_str(esc(msg.content))
-            if s.pg_streaming && !is_user && i + 1 == s.pg_messages.len() {
+            if msg.latency_ms > 0 {
+                out.push_str("<span class=\"msg-latency\">${msg.latency_ms} ms</span>")
+            }
+            out.push_str("</div>")
+            let live = s.pg_streaming && !is_user && i + 1 == s.pg_messages.len()
+            let thinking = live && msg.content.is_empty()
+            if !is_user && (thinking || !msg.reasoning.is_empty()) {
+                let title = if thinking { "Thinking" } else { "Thought trace" }
+                let opened = if msg.content.is_empty() { " open" } else { "" }
+                out.push_str("<details class=\"pg-reasoning\" data-disclosure=\"thought-$i\"$opened><summary>$title")
+                if thinking { out.push_str("<span class=\"stream-cursor\" aria-hidden=\"true\"></span>") }
+                out.push_str("</summary><div class=\"msg-body\">${esc(msg.reasoning)}</div></details>")
+            }
+            out.push_str("<div class=\"msg-body\">")
+            render_message_content(msg.content, mut out)
+            if live && !thinking {
                 out.push_str("<span class=\"stream-cursor\" aria-hidden=\"true\"></span>")
             }
             out.push_str("</div></div>")
@@ -803,11 +876,16 @@ priv fn render_playground(s: UiState, mut out: std.bytes.Bytes) {
     out.push_str("<form class=\"pg-composer\" data-form=\"playground_send\">")
     let input_dis = if !can_infer { " disabled" } else { "" }
     out.push_str("<textarea name=\"prompt\" aria-label=\"Prompt message\" rows=\"2\" placeholder=\"Write a prompt\" required$input_dis></textarea>")
-    let btn_label = if s.pg_streaming { "Sending…" } else { "Send prompt" }
-    let btn_dis = if s.pg_streaming || !can_infer { " disabled" } else { "" }
-    out.push_str("""
-    <div class="pg-composer-foot"><kbd>Ctrl + Enter</kbd><button type="submit" class="btn btn-primary" aria-label="$btn_label" title="$btn_label (Ctrl+Enter)"$btn_dis>${icon_svg("send")}</button></div>
-    """)
+    if s.pg_streaming {
+        out.push_str("""
+        <div class="pg-composer-foot"><span class="muted" role="status">Receiving response</span><button type="button" class="btn btn-secondary" data-action="stop_stream">${icon_svg("stop")} Stop</button></div>
+        """)
+    } else {
+        let btn_dis = if model.is_empty() || !can_infer { " disabled" } else { "" }
+        out.push_str("""
+        <div class="pg-composer-foot"><kbd>Ctrl + Enter</kbd><button type="submit" class="btn btn-primary" aria-label="Send prompt" title="Send prompt (Ctrl+Enter)"$btn_dis>${icon_svg("send")}</button></div>
+        """)
+    }
     out.push_str("</form></div>")
     out.push_str("</div>")
 }
@@ -978,6 +1056,11 @@ priv fn render_nodes(s: UiState, mut out: std.bytes.Bytes) {
 }
 
 // GPU Pool
+priv fn gpu_vendor(g: NodeGpu) -> str {
+    if g.vendor.is_empty() { return "" }
+    "<span class=\"pill\" title=\"${esc(g.gpu_uuid)}\">${esc(g.vendor)}</span> "
+}
+
 priv fn render_compute(s: UiState, mut out: std.bytes.Bytes) {
     let total_vram: i64 = 0
     let free_vram: i64 = 0
@@ -1028,13 +1111,34 @@ priv fn render_compute(s: UiState, mut out: std.bytes.Bytes) {
             let g = s.gpus[i]
             let used = if g.vram_total_mb > g.vram_free_mb { g.vram_total_mb - g.vram_free_mb } else { 0 }
             let pct = fmt_pct(used, g.vram_total_mb)
-            out.push_str("<tr><td class=\"primary\">${esc(g.model_name)} <span class=\"mono muted\">#${g.gpu_index}</span></td><td data-label=\"Node\">${esc(node_name_for(s, g.node_id))}</td><td data-label=\"VRAM\"><div class=\"inline-meter\"><span class=\"mono\">${fmt_gb(used)}/${fmt_gb(g.vram_total_mb)} GB</span><div class=\"bar bar-inline\"><div class=\"bar-fill warn\" style=\"width:${pct}%\"></div></div></div></td><td data-label=\"Load\" class=\"mono col-num\">${g.utilization_pct}%</td>")
+            out.push_str("<tr><td class=\"primary\">${gpu_vendor(g)}${esc(g.model_name)} <span class=\"mono muted\">#${g.gpu_index}</span></td><td data-label=\"Node\">${esc(node_name_for(s, g.node_id))}</td><td data-label=\"VRAM\"><div class=\"inline-meter\"><span class=\"mono\">${fmt_gb(used)}/${fmt_gb(g.vram_total_mb)} GB</span><div class=\"bar bar-inline\"><div class=\"bar-fill warn\" style=\"width:${pct}%\"></div></div></div></td><td data-label=\"Load\" class=\"mono col-num\">${g.utilization_pct}%</td>")
             if s.advanced_mode {
                 out.push_str("<td data-label=\"Temp\" class=\"mono muted col-num\">${g.temp_c}&deg;C</td><td data-label=\"Driver\" class=\"mono muted\">${esc(g.driver_version)}</td>")
             }
             out.push_str("</tr>")
         }
         out.push_str("</tbody></table></div>")
+    }
+    out.push_str("</section>")
+
+    out.push_str("<section class=\"section\"><div class=\"section-head\"><span class=\"eyebrow section-stamp\">Compute pools</span></div>")
+    if s.pools.is_empty() {
+        out.push_str("<div class=\"empty-row\">No compute pools yet</div>")
+    } else {
+        out.push_str("<div class=\"pool-list\">")
+        for i in 0u64..s.pools.len() {
+            let p = s.pools[i]
+            out.push_str("""
+            <div class="item-row">
+              <div>
+                <div class="pill-wrap"><strong>${esc(p.name)}</strong><span class="pill">${esc(p.visibility)}</span></div>
+                <p class="muted">${esc(p.description)}</p>
+              </div>
+              <div class="row-actions"><code class="mono">${esc(p.id)}</code>${icon_button("copy", p.id, "copy", "Copy pool ID")}</div>
+            </div>
+            """)
+        }
+        out.push_str("</div>")
     }
     out.push_str("</section>")
 
@@ -1746,6 +1850,7 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) -> bool {
                 out.push_str("</div>")
             }
 
+            if can_manage { render_node_editor(n, mut out) }
             out.push_str("<div class=\"drawer-block\"><div class=\"section-head\"><span class=\"eyebrow\">Models (${n.models.len()})</span><div class=\"row-actions\">")
             if can_manage {
                 if n.connection_mode == "direct" {
@@ -1764,9 +1869,15 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) -> bool {
                     if m.upstream_model_id != m.public_model_id || s.advanced_mode {
                         out.push_str("<div class=\"mono muted\">upstream: ${esc(m.upstream_model_id)} &middot; cap ${m.max_concurrency}</div>")
                     }
-                    out.push_str("</div>")
+                    out.push_str("<div class=\"pill-wrap model-features\">")
+                    if !m.enabled { out.push_str("<span class=\"pill warn-txt\">Disabled</span>") }
+                    model_features(m, false, mut out)
+                    out.push_str("</div></div>")
                     if can_manage {
+                        out.push_str("<div class=\"row-actions\">")
+                        out.push_str(icon_button("open_modal_arg", "edit_model|${m.id}", "edit", "Edit model"))
                         out.push_str(icon_button("delete_model", "${n.id}|${m.id}", "delete", "Remove model"))
+                        out.push_str("</div>")
                     }
                     out.push_str("</div>")
                 }
@@ -1778,7 +1889,7 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) -> bool {
                 out.push_str("<div class=\"drawer-block\"><div class=\"eyebrow\">GPUs (${n.gpus.len()})</div><div class=\"item-list\">")
                 for gi in 0u64..n.gpus.len() {
                     let g = n.gpus[gi]
-                    out.push_str("<div class=\"item-row\"><div><div class=\"primary\">${esc(g.model_name)}</div><div class=\"mono muted\">${fmt_gb(g.vram_free_mb)} / ${fmt_gb(g.vram_total_mb)} GB free &middot; ${g.utilization_pct}% util</div></div><span class=\"mono muted\">${g.temp_c}&deg;C</span></div>")
+                    out.push_str("<div class=\"item-row\"><div><div class=\"primary\">${gpu_vendor(g)}${esc(g.model_name)}</div><div class=\"mono muted\">${fmt_gb(g.vram_free_mb)} / ${fmt_gb(g.vram_total_mb)} GB free &middot; ${g.utilization_pct}% util</div></div><span class=\"mono muted\">${g.temp_c}&deg;C</span></div>")
                 }
                 out.push_str("</div></div>")
             }
@@ -1807,7 +1918,8 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) -> bool {
         }
         if found is .Some(m) {
             let can_infer = me_has_perm(s, "inference:use")
-            let curl = "curl ${s.origin}/v1/chat/completions -H \"Authorization: Bearer sk-col-...\" -H \"Content-Type: application/json\" -d '{\"model\":\"${m.id}\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'"
+            let quoted_model = std.json.encode(m.id).replace("'", "'\\''")
+            let curl = "curl ${s.origin}/v1/chat/completions -H \"Authorization: Bearer sk-col-...\" -H \"Content-Type: application/json\" -d '{\"model\":$quoted_model,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'"
             render_drawer_backdrop(s, mut out)
             out.push_str("<aside class=\"drawer\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"drawer-heading\">")
             out.push_str("<div class=\"drawer-head\"><div><div class=\"drawer-plate mono\">Model inspector</div><h2 id=\"drawer-heading\" class=\"drawer-title mono\">${esc(m.id)}</h2></div>${icon_button("close_drawer", "", "close", "Close inspector")}</div>")
@@ -1844,6 +1956,66 @@ priv fn render_drawer(s: UiState, mut out: std.bytes.Bytes) -> bool {
     }
 
     false
+}
+
+priv fn render_node_editor(n: Node, mut out: std.bytes.Bytes) {
+    out.push_str("""
+    <details class="node-editor" data-disclosure="edit-${esc(n.id)}">
+      <summary>Edit node</summary>
+      <form class="form-stack" data-form="update_node" data-arg="${esc(n.id)}">
+        <label class="field"><span>Node name</span><input name="name" value="${esc(n.name)}" required /></label>
+    """)
+    if n.connection_mode == "direct" {
+        let hint = if n.has_upstream_key { "Leave blank to keep current key" } else { "Optional" }
+        out.push_str("""
+        <label class="field"><span>Endpoint URL</span><input class="mono" type="url" name="endpoint_url" value="${esc(n.endpoint_url)}" required /></label>
+        <label class="field"><span>Upstream API key</span><input type="password" name="upstream_api_key" placeholder="$hint" autocomplete="new-password" /></label>
+        <label class="option-check"><input type="checkbox" name="clear_upstream_api_key" value="1" />Remove stored API key</label>
+        """)
+    }
+    out.push_str("""
+        <div class="field-row">
+          <label class="field"><span>Backend engine</span><select name="backend_type">
+    """)
+    let engines: Vec<str> = ["openai", "vllm", "ollama", "llamacpp"]
+    let names: Vec<str> = ["OpenAI-compatible", "vLLM", "Ollama", "llama.cpp"]
+    if !str_vec_contains(engines.view_of(), n.backend_type) {
+        out.push_str("<option selected>${esc(n.backend_type)}</option>")
+    }
+    for i in 0u64..engines.len() {
+        out.push_str("<option value=\"${engines[i]}\"${selected(n.backend_type == engines[i])}>${names[i]}</option>")
+    }
+    out.push_str("""
+          </select></label>
+          <label class="field"><span>Visibility</span><select name="visibility">
+            <option value="collective"${selected(n.visibility == "collective")}>Collective</option>
+            <option value="federated"${selected(n.visibility == "federated")}>Federated</option>
+            <option value="private"${selected(n.visibility == "private")}>Private</option>
+          </select></label>
+        </div>
+        <div class="node-limits">
+          <label class="field"><span>Max concurrency</span><input type="number" name="max_concurrency" value="${n.max_concurrency}" min="1" required /></label>
+          <label class="field"><span>Priority</span><input type="number" name="priority" value="${n.priority}" min="1" max="1000" required /></label>
+          <label class="field"><span>Weight</span><input type="number" name="weight" value="${n.weight}" min="1" required /></label>
+        </div>
+        <button type="submit" class="btn btn-secondary">Save node</button>
+      </form>
+    </details>
+    """)
+}
+
+priv fn model_features(m: NodeModel, edit: bool, mut out: std.bytes.Bytes) {
+    let names: Vec<str> = ["streaming", "tools", "completions", "embeddings", "vision", "reasoning"]
+    let labels: Vec<str> = ["Streaming", "Tools", "Completions", "Embeddings", "Vision", "Reasoning"]
+    let values: Vec<bool> = [m.supports_streaming, m.supports_tools, m.supports_completions, m.supports_embeddings, m.supports_vision, m.supports_reasoning]
+    for i in 0u64..values.len() {
+        if edit {
+            let check = if values[i] { " checked" } else { "" }
+            out.push_str("<label class=\"option-check\"><input type=\"checkbox\" name=\"supports_${names[i]}\" value=\"1\"$check />${labels[i]}</label>")
+        } else if values[i] {
+            out.push_str("<span class=\"pill\">${labels[i]}</span>")
+        }
+    }
 }
 
 priv fn render_adv_toggle(open: bool, label: str, mut out: std.bytes.Bytes) {
@@ -1897,7 +2069,7 @@ priv fn render_modal(s: UiState, mut out: std.bytes.Bytes) {
         out.push_str("<div class=\"adv-panel\"$adv_hidden>")
         out.push_str("<div class=\"field-row-3\">")
         out.push_str("<label class=\"field\"><span>Max concurrency</span><input type=\"number\" name=\"max_concurrency\" value=\"4\" min=\"1\" /></label>")
-        out.push_str("<label class=\"field\"><span>Priority</span><input type=\"number\" name=\"priority\" value=\"100\" /></label>")
+        out.push_str("<label class=\"field\"><span>Priority</span><input type=\"number\" name=\"priority\" value=\"100\" min=\"1\" max=\"1000\" /></label>")
         out.push_str("<label class=\"field\"><span>Visibility</span><select name=\"visibility\"><option value=\"collective\">Collective</option><option value=\"federated\">Federated</option><option value=\"private\">Private</option></select></label>")
         out.push_str("</div>")
         if s.new_node_mode != "tunnel" {
@@ -1972,11 +2144,10 @@ priv fn render_modal(s: UiState, mut out: std.bytes.Bytes) {
         out.push_str("""
         <label class="check-card check-card-accent">
           <input type="checkbox" name="custom_permissions" value="1" />
-          <span><strong>Override role defaults with custom scopes</strong><small class="muted">Select the permissions for this user below</small></span>
+          <span><strong>Override role defaults with custom scopes</strong><small class="muted">Start with member permissions and adjust the scopes below</small></span>
         </label>
         """)
-        render_adv_toggle(s.show_form_advanced, "Fine-grained scopes (12)", mut out)
-        out.push_str("<div class=\"adv-panel\"$adv_hidden>")
+        out.push_str("<div class=\"adv-panel custom-scopes\">")
         render_perm_matrix_groups(member_defaults.view_of(), false, mut out)
         out.push_str("</div></div>")
         out.push_str("<div class=\"modal-foot\"><button type=\"button\" class=\"btn btn-ghost\" data-action=\"close_modal\">Cancel</button><button type=\"submit\" class=\"btn btn-primary\"$dis>Create user</button></div>")
@@ -2004,24 +2175,60 @@ priv fn render_modal(s: UiState, mut out: std.bytes.Bytes) {
         out.push_str("<div class=\"modal-foot\"><button type=\"button\" class=\"btn btn-ghost\" data-action=\"close_modal\">Cancel</button><button type=\"submit\" class=\"btn btn-primary\"$dis>Generate</button></div>")
         out.push_str("</form></div>")
 
-    } else if s.modal == "add_model" {
-        render_modal_head("Add model", mut out)
-        out.push_str("<div class=\"modal-body\">")
-        out.push_str("<form class=\"form-stack\" data-form=\"add_model\" data-arg=\"${esc(s.modal_arg)}\">")
-        out.push_str("<label class=\"field\"><span>Upstream model ID</span><input class=\"mono\" name=\"upstream_model_id\" placeholder=\"qwen2.5:32b\" required /></label>")
-        out.push_str("<label class=\"field\"><span>Public alias (optional)</span><input class=\"mono\" name=\"public_model_id\" placeholder=\"qwen-32b\" /></label>")
-        render_adv_toggle(s.show_form_advanced, "Advanced options", mut out)
-        out.push_str("<div class=\"adv-panel\"$adv_hidden><div class=\"field-row\">")
-        out.push_str("<label class=\"field\"><span>Max concurrency</span><input type=\"number\" name=\"max_concurrency\" value=\"2\" min=\"1\" /></label>")
-        out.push_str("<label class=\"field\"><span>Context window</span><input type=\"number\" name=\"context_length\" value=\"32768\" min=\"1024\" /></label>")
-        out.push_str("</div></div>")
-        out.push_str("<div class=\"modal-foot\"><button type=\"button\" class=\"btn btn-ghost\" data-action=\"close_modal\">Cancel</button><button type=\"submit\" class=\"btn btn-primary\"$dis>Add</button></div>")
-        out.push_str("</form></div>")
+    } else if s.modal == "add_model" || s.modal == "edit_model" {
+        let editing = s.modal == "edit_model"
+        let node_id = if editing { s.selected_node_id.clone() } else { s.modal_arg.clone() }
+        let model: Option<NodeModel> = .None
+        if editing {
+            for i in 0u64..s.nodes.len() {
+                let n = s.nodes[i]
+                if n.id != node_id || !user_can_manage_node(s, n) { continue }
+                for j in 0u64..n.models.len() {
+                    if n.models[j].id == s.modal_arg { model = .Some(n.models[j].clone()) }
+                }
+            }
+        }
+        render_modal_head(if editing { "Edit model" } else { "Add model" }, mut out)
+        if editing && model is .None {
+            out.push_str("<div class=\"modal-body\">This model is no longer available</div>")
+        } else {
+            let m = model ?? NodeModel {}
+            let readonly = if editing { " readonly" } else { "" }
+            let enabled = if m.enabled { " checked" } else { "" }
+            let submit = if editing { "Save model" } else { "Add model" }
+            out.push_str("""
+            <div class="modal-body">
+              <form class="form-stack" data-form="${s.modal}" data-arg="${esc(node_id)}">
+                <label class="field"><span>Upstream model ID</span><input class="mono" name="upstream_model_id" value="${esc(m.upstream_model_id)}"$readonly required /></label>
+                <label class="field"><span>Public alias (optional)</span><input class="mono" name="public_model_id" value="${esc(m.public_model_id)}" placeholder="Use upstream ID" /></label>
+                <div class="field-row">
+                  <label class="field"><span>Max concurrency</span><input type="number" name="max_concurrency" value="${m.max_concurrency}" min="1" required /></label>
+                  <label class="field"><span>Context length</span><input type="number" name="context_length" value="${m.context_length}" min="1" required /></label>
+                </div>
+                <div class="capabilities" role="group" aria-label="Model capabilities">
+            """)
+            model_features(m, true, mut out)
+            out.push_str("""
+                </div>
+                <label class="option-check"><input type="checkbox" name="enabled" value="1"$enabled />Enabled</label>
+                <div class="modal-foot"><button type="button" class="btn btn-ghost" data-action="close_modal">Cancel</button><button type="submit" class="btn btn-primary"$dis>$submit</button></div>
+              </form>
+            </div>
+            """)
+        }
 
     } else if s.modal == "create_job" {
-        render_modal_head("New training job", mut out)
+        render_modal_head("Queue training job", mut out)
         out.push_str("<div class=\"modal-body\">")
         out.push_str("<form class=\"form-stack\" data-form=\"create_job\">")
+        if !s.pools.is_empty() {
+            out.push_str("<label class=\"field\"><span>Compute pool</span><select name=\"pool_id\"><option value=\"\">No preference</option>")
+            for i in 0u64..s.pools.len() {
+                let p = s.pools[i]
+                out.push_str("<option value=\"${esc(p.id)}\">${esc(p.name)}</option>")
+            }
+            out.push_str("</select></label>")
+        }
         out.push_str("<label class=\"field\"><span>Job name</span><input name=\"name\" placeholder=\"outcrop-coder-lora-v1\" required /></label>")
         out.push_str("<div class=\"field-row\">")
         out.push_str("<label class=\"field\"><span>Recipe</span><select name=\"job_type\"><option value=\"lora\">LoRA</option><option value=\"qlora\">QLoRA</option><option value=\"full_finetune\">Full finetune</option><option value=\"eval\">Evaluation</option><option value=\"custom\">Custom</option></select></label>")
@@ -2067,8 +2274,10 @@ priv fn render_modal(s: UiState, mut out: std.bytes.Bytes) {
         out.push_str("</form></div>")
 
     } else if s.modal == "confirm_delete" {
-        let parts = s.modal_arg.split("|")
-        let label = if parts.len() >= 3 { parts[2] } else { "this item" }
+        let label = match removal_target(s.modal_arg) {
+            .Some(target) => target.label.clone(),
+            .None => "this item",
+        }
         render_modal_head("Confirm removal", mut out)
         out.push_str("<div class=\"modal-body\">")
         out.push_str("<p class=\"modal-copy\">Remove <strong class=\"primary\">${esc(label)}</strong>? This action cannot be undone.</p>")
@@ -2211,6 +2420,7 @@ priv fn render_preferences(s: UiState, mut out: std.bytes.Bytes) {
             <option value="1"$live>SSE live stream</option>
             <option value="0"$buffered>Buffered JSON</option>
           </select></label>
+          <div class="generation-defaults">${generation_controls(s.pg_defaults, false)}</div>
           <label class="field"><span>System prompt</span><textarea name="system" rows="2" placeholder="Optional instructions for new chats">${esc(s.pg_defaults.system)}</textarea></label>
           <div class="settings-actions">
             <button type="submit" class="btn btn-primary">Save defaults</button>
@@ -2266,7 +2476,8 @@ priv fn render_about(s: UiState, mut out: std.bytes.Bytes) {
 
 priv fn render_identity(s: UiState, mut out: std.bytes.Bytes) {
     let base = if s.instance.public_url.is_empty() { s.origin.clone() } else { s.instance.public_url.clone() }
-    let endpoint = if base.ends_with("/") { "${base}v1" } else { "${base}/v1" }
+    let clean = if base.ends_with("/") { base[0..base.len() - 1].clone() } else { base.clone() }
+    let endpoint = if clean.ends_with("/v1") { clean.clone() } else { "${clean}/v1" }
     let fingerprint = instance_fingerprint(s.instance.ed25519_pub_hex)
     out.push_str("""
         <div class="field"><span>OpenAI-compatible endpoint</span>

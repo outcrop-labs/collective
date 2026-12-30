@@ -80,6 +80,12 @@ pub fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock 
     }
     errdefer bsqlite.Database.close(move db)
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    exec_sql(mut db, """
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA busy_timeout = 5000;
+        PRAGMA foreign_keys = ON;
+    """)?
     migrate(mut db)?
     db
 }
@@ -92,6 +98,11 @@ pub fn open_memory_db() -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } 
     }
     errdefer bsqlite.Database.close(move db)
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    exec_sql(mut db, """
+        PRAGMA synchronous = NORMAL;
+        PRAGMA busy_timeout = 5000;
+        PRAGMA foreign_keys = ON;
+    """)?
     migrate(mut db)?
     db
 }
@@ -174,6 +185,10 @@ pub fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError
             supports_streaming INTEGER NOT NULL DEFAULT 1,
             supports_tools INTEGER NOT NULL DEFAULT 1,
             enabled INTEGER NOT NULL DEFAULT 1,
+            supports_completions INTEGER NOT NULL DEFAULT 1,
+            supports_embeddings INTEGER NOT NULL DEFAULT 0,
+            supports_vision INTEGER NOT NULL DEFAULT 0,
+            supports_reasoning INTEGER NOT NULL DEFAULT 0,
             UNIQUE(node_id, upstream_model_id)
         );
 
@@ -189,6 +204,9 @@ pub fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError
             driver_version TEXT NOT NULL DEFAULT '',
             available_for_training INTEGER NOT NULL DEFAULT 1,
             updated_at INTEGER NOT NULL,
+            gpu_uuid TEXT NOT NULL DEFAULT '',
+            vendor TEXT NOT NULL DEFAULT 'nvidia',
+            hostname TEXT NOT NULL DEFAULT '',
             UNIQUE(node_id, gpu_index)
         );
 
@@ -331,6 +349,30 @@ pub fn migrate(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError
     try_alter(mut db, "ALTER TABLE audit_logs ADD COLUMN target_id TEXT NOT NULL DEFAULT ''")
     try_alter(mut db, "ALTER TABLE audit_logs ADD COLUMN detail_json TEXT NOT NULL DEFAULT '{}'")
     try_alter(mut db, "ALTER TABLE audit_logs ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0")
+
+    try_alter(mut db, "ALTER TABLE node_gpus ADD COLUMN gpu_uuid TEXT NOT NULL DEFAULT ''")
+    try_alter(mut db, "ALTER TABLE node_gpus ADD COLUMN vendor TEXT NOT NULL DEFAULT 'nvidia'")
+    try_alter(mut db, "ALTER TABLE node_gpus ADD COLUMN hostname TEXT NOT NULL DEFAULT ''")
+
+    try_alter(mut db, "ALTER TABLE node_models ADD COLUMN supports_completions INTEGER NOT NULL DEFAULT 1")
+    try_alter(mut db, "ALTER TABLE node_models ADD COLUMN supports_embeddings INTEGER NOT NULL DEFAULT 0")
+    try_alter(mut db, "ALTER TABLE node_models ADD COLUMN supports_vision INTEGER NOT NULL DEFAULT 0")
+    try_alter(mut db, "ALTER TABLE node_models ADD COLUMN supports_reasoning INTEGER NOT NULL DEFAULT 0")
+
+    exec_sql(mut db, """
+        CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+        CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+        CREATE INDEX IF NOT EXISTS idx_api_keys_user_id ON api_keys(user_id);
+        CREATE INDEX IF NOT EXISTS idx_nodes_owner_user_id ON nodes(owner_user_id);
+        CREATE INDEX IF NOT EXISTS idx_nodes_agent_token_hash ON nodes(agent_token_hash);
+        CREATE INDEX IF NOT EXISTS idx_node_models_node_id ON node_models(node_id);
+        CREATE INDEX IF NOT EXISTS idx_node_models_public_model_id ON node_models(public_model_id);
+        CREATE INDEX IF NOT EXISTS idx_node_gpus_node_id ON node_gpus(node_id);
+        CREATE INDEX IF NOT EXISTS idx_usage_logs_created_at ON usage_logs(created_at);
+        CREATE INDEX IF NOT EXISTS idx_usage_logs_user_id ON usage_logs(user_id);
+        CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at);
+        CREATE INDEX IF NOT EXISTS idx_training_jobs_status ON training_jobs(status);
+    """)?
 }
 
 // --- Instance Config ---
@@ -487,7 +529,7 @@ pub fn create_user_full(
         fail StoreError.BadInput { detail: "monthly_token_limit cannot be negative" }
     }
     let dname = if display_name.trim().is_empty() { uname.clone() } else { display_name.trim() }
-    let existing = query_p(mut db, "SELECT id FROM users WHERE username = ?", [bsqlite.OwnedVal.text(uname)])?
+    let existing = query_p(mut db, "SELECT id FROM users WHERE LOWER(username) = LOWER(?)", [bsqlite.OwnedVal.text(uname)])?
     if existing.len() > 0 {
         fail StoreError.Conflict { detail: "username already exists" }
     }
@@ -555,10 +597,11 @@ pub fn update_profile(mut db: bsqlite.Database, id: str, req: UpdateProfileReque
     let username = req.username.trim()
     if username.is_empty() { fail StoreError.BadInput { detail: "Username is required" } }
     let user = get_user_by_id_at(mut db, id, now)? ?? fail StoreError.NotFound { entity: "user" }
-    if user.username != username {
-        let taken = query_p(mut db, "SELECT id FROM users WHERE username = ?", [bsqlite.OwnedVal.text(username)])?
-        if taken.len() > 0 { fail StoreError.Conflict { detail: "Username already taken" } }
-    }
+    let taken = query_p(mut db, "SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ?", [
+        bsqlite.OwnedVal.text(username),
+        bsqlite.OwnedVal.text(id),
+    ])?
+    if taken.len() > 0 { fail StoreError.Conflict { detail: "Username already taken" } }
     user.username = username
     user.display_name = if req.display_name.trim().is_empty() { user.username.clone() } else { req.display_name.trim() }
     let _ = exec_p(mut db, "UPDATE users SET username = ?, display_name = ? WHERE id = ?", [
@@ -567,14 +610,33 @@ pub fn update_profile(mut db: bsqlite.Database, id: str, req: UpdateProfileReque
     hydrate_user(mut db, user, now)?
 }
 
+pub fn update_user_profile(mut db: bsqlite.Database, id: str, req: UpdateProfileRequest, now: i64) -> User needs { std.sys.Fs } fails { StoreError } {
+    update_profile(mut db, id, req, now)?
+}
+
 pub fn get_password_hash(mut db: bsqlite.Database, id: str) -> str needs { std.sys.Fs } fails { StoreError } {
     let rows = query_p(mut db, "SELECT password_hash FROM users WHERE id = ? AND disabled = 0", [bsqlite.OwnedVal.text(id)])?
     if rows.len() == 0 { fail StoreError.Unauthorized { detail: "Account unavailable" } }
     cell_str(rows, 0, 0)
 }
 
+pub fn get_user_by_username_at(mut db: bsqlite.Database, username: str, now: i64) -> Option<User> needs { std.sys.Fs } fails { StoreError } {
+    let uname = username.trim()
+    if uname.is_empty() { return .None }
+    let rows = query_p(mut db, "SELECT $USER_SELECT_COLS FROM users u WHERE LOWER(u.username) = LOWER(?)", [bsqlite.OwnedVal.text(uname)])?
+    if rows.len() == 0 { return .None }
+    let u = user_from_row(rows, 0, now)
+    .Some(hydrate_user(mut db, u, now)?)
+}
+
+pub fn get_user_by_username(mut db: bsqlite.Database, username: str) -> Option<User> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    get_user_by_username_at(mut db, username, now_epoch_s())?
+}
+
 pub fn get_user_auth(mut db: bsqlite.Database, username: str, now: i64) -> Option<(User, str)> needs { std.sys.Fs } fails { StoreError } {
-    let rows = query_p(mut db, "SELECT $USER_SELECT_COLS, u.password_hash FROM users u WHERE u.username = ?", [bsqlite.OwnedVal.text(username.trim())])?
+    let uname = username.trim()
+    if uname.is_empty() { return .None }
+    let rows = query_p(mut db, "SELECT $USER_SELECT_COLS, u.password_hash FROM users u WHERE LOWER(u.username) = LOWER(?)", [bsqlite.OwnedVal.text(uname)])?
     if rows.len() == 0 { return .None }
     let user = hydrate_user(mut db, user_from_row(rows, 0, now), now)?
     let hash = cell_str(rows, 0, 12)
@@ -618,6 +680,9 @@ pub fn count_active_users_with_perm(mut db: bsqlite.Database, scope: str) -> i64
 }
 
 pub fn admin_update_user(mut db: bsqlite.Database, id: str, req: AdminUpdateUserRequest, now: i64) -> User needs { std.sys.Fs } fails { StoreError } {
+    exec_sql(mut db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try exec_sql(mut db, "ROLLBACK") }
+
     let cur = get_user_by_id_at(mut db, id, now)? ?? fail StoreError.NotFound { entity: "user" }
 
     let next_username = match req.username {
@@ -626,13 +691,11 @@ pub fn admin_update_user(mut db: bsqlite.Database, id: str, req: AdminUpdateUser
             if trimmed.is_empty() {
                 fail StoreError.BadInput { detail: "username cannot be empty" }
             }
-            if trimmed != cur.username {
-                let taken = query_p(mut db, "SELECT id FROM users WHERE username = ? AND id != ?", [
-                    bsqlite.OwnedVal.text(trimmed), bsqlite.OwnedVal.text(id),
-                ])?
-                if taken.len() > 0 {
-                    fail StoreError.Conflict { detail: "username already exists" }
-                }
+            let taken = query_p(mut db, "SELECT id FROM users WHERE LOWER(username) = LOWER(?) AND id != ?", [
+                bsqlite.OwnedVal.text(trimmed), bsqlite.OwnedVal.text(id),
+            ])?
+            if taken.len() > 0 {
+                fail StoreError.Conflict { detail: "username already exists" }
             }
             trimmed
         },
@@ -717,7 +780,9 @@ pub fn admin_update_user(mut db: bsqlite.Database, id: str, req: AdminUpdateUser
         let _ = exec_p(mut db, "DELETE FROM sessions WHERE user_id = ?", [bsqlite.OwnedVal.text(id)])?
     }
 
-    get_user_by_id_at(mut db, id, now)? ?? fail StoreError.NotFound { entity: "user" }
+    let updated = get_user_by_id_at(mut db, id, now)? ?? fail StoreError.NotFound { entity: "user" }
+    exec_sql(mut db, "COMMIT")?
+    updated
 }
 
 pub fn admin_reset_password(mut db: bsqlite.Database, id: str, new_hash: str) -> i64 needs { std.sys.Fs } fails { StoreError } {
@@ -746,15 +811,25 @@ pub fn admin_delete_user(mut db: bsqlite.Database, actor_user_id: str, target_id
     if actor_user_id == target_id {
         fail StoreError.BadInput { detail: "Cannot delete your own account" }
     }
+    exec_sql(mut db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try exec_sql(mut db, "ROLLBACK") }
+
     let target = get_user_by_id_at(mut db, target_id, now)? ?? fail StoreError.NotFound { entity: "user" }
     if user_has_perm(target, PERM_USERS_MANAGE) {
         if count_active_users_with_perm(mut db, PERM_USERS_MANAGE)? <= 1 {
             fail StoreError.BadInput { detail: "Cannot delete the last active user with users:manage" }
         }
     }
+    let _ = exec_p(mut db, "DELETE FROM node_models WHERE node_id IN (SELECT id FROM nodes WHERE owner_user_id = ?)", [bsqlite.OwnedVal.text(target_id)])?
+    let _ = exec_p(mut db, "DELETE FROM node_gpus WHERE node_id IN (SELECT id FROM nodes WHERE owner_user_id = ?)", [bsqlite.OwnedVal.text(target_id)])?
+    let _ = exec_p(mut db, "DELETE FROM nodes WHERE owner_user_id = ?", [bsqlite.OwnedVal.text(target_id)])?
+    let _ = exec_p(mut db, "DELETE FROM training_jobs WHERE submitted_by = ?", [bsqlite.OwnedVal.text(target_id)])?
+    let _ = exec_p(mut db, "UPDATE training_jobs SET pool_id = '' WHERE pool_id IN (SELECT id FROM compute_pools WHERE owner_user_id = ?)", [bsqlite.OwnedVal.text(target_id)])?
+    let _ = exec_p(mut db, "DELETE FROM compute_pools WHERE owner_user_id = ?", [bsqlite.OwnedVal.text(target_id)])?
     let _ = exec_p(mut db, "DELETE FROM sessions WHERE user_id = ?", [bsqlite.OwnedVal.text(target_id)])?
     let _ = exec_p(mut db, "DELETE FROM api_keys WHERE user_id = ?", [bsqlite.OwnedVal.text(target_id)])?
     let _ = exec_p(mut db, "DELETE FROM users WHERE id = ?", [bsqlite.OwnedVal.text(target_id)])?
+    exec_sql(mut db, "COMMIT")?
     target
 }
 
@@ -780,13 +855,22 @@ pub fn create_invite_with_permissions(
     permissions: [str],
     now: i64,
 ) -> Invite needs { std.sys.Fs } fails { StoreError } {
-    let uses_cap = if max_uses <= 0 { 1 } else { max_uses }
+    if max_uses <= 0 {
+        fail StoreError.BadInput { detail: "max_uses must be positive" }
+    }
+    if expires_at < 0 {
+        fail StoreError.BadInput { detail: "expires_at cannot be negative" }
+    }
+    let clean_role = if role.trim().is_empty() { "member" } else { role.trim() }
+    if !is_valid_role(clean_role) {
+        fail StoreError.BadInput { detail: "invalid role: must be admin, member, or guest" }
+    }
     let valid_perms = filter_valid_user_permissions(permissions)
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(code),
-        bsqlite.OwnedVal.text(role),
+        bsqlite.OwnedVal.text(clean_role),
         bsqlite.OwnedVal.text(created_by),
-        bsqlite.OwnedVal.Int(uses_cap),
+        bsqlite.OwnedVal.Int(max_uses),
         bsqlite.OwnedVal.Int(expires_at),
         bsqlite.OwnedVal.Int(now),
         bsqlite.OwnedVal.text(encode_str_vec(valid_perms.view_of())),
@@ -794,9 +878,9 @@ pub fn create_invite_with_permissions(
     let _ = exec_p(mut db, "INSERT INTO invites (code, role, created_by, max_uses, uses, expires_at, revoked, created_at, permissions_json) VALUES (?, ?, ?, ?, 0, ?, 0, ?, ?)", params.view_of())?
     Invite {
         code: code.clone(),
-        role: role.clone(),
+        role: clean_role,
         created_by: created_by.clone(),
-        max_uses: uses_cap,
+        max_uses,
         uses: 0,
         expires_at,
         revoked: false,
@@ -815,6 +899,23 @@ pub fn create_invite(
     now: i64,
 ) -> Invite needs { std.sys.Fs } fails { StoreError } {
     create_invite_with_permissions(mut db, code, role, created_by, max_uses, expires_at, [], now)?
+}
+
+pub fn create_invite_from_request(
+    mut db: bsqlite.Database,
+    code: str,
+    created_by: str,
+    req: CreateInviteRequest,
+    now: i64,
+) -> Invite needs { std.sys.Fs } fails { StoreError } {
+    if req.max_uses <= 0 {
+        fail StoreError.BadInput { detail: "max_uses must be positive" }
+    }
+    if req.expires_in_hours < 0 {
+        fail StoreError.BadInput { detail: "expires_in_hours cannot be negative" }
+    }
+    let expires_at = if req.expires_in_hours > 0 { now + req.expires_in_hours * 3600 } else { 0 }
+    create_invite_with_permissions(mut db, code, req.role, created_by, req.max_uses, expires_at, req.permissions.view_of(), now)?
 }
 
 pub fn list_invites(mut db: bsqlite.Database) -> Vec<Invite> needs { std.sys.Fs } fails { StoreError } {
@@ -869,6 +970,44 @@ pub fn revoke_invite(mut db: bsqlite.Database, code: str) needs { std.sys.Fs } f
     let _ = exec_p(mut db, "UPDATE invites SET revoked = 1 WHERE code = ?", [bsqlite.OwnedVal.text(code)])?
 }
 
+pub fn register_user_with_invite(
+    mut db: bsqlite.Database,
+    id: str,
+    invite_code: str,
+    username: str,
+    display_name: str,
+    password_hash: str,
+    now: i64,
+    session_token_hash: str = "",
+    session_expires_at: i64 = 0,
+) -> User needs { std.sys.Fs } fails { StoreError } {
+    exec_sql(mut db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try exec_sql(mut db, "ROLLBACK") }
+
+    let inv = redeem_invite(mut db, invite_code, now)?
+    let inv_perms = filter_valid_user_permissions(inv.permissions.view_of())
+    let custom_perms = !inv_perms.is_empty()
+    let user = create_user_full(
+        mut db,
+        id,
+        username,
+        display_name,
+        inv.role,
+        password_hash,
+        inv.created_by,
+        custom_perms,
+        inv_perms.view_of(),
+        0,
+        now,
+    )?
+    if !session_token_hash.is_empty() && session_expires_at > 0 {
+        create_session(mut db, session_token_hash, user.id, session_expires_at, now)?
+    }
+    let hydrated = hydrate_user(mut db, user, now)?
+    exec_sql(mut db, "COMMIT")?
+    hydrated
+}
+
 pub fn create_session(mut db: bsqlite.Database, token_hash: str, user_id: str, expires_at: i64, now: i64) needs { std.sys.Fs } fails { StoreError } {
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(token_hash),
@@ -919,8 +1058,38 @@ pub fn change_password(
 
 // --- Nodes, Models, GPUs ---
 
+priv fn clamp_node_priority(p: i64) -> i64 {
+    if p < 1 {
+        1
+    } else if p > 1000 {
+        1000
+    } else {
+        p
+    }
+}
+
+priv fn node_gpu_from_row(rows: bsqlite.RowSet, i: u64) -> NodeGpu {
+    let vendor_raw = cell_str(rows, i, 12)
+    NodeGpu {
+        id: cell_str(rows, i, 0),
+        node_id: cell_str(rows, i, 1),
+        gpu_index: cell_i64(rows, i, 2),
+        model_name: cell_str(rows, i, 3),
+        vram_total_mb: cell_i64(rows, i, 4),
+        vram_free_mb: cell_i64(rows, i, 5),
+        utilization_pct: cell_i64(rows, i, 6),
+        temp_c: cell_i64(rows, i, 7),
+        driver_version: cell_str(rows, i, 8),
+        available_for_training: cell_bool(rows, i, 9),
+        updated_at: cell_i64(rows, i, 10),
+        gpu_uuid: cell_str(rows, i, 11),
+        vendor: if vendor_raw.is_empty() { "nvidia" } else { vendor_raw },
+        hostname: cell_str(rows, i, 13),
+    }
+}
+
 pub fn list_node_models(mut db: bsqlite.Database, node_id: str) -> Vec<NodeModel> needs { std.sys.Fs } fails { StoreError } {
-    let rows = query_p(mut db, "SELECT id, node_id, upstream_model_id, public_model_id, max_concurrency, context_length, supports_streaming, supports_tools, enabled FROM node_models WHERE node_id = ? ORDER BY public_model_id ASC", [bsqlite.OwnedVal.text(node_id)])?
+    let rows = query_p(mut db, "SELECT id, node_id, upstream_model_id, public_model_id, max_concurrency, context_length, supports_streaming, supports_tools, enabled, supports_completions, supports_embeddings, supports_vision, supports_reasoning FROM node_models WHERE node_id = ? ORDER BY public_model_id ASC", [bsqlite.OwnedVal.text(node_id)])?
     let out: Vec<NodeModel> = []
     for i in 0u64..rows.len() {
         out.push(NodeModel {
@@ -933,49 +1102,85 @@ pub fn list_node_models(mut db: bsqlite.Database, node_id: str) -> Vec<NodeModel
             supports_streaming: cell_bool(rows, i, 6),
             supports_tools: cell_bool(rows, i, 7),
             enabled: cell_bool(rows, i, 8),
+            supports_completions: cell_bool(rows, i, 9),
+            supports_embeddings: cell_bool(rows, i, 10),
+            supports_vision: cell_bool(rows, i, 11),
+            supports_reasoning: cell_bool(rows, i, 12),
         })
     }
     out
 }
 
 pub fn list_node_gpus(mut db: bsqlite.Database, node_id: str) -> Vec<NodeGpu> needs { std.sys.Fs } fails { StoreError } {
-    let rows = query_p(mut db, "SELECT id, node_id, gpu_index, model_name, vram_total_mb, vram_free_mb, utilization_pct, temp_c, driver_version, available_for_training, updated_at FROM node_gpus WHERE node_id = ? ORDER BY gpu_index ASC", [bsqlite.OwnedVal.text(node_id)])?
+    let rows = query_p(mut db, "SELECT id, node_id, gpu_index, model_name, vram_total_mb, vram_free_mb, utilization_pct, temp_c, driver_version, available_for_training, updated_at, gpu_uuid, vendor, hostname FROM node_gpus WHERE node_id = ? ORDER BY gpu_index ASC", [bsqlite.OwnedVal.text(node_id)])?
     let out: Vec<NodeGpu> = []
     for i in 0u64..rows.len() {
-        out.push(NodeGpu {
-            id: cell_str(rows, i, 0),
-            node_id: cell_str(rows, i, 1),
-            gpu_index: cell_i64(rows, i, 2),
-            model_name: cell_str(rows, i, 3),
-            vram_total_mb: cell_i64(rows, i, 4),
-            vram_free_mb: cell_i64(rows, i, 5),
-            utilization_pct: cell_i64(rows, i, 6),
-            temp_c: cell_i64(rows, i, 7),
-            driver_version: cell_str(rows, i, 8),
-            available_for_training: cell_bool(rows, i, 9),
-            updated_at: cell_i64(rows, i, 10),
-        })
+        out.push(node_gpu_from_row(rows, i))
     }
     out
 }
 
 pub fn list_all_gpus(mut db: bsqlite.Database) -> Vec<NodeGpu> needs { std.sys.Fs } fails { StoreError } {
-    let rows = query_p(mut db, "SELECT id, node_id, gpu_index, model_name, vram_total_mb, vram_free_mb, utilization_pct, temp_c, driver_version, available_for_training, updated_at FROM node_gpus ORDER BY node_id ASC, gpu_index ASC", [])?
+    let rows = query_p(mut db, "SELECT id, node_id, gpu_index, model_name, vram_total_mb, vram_free_mb, utilization_pct, temp_c, driver_version, available_for_training, updated_at, gpu_uuid, vendor, hostname FROM node_gpus ORDER BY node_id ASC, gpu_index ASC", [])?
     let out: Vec<NodeGpu> = []
     for i in 0u64..rows.len() {
-        out.push(NodeGpu {
-            id: cell_str(rows, i, 0),
-            node_id: cell_str(rows, i, 1),
-            gpu_index: cell_i64(rows, i, 2),
-            model_name: cell_str(rows, i, 3),
-            vram_total_mb: cell_i64(rows, i, 4),
-            vram_free_mb: cell_i64(rows, i, 5),
-            utilization_pct: cell_i64(rows, i, 6),
-            temp_c: cell_i64(rows, i, 7),
-            driver_version: cell_str(rows, i, 8),
-            available_for_training: cell_bool(rows, i, 9),
-            updated_at: cell_i64(rows, i, 10),
-        })
+        out.push(node_gpu_from_row(rows, i))
+    }
+    out
+}
+
+pub fn list_all_gpus_for_user(
+    mut db: bsqlite.Database,
+    caller: User,
+    now_s: i64,
+    stale_s: i64,
+) -> Vec<NodeGpu> needs { std.sys.Fs } fails { StoreError } {
+    let can_manage_all = user_has_perm(caller, PERM_NODES_MANAGE_ALL)
+    let rows = query_p(
+        mut db,
+        "SELECT g.id, g.node_id, g.gpu_index, g.model_name, g.vram_total_mb, g.vram_free_mb, g.utilization_pct, g.temp_c, g.driver_version, g.available_for_training, g.updated_at, g.gpu_uuid, g.vendor, g.hostname, n.owner_user_id, n.connection_mode, n.visibility, n.status, n.last_heartbeat_at, n.enabled FROM node_gpus g JOIN nodes n ON n.id = g.node_id ORDER BY g.updated_at DESC, g.node_id ASC, g.gpu_index ASC",
+        [],
+    )?
+    let seen_phys: Set<str> = Set.new()
+    let out: Vec<NodeGpu> = []
+    for i in 0u64..rows.len() {
+        let owner_id = cell_str(rows, i, 14)
+        let conn_mode = cell_str(rows, i, 15)
+        let visibility = cell_str(rows, i, 16)
+        let status = cell_str(rows, i, 17)
+        let last_hb = cell_i64(rows, i, 18)
+        let enabled = cell_bool(rows, i, 19)
+
+        if !enabled || status != "online" {
+            continue
+        }
+        if stale_s > 0 && conn_mode == "tunnel" && (last_hb <= 0 || (now_s - last_hb) > stale_s) {
+            continue
+        }
+        if visibility == "private" && owner_id != caller.id && !can_manage_all {
+            continue
+        }
+
+        let gpu = node_gpu_from_row(rows, i)
+        let uuid_clean = std.text.ascii_lower_str(gpu.gpu_uuid.trim())
+        let host_clean = std.text.ascii_lower_str(gpu.hostname.trim())
+        let model_clean = std.text.ascii_lower_str(gpu.model_name.trim())
+
+        let phys_key = if !uuid_clean.is_empty() {
+            "uuid:${uuid_clean}"
+        } else if !host_clean.is_empty() {
+            "host:${host_clean}:${gpu.gpu_index}:${model_clean}"
+        } else {
+            ""
+        }
+
+        if !phys_key.is_empty() {
+            if seen_phys.contains(phys_key) {
+                continue
+            }
+            let _ = seen_phys.insert(phys_key)
+        }
+        out.push(gpu)
     }
     out
 }
@@ -997,7 +1202,7 @@ pub fn create_node(
     }
     let init_status = if mode != "tunnel" && !req.endpoint_url.trim().is_empty() { "online" } else { "offline" }
     let max_c = if req.max_concurrency <= 0 { 4 } else { req.max_concurrency }
-    let prio = if req.priority <= 0 { 100 } else { req.priority }
+    let prio = clamp_node_priority(req.priority)
     let wt = if req.weight <= 0 { 100 } else { req.weight }
     let vis = if req.visibility.is_empty() { "collective" } else { req.visibility }
     let btype = if req.backend_type.is_empty() { "openai" } else { req.backend_type }
@@ -1088,13 +1293,14 @@ pub fn get_node_by_agent_token_hash(mut db: bsqlite.Database, token_hash: str) -
 pub fn update_node(mut db: bsqlite.Database, node_id: str, req: UpdateNodeRequest) -> Node needs { std.sys.Fs } fails { StoreError } {
     let cur = get_node(mut db, node_id)? ?? fail StoreError.NotFound { entity: "node" }
     let name = if req.name.trim().is_empty() { cur.name } else { req.name.trim() }
-    let endpoint_url = if req.endpoint_url.trim().is_empty() { cur.endpoint_url } else { req.endpoint_url.trim() }
+    let endpoint_url = if req.endpoint_url.trim().is_empty() { cur.endpoint_url.clone() } else { req.endpoint_url.trim() }
     let backend_type = if req.backend_type.trim().is_empty() { cur.backend_type } else { req.backend_type.trim() }
     let max_c = if req.max_concurrency > 0 { req.max_concurrency } else { cur.max_concurrency }
-    let prio = if req.priority > 0 { req.priority } else { cur.priority }
+    let prio = if req.priority >= 0 { clamp_node_priority(req.priority) } else { clamp_node_priority(cur.priority) }
     let wt = if req.weight > 0 { req.weight } else { cur.weight }
     let vis = if req.visibility.trim().is_empty() { cur.visibility } else { req.visibility.trim() }
     let enabled_val = req.enabled ?? cur.enabled
+    let url_changed = endpoint_url != cur.endpoint_url
 
     let params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(name),
@@ -1108,7 +1314,9 @@ pub fn update_node(mut db: bsqlite.Database, node_id: str, req: UpdateNodeReques
         bsqlite.OwnedVal.text(node_id),
     ]
     let _ = exec_p(mut db, "UPDATE nodes SET name = ?, endpoint_url = ?, backend_type = ?, max_concurrency = ?, priority = ?, weight = ?, visibility = ?, enabled = ? WHERE id = ?", params.view_of())?
-    if !req.upstream_api_key.is_empty() {
+    if req.clear_upstream_api_key || (url_changed && req.upstream_api_key.is_empty()) {
+        let _ = exec_p(mut db, "UPDATE nodes SET upstream_api_key = '' WHERE id = ?", [bsqlite.OwnedVal.text(node_id)])?
+    } else if !req.upstream_api_key.is_empty() {
         let _ = exec_p(mut db, "UPDATE nodes SET upstream_api_key = ? WHERE id = ?", [bsqlite.OwnedVal.text(req.upstream_api_key), bsqlite.OwnedVal.text(node_id)])?
     }
     get_node(mut db, node_id)? ?? fail StoreError.NotFound { entity: "node" }
@@ -1160,9 +1368,13 @@ pub fn upsert_node_model(
             bsqlite.OwnedVal.Int(if req.supports_streaming { 1 } else { 0 }),
             bsqlite.OwnedVal.Int(if req.supports_tools { 1 } else { 0 }),
             bsqlite.OwnedVal.Int(if req.enabled { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if req.supports_completions { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if req.supports_embeddings { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if req.supports_vision { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if req.supports_reasoning { 1 } else { 0 }),
             bsqlite.OwnedVal.text(final_id),
         ]
-        let _ = exec_p(mut db, "UPDATE node_models SET public_model_id = ?, max_concurrency = ?, context_length = ?, supports_streaming = ?, supports_tools = ?, enabled = ? WHERE id = ?", params.view_of())?
+        let _ = exec_p(mut db, "UPDATE node_models SET public_model_id = ?, max_concurrency = ?, context_length = ?, supports_streaming = ?, supports_tools = ?, enabled = ?, supports_completions = ?, supports_embeddings = ?, supports_vision = ?, supports_reasoning = ? WHERE id = ?", params.view_of())?
     } else {
         let params: Vec<bsqlite.OwnedVal> = [
             bsqlite.OwnedVal.text(final_id),
@@ -1174,8 +1386,12 @@ pub fn upsert_node_model(
             bsqlite.OwnedVal.Int(if req.supports_streaming { 1 } else { 0 }),
             bsqlite.OwnedVal.Int(if req.supports_tools { 1 } else { 0 }),
             bsqlite.OwnedVal.Int(if req.enabled { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if req.supports_completions { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if req.supports_embeddings { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if req.supports_vision { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if req.supports_reasoning { 1 } else { 0 }),
         ]
-        let _ = exec_p(mut db, "INSERT INTO node_models (id, node_id, upstream_model_id, public_model_id, max_concurrency, context_length, supports_streaming, supports_tools, enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", params.view_of())?
+        let _ = exec_p(mut db, "INSERT INTO node_models (id, node_id, upstream_model_id, public_model_id, max_concurrency, context_length, supports_streaming, supports_tools, enabled, supports_completions, supports_embeddings, supports_vision, supports_reasoning) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params.view_of())?
     }
     NodeModel {
         id: final_id,
@@ -1187,7 +1403,101 @@ pub fn upsert_node_model(
         supports_streaming: req.supports_streaming,
         supports_tools: req.supports_tools,
         enabled: req.enabled,
+        supports_completions: req.supports_completions,
+        supports_embeddings: req.supports_embeddings,
+        supports_vision: req.supports_vision,
+        supports_reasoning: req.supports_reasoning,
     }
+}
+
+pub fn sync_discovered_node_models(
+    mut db: bsqlite.Database,
+    node_id: str,
+    models: [AgentModelReport],
+    max_concurrency: i64,
+    prune_missing: bool,
+) needs { std.sys.Fs, std.sys.Random } fails { StoreError } {
+    exec_sql(mut db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try exec_sql(mut db, "ROLLBACK") }
+
+    let default_max_c = if max_concurrency <= 0 { 2 } else { max_concurrency }
+    let seen_upstreams: Set<str> = Set.new()
+
+    for i in 0u64..models.len() {
+        let mr = models[i]
+        let upstream = mr.upstream_model_id.trim()
+        if upstream.is_empty() || seen_upstreams.contains(upstream) {
+            continue
+        }
+        let _ = seen_upstreams.insert(upstream.clone())
+
+        let existing = query_p(
+            mut db,
+            "SELECT id, context_length FROM node_models WHERE node_id = ? AND upstream_model_id = ?",
+            [bsqlite.OwnedVal.text(node_id), bsqlite.OwnedVal.text(upstream)],
+        )?
+        if existing.len() > 0 {
+            let mid = cell_str(existing, 0, 0)
+            let prev_ctx = cell_i64(existing, 0, 1)
+            let next_ctx = if mr.context_length > 0 { mr.context_length } else if prev_ctx > 0 { prev_ctx } else { 32768 }
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.Int(next_ctx),
+                bsqlite.OwnedVal.Int(if mr.supports_streaming { 1 } else { 0 }),
+                bsqlite.OwnedVal.Int(if mr.supports_tools { 1 } else { 0 }),
+                bsqlite.OwnedVal.Int(if mr.supports_completions { 1 } else { 0 }),
+                bsqlite.OwnedVal.Int(if mr.supports_embeddings { 1 } else { 0 }),
+                bsqlite.OwnedVal.Int(if mr.supports_vision { 1 } else { 0 }),
+                bsqlite.OwnedVal.Int(if mr.supports_reasoning { 1 } else { 0 }),
+                bsqlite.OwnedVal.text(mid),
+            ]
+            let _ = exec_p(
+                mut db,
+                "UPDATE node_models SET context_length = ?, supports_streaming = ?, supports_tools = ?, supports_completions = ?, supports_embeddings = ?, supports_vision = ?, supports_reasoning = ?, enabled = 1 WHERE id = ?",
+                params.view_of(),
+            )?
+        } else {
+            let mid = (try new_id("mdl")).ok() ?? "${node_id}_mdl_${i}"
+            let pub_id = if mr.public_model_id.trim().is_empty() { upstream.clone() } else { mr.public_model_id.trim() }
+            let ctx = if mr.context_length > 0 { mr.context_length } else { 32768 }
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(mid),
+                bsqlite.OwnedVal.text(node_id),
+                bsqlite.OwnedVal.text(upstream),
+                bsqlite.OwnedVal.text(pub_id),
+                bsqlite.OwnedVal.Int(default_max_c),
+                bsqlite.OwnedVal.Int(ctx),
+                bsqlite.OwnedVal.Int(if mr.supports_streaming { 1 } else { 0 }),
+                bsqlite.OwnedVal.Int(if mr.supports_tools { 1 } else { 0 }),
+                bsqlite.OwnedVal.Int(1),
+                bsqlite.OwnedVal.Int(if mr.supports_completions { 1 } else { 0 }),
+                bsqlite.OwnedVal.Int(if mr.supports_embeddings { 1 } else { 0 }),
+                bsqlite.OwnedVal.Int(if mr.supports_vision { 1 } else { 0 }),
+                bsqlite.OwnedVal.Int(if mr.supports_reasoning { 1 } else { 0 }),
+            ]
+            let _ = exec_p(
+                mut db,
+                "INSERT INTO node_models (id, node_id, upstream_model_id, public_model_id, max_concurrency, context_length, supports_streaming, supports_tools, enabled, supports_completions, supports_embeddings, supports_vision, supports_reasoning) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params.view_of(),
+            )?
+        }
+    }
+
+    if prune_missing {
+        let cur_rows = query_p(
+            mut db,
+            "SELECT id, upstream_model_id FROM node_models WHERE node_id = ? AND enabled != 0",
+            [bsqlite.OwnedVal.text(node_id)],
+        )?
+        for i in 0u64..cur_rows.len() {
+            let rid = cell_str(cur_rows, i, 0)
+            let rup = cell_str(cur_rows, i, 1)
+            if !seen_upstreams.contains(rup) {
+                let _ = exec_p(mut db, "UPDATE node_models SET enabled = 0 WHERE id = ?", [bsqlite.OwnedVal.text(rid)])?
+            }
+        }
+    }
+
+    exec_sql(mut db, "COMMIT")?
 }
 
 pub fn ensure_discovered_node_model(
@@ -1208,10 +1518,14 @@ pub fn delete_node_model(mut db: bsqlite.Database, node_id: str, model_id: str) 
 }
 
 pub fn replace_node_gpus(mut db: bsqlite.Database, node_id: str, gpus: [AgentGpuReport], now: i64) needs { std.sys.Fs } fails { StoreError } {
+    exec_sql(mut db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try exec_sql(mut db, "ROLLBACK") }
+
     let _ = exec_p(mut db, "DELETE FROM node_gpus WHERE node_id = ?", [bsqlite.OwnedVal.text(node_id)])?
     for i in 0u64..gpus.len() {
         let g = gpus[i]
         let gid = "${node_id}_gpu_${g.gpu_index}"
+        let vendor = if g.vendor.trim().is_empty() { "nvidia" } else { g.vendor.trim() }
         let params: Vec<bsqlite.OwnedVal> = [
             bsqlite.OwnedVal.text(gid),
             bsqlite.OwnedVal.text(node_id),
@@ -1224,9 +1538,13 @@ pub fn replace_node_gpus(mut db: bsqlite.Database, node_id: str, gpus: [AgentGpu
             bsqlite.OwnedVal.text(g.driver_version),
             bsqlite.OwnedVal.Int(if g.available_for_training { 1 } else { 0 }),
             bsqlite.OwnedVal.Int(now),
+            bsqlite.OwnedVal.text(g.gpu_uuid.trim()),
+            bsqlite.OwnedVal.text(vendor),
+            bsqlite.OwnedVal.text(g.hostname.trim()),
         ]
-        let _ = exec_p(mut db, "INSERT INTO node_gpus (id, node_id, gpu_index, model_name, vram_total_mb, vram_free_mb, utilization_pct, temp_c, driver_version, available_for_training, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params.view_of())?
+        let _ = exec_p(mut db, "INSERT INTO node_gpus (id, node_id, gpu_index, model_name, vram_total_mb, vram_free_mb, utilization_pct, temp_c, driver_version, available_for_training, updated_at, gpu_uuid, vendor, hostname) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params.view_of())?
     }
+    exec_sql(mut db, "COMMIT")?
 }
 
 // --- API Keys ---
@@ -1289,6 +1607,15 @@ pub fn create_api_key(
     key_hash: str,
     now: i64,
 ) -> ApiKey needs { std.sys.Fs } fails { StoreError } {
+    if req.rpm_limit < 0 {
+        fail StoreError.BadInput { detail: "rpm_limit cannot be negative" }
+    }
+    if req.tpm_limit < 0 {
+        fail StoreError.BadInput { detail: "tpm_limit cannot be negative" }
+    }
+    if req.max_concurrency < 0 {
+        fail StoreError.BadInput { detail: "max_concurrency cannot be negative" }
+    }
     let strat = if req.routing_strategy.is_empty() { "balanced" } else { req.routing_strategy }
     let expires_at: i64 = if req.expires_at > 0 {
         req.expires_at
@@ -1400,11 +1727,17 @@ pub fn update_api_key(mut db: bsqlite.Database, id: str, req: UpdateApiKeyReques
     }
     let fallbacks = req.fallback_models ?? cur.fallback_models
     let rpm = match req.rpm_limit {
-        .Some(v) => if v >= 0 { v } else { cur.rpm_limit },
+        .Some(v) => {
+            if v < 0 { fail StoreError.BadInput { detail: "rpm_limit cannot be negative" } }
+            v
+        },
         .None => cur.rpm_limit,
     }
     let tpm = match req.tpm_limit {
-        .Some(v) => if v >= 0 { v } else { cur.tpm_limit },
+        .Some(v) => {
+            if v < 0 { fail StoreError.BadInput { detail: "tpm_limit cannot be negative" } }
+            v
+        },
         .None => cur.tpm_limit,
     }
     let daily = match req.daily_token_limit {
@@ -1416,7 +1749,10 @@ pub fn update_api_key(mut db: bsqlite.Database, id: str, req: UpdateApiKeyReques
         .None => cur.monthly_token_limit,
     }
     let max_c = match req.max_concurrency {
-        .Some(v) => if v >= 0 { v } else { cur.max_concurrency },
+        .Some(v) => {
+            if v < 0 { fail StoreError.BadInput { detail: "max_concurrency cannot be negative" } }
+            v
+        },
         .None => cur.max_concurrency,
     }
     let allowed_ips = req.allowed_ips ?? cur.allowed_ips
@@ -1470,8 +1806,11 @@ pub fn rotate_api_key(
     new_hash: str,
     now: i64,
 ) -> ApiKey needs { std.sys.Fs } fails { StoreError } {
-    let _ = get_api_key_by_id_at(mut db, id, now)? ?? fail StoreError.NotFound { entity: "api_key" }
-    let _ = exec_p(mut db, "UPDATE api_keys SET key_prefix = ?, key_hash = ?, revoked = 0 WHERE id = ?", [
+    let cur = get_api_key_by_id_at(mut db, id, now)? ?? fail StoreError.NotFound { entity: "api_key" }
+    if cur.revoked {
+        fail StoreError.BadInput { detail: "cannot rotate a revoked api key" }
+    }
+    let _ = exec_p(mut db, "UPDATE api_keys SET key_prefix = ?, key_hash = ? WHERE id = ?", [
         bsqlite.OwnedVal.text(new_prefix),
         bsqlite.OwnedVal.text(new_hash),
         bsqlite.OwnedVal.text(id),
@@ -1680,6 +2019,29 @@ pub fn list_compute_pools(mut db: bsqlite.Database) -> Vec<ComputePool> needs { 
     out
 }
 
+pub fn list_compute_pools_for_user(mut db: bsqlite.Database, caller: User) -> Vec<ComputePool> needs { std.sys.Fs } fails { StoreError } {
+    if user_has_perm(caller, PERM_NODES_MANAGE_ALL) || user_has_perm(caller, PERM_INSTANCE_MANAGE) {
+        return list_compute_pools(mut db)?
+    }
+    let rows = query_p(
+        mut db,
+        "SELECT id, name, description, owner_user_id, visibility, created_at FROM compute_pools WHERE visibility != 'private' OR owner_user_id = ? ORDER BY created_at DESC",
+        [bsqlite.OwnedVal.text(caller.id)],
+    )?
+    let out: Vec<ComputePool> = []
+    for i in 0u64..rows.len() {
+        out.push(ComputePool {
+            id: cell_str(rows, i, 0),
+            name: cell_str(rows, i, 1),
+            description: cell_str(rows, i, 2),
+            owner_user_id: cell_str(rows, i, 3),
+            visibility: cell_str(rows, i, 4),
+            created_at: cell_i64(rows, i, 5),
+        })
+    }
+    out
+}
+
 pub fn create_training_job(mut db: bsqlite.Database, id: str, submitted_by: str, req: CreateTrainingJobRequest, now: i64) -> TrainingJob needs { std.sys.Fs } fails { StoreError } {
     let jtype = if req.job_type.is_empty() { "lora" } else { req.job_type }
     let cfg = if req.config_json.is_empty() { "{}" } else { req.config_json }
@@ -1717,8 +2079,7 @@ pub fn create_training_job(mut db: bsqlite.Database, id: str, submitted_by: str,
     }
 }
 
-pub fn list_training_jobs(mut db: bsqlite.Database) -> Vec<TrainingJob> needs { std.sys.Fs } fails { StoreError } {
-    let rows = query_p(mut db, "SELECT j.id, j.pool_id, j.submitted_by, COALESCE(u.username, ''), j.name, j.job_type, j.base_model, j.dataset_uri, j.config_json, j.min_gpus, j.min_vram_gb, j.status, j.assigned_nodes_json, j.created_at, j.started_at, j.finished_at FROM training_jobs j LEFT JOIN users u ON u.id = j.submitted_by ORDER BY j.created_at DESC", [])?
+priv fn training_jobs_from_rows(rows: bsqlite.RowSet) -> Vec<TrainingJob> {
     let out: Vec<TrainingJob> = []
     for i in 0u64..rows.len() {
         out.push(TrainingJob {
@@ -1741,6 +2102,25 @@ pub fn list_training_jobs(mut db: bsqlite.Database) -> Vec<TrainingJob> needs { 
         })
     }
     out
+}
+
+pub fn list_training_jobs(mut db: bsqlite.Database) -> Vec<TrainingJob> needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_p(mut db, "SELECT j.id, j.pool_id, j.submitted_by, COALESCE(u.username, ''), j.name, j.job_type, j.base_model, j.dataset_uri, j.config_json, j.min_gpus, j.min_vram_gb, j.status, j.assigned_nodes_json, j.created_at, j.started_at, j.finished_at FROM training_jobs j LEFT JOIN users u ON u.id = j.submitted_by ORDER BY j.created_at DESC", [])?
+    training_jobs_from_rows(rows)
+}
+
+pub fn list_training_jobs_for_user(mut db: bsqlite.Database, caller: User) -> Vec<TrainingJob> needs { std.sys.Fs } fails { StoreError } {
+    if user_has_perm(caller, PERM_NODES_MANAGE_ALL)
+        || user_has_perm(caller, PERM_INSTANCE_MANAGE)
+        || user_has_perm(caller, PERM_USAGE_READ_ALL) {
+        return list_training_jobs(mut db)?
+    }
+    let rows = query_p(
+        mut db,
+        "SELECT j.id, j.pool_id, j.submitted_by, COALESCE(u.username, ''), j.name, j.job_type, j.base_model, j.dataset_uri, j.config_json, j.min_gpus, j.min_vram_gb, j.status, j.assigned_nodes_json, j.created_at, j.started_at, j.finished_at FROM training_jobs j LEFT JOIN users u ON u.id = j.submitted_by LEFT JOIN compute_pools p ON p.id = j.pool_id WHERE j.submitted_by = ? OR COALESCE(p.visibility, 'collective') != 'private' OR COALESCE(p.owner_user_id, '') = ? ORDER BY j.created_at DESC",
+        [bsqlite.OwnedVal.text(caller.id), bsqlite.OwnedVal.text(caller.id)],
+    )?
+    training_jobs_from_rows(rows)
 }
 
 pub fn update_training_job_status(mut db: bsqlite.Database, id: str, status: str, now: i64) needs { std.sys.Fs } fails { StoreError } {
@@ -1836,16 +2216,23 @@ pub fn delete_federation_peer(mut db: bsqlite.Database, id: str) needs { std.sys
     let _ = exec_p(mut db, "DELETE FROM federation_peers WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
 }
 
-// --- Aggregated Overview & Model Catalog ---
+// --- Aggregated Overview, Maintenance & Model Catalog ---
 
-pub fn build_catalog(nodes: [Node], slots: SlotTracker, caller_user_id: str) -> Vec<CatalogModel> {
+pub fn build_catalog(
+    nodes: [Node],
+    slots: SlotTracker,
+    caller_user_id: str,
+    now_s: i64 = 0,
+    stale_s: i64 = 0,
+) -> Vec<CatalogModel> {
     let idx_map: Map<str, u64> = Map.new()
     let out: Vec<CatalogModel> = []
     for ni in 0u64..nodes.len() {
         let n = nodes[ni]
         if !n.enabled { continue }
         if n.visibility == "private" && n.owner_user_id != caller_user_id { continue }
-        let is_online = n.status == "online"
+        let stale = stale_s > 0 && is_tunnel_stale(n, now_s, stale_s)
+        let is_online = n.status == "online" && !stale
         for mi in 0u64..n.models.len() {
             let m = n.models[mi]
             if !m.enabled { continue }
@@ -1872,6 +2259,12 @@ pub fn build_catalog(nodes: [Node], slots: SlotTracker, caller_user_id: str) -> 
                         avg_latency_ms: next_lat,
                         max_context_length: next_ctx,
                         providers: provs,
+                        supports_streaming: cur.supports_streaming || m.supports_streaming,
+                        supports_tools: cur.supports_tools || m.supports_tools,
+                        supports_completions: cur.supports_completions || m.supports_completions,
+                        supports_embeddings: cur.supports_embeddings || m.supports_embeddings,
+                        supports_vision: cur.supports_vision || m.supports_vision,
+                        supports_reasoning: cur.supports_reasoning || m.supports_reasoning,
                     }
                 },
                 .None => {
@@ -1885,12 +2278,29 @@ pub fn build_catalog(nodes: [Node], slots: SlotTracker, caller_user_id: str) -> 
                         avg_latency_ms: if is_online { n.avg_latency_ms } else { 0 },
                         max_context_length: m.context_length,
                         providers: [n.name.clone()],
+                        supports_streaming: m.supports_streaming,
+                        supports_tools: m.supports_tools,
+                        supports_completions: m.supports_completions,
+                        supports_embeddings: m.supports_embeddings,
+                        supports_vision: m.supports_vision,
+                        supports_reasoning: m.supports_reasoning,
                     })
                 }
             }
         }
     }
     out
+}
+
+pub fn get_catalog_models(
+    mut db: bsqlite.Database,
+    slots: SlotTracker,
+    caller: User,
+    now_s: i64 = 0,
+    stale_s: i64 = 0,
+) -> Vec<CatalogModel> needs { std.sys.Fs } fails { StoreError } {
+    let nodes = list_nodes(mut db)?
+    build_catalog(nodes.view_of(), slots, caller.id, now_s, stale_s)
 }
 
 pub fn get_cluster_overview(mut db: bsqlite.Database, slots: SlotTracker) -> ClusterOverview needs { std.sys.Fs } fails { StoreError } {
@@ -1954,5 +2364,127 @@ pub fn get_cluster_overview(mut db: bsqlite.Database, slots: SlotTracker) -> Clu
         active_training_jobs,
         active_federation_peers,
         recent_logs,
+    }
+}
+
+pub fn get_cluster_overview_for_user(
+    mut db: bsqlite.Database,
+    caller: User,
+    now_s: i64,
+    stale_s: i64,
+    slots: SlotTracker = SlotTracker.new(),
+) -> ClusterOverview needs { std.sys.Fs } fails { StoreError } {
+    let instance = get_instance_info(mut db)?
+    let total_users = count_users(mut db)?
+    let nodes = list_nodes(mut db)?
+    let can_manage_all_nodes = user_has_perm(caller, PERM_NODES_MANAGE_ALL)
+    let can_read_all_usage = user_has_perm(caller, PERM_USAGE_READ_ALL)
+
+    let total_nodes: i64 = 0
+    let online_nodes: i64 = 0
+    let tunnel_nodes: i64 = 0
+    let total_slots: i64 = 0
+    let model_names: Set<str> = Set.new()
+
+    for i in 0u64..nodes.len() {
+        let n = nodes[i]
+        if n.visibility == "private" && n.owner_user_id != caller.id && !can_manage_all_nodes {
+            continue
+        }
+        total_nodes += 1
+        if n.connection_mode == "tunnel" {
+            tunnel_nodes += 1
+        }
+        let stale = stale_s > 0 && n.connection_mode == "tunnel" && (n.last_heartbeat_at <= 0 || (now_s - n.last_heartbeat_at) > stale_s)
+        if n.enabled && n.status == "online" && !stale {
+            online_nodes += 1
+            total_slots += n.max_concurrency
+            for mi in 0u64..n.models.len() {
+                if n.models[mi].enabled {
+                    let _ = model_names.insert(n.models[mi].public_model_id.clone())
+                }
+            }
+        }
+    }
+
+    let gpus = list_all_gpus_for_user(mut db, caller, now_s, stale_s)?
+    let total_gpus: i64 = gpus.len().to_i64()
+    let total_vram_mb: i64 = 0
+    let free_vram_mb: i64 = 0
+    for gi in 0u64..gpus.len() {
+        total_vram_mb += gpus[gi].vram_total_mb
+        free_vram_mb += gpus[gi].vram_free_mb
+    }
+
+    let req_rows = if can_read_all_usage {
+        query_p(mut db, "SELECT COUNT(*), COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM usage_logs", [])?
+    } else {
+        query_p(mut db, "SELECT COUNT(*), COALESCE(SUM(prompt_tokens + completion_tokens), 0) FROM usage_logs WHERE user_id = ?", [bsqlite.OwnedVal.text(caller.id)])?
+    }
+    let total_requests: i64 = if req_rows.len() > 0 { cell_i64(req_rows, 0, 0) } else { 0 }
+    let total_tokens: i64 = if req_rows.len() > 0 { cell_i64(req_rows, 0, 1) } else { 0 }
+
+    let visible_jobs = list_training_jobs_for_user(mut db, caller)?
+    let active_training_jobs: i64 = 0
+    for ji in 0u64..visible_jobs.len() {
+        let st = visible_jobs[ji].status
+        if st == "queued" || st == "scheduled" || st == "running" {
+            active_training_jobs += 1
+        }
+    }
+
+    let peer_rows = query_p(mut db, "SELECT COUNT(*) FROM federation_peers WHERE status = 'active'", [])?
+    let active_federation_peers: i64 = if peer_rows.len() > 0 { cell_i64(peer_rows, 0, 0) } else { 0 }
+
+    let recent_logs = if can_read_all_usage {
+        list_usage_logs(mut db, 20)?
+    } else {
+        list_usage_logs_for_user(mut db, caller.id, 20)?
+    }
+
+    ClusterOverview {
+        instance,
+        total_users,
+        total_nodes,
+        online_nodes,
+        tunnel_nodes,
+        total_models: model_names.len().to_i64(),
+        active_slots: slots.total_active(),
+        total_slots,
+        total_gpus,
+        total_vram_mb,
+        free_vram_mb,
+        total_requests,
+        total_tokens,
+        active_training_jobs,
+        active_federation_peers,
+        recent_logs,
+    }
+}
+
+pub fn reap_stale_tunnel_nodes(mut db: bsqlite.Database, now_s: i64, stale_s: i64) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    if stale_s <= 0 {
+        return 0
+    }
+    exec_p(
+        mut db,
+        "UPDATE nodes SET status = 'offline' WHERE connection_mode = 'tunnel' AND status = 'online' AND (last_heartbeat_at <= 0 OR (? - last_heartbeat_at) > ?)",
+        [bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(stale_s)],
+    )?
+}
+
+pub fn prune_expired_sessions(mut db: bsqlite.Database, now_s: i64) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    exec_p(
+        mut db,
+        "DELETE FROM sessions WHERE expires_at <= ?",
+        [bsqlite.OwnedVal.Int(now_s)],
+    )?
+}
+
+pub fn export_db_snapshot(mut db: bsqlite.Database) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    try {
+        db.export_bytes()?
+    } catch {
+        e => fail sql_err(e),
     }
 }

@@ -1,140 +1,942 @@
 namespace collective.agent
 
+@derive(std.Eq, std.Show)
+pub struct BackendTarget {
+    pub url: str
+    pub backend_type: str
+    pub api_key: str = ""
+}
+
 pub struct AgentConfig {
     pub hub_url: str
     pub token: str
     pub backend_url: str
     pub backend_type: str
+    pub backend_key: str = ""
+    pub backends: Vec<BackendTarget> = []
     pub hostname: str
     pub poll_ms: u64
     pub heartbeat_every_s: i64
 }
 
-pub fn parse_agent_args(args: [str], env_hub: str, env_tok: str, env_backend: str) -> AgentConfig {
+pub fn trim_trailing_slashes(s: str) -> str {
+    let t = s.trim()
+    let end = t.len()
+    while end > 0u64 && t.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    t[0..end].clone()
+}
+
+/// Normalizes a backend base URL by stripping trailing slashes AND a trailing `/v1` suffix
+/// so `--backend http://127.0.0.1:8000/v1` never hits `/v1/v1/models`.
+pub fn normalize_backend_url(s: str) -> str {
+    let t = trim_trailing_slashes(s)
+    if t.len() >= 3u64 {
+        let low = std.text.lower(t)
+        if low.ends_with("/v1") {
+            return trim_trailing_slashes(t[0..t.len() - 3u64])
+        }
+    }
+    t
+}
+
+/// Parses a single backend specification like `http://127.0.0.1:8080/v1`,
+/// `ollama=http://127.0.0.1:11434`, or `openai=https://host:8000/v1/`.
+/// Returns `(BackendTarget, had_explicit_type)`.
+pub fn parse_backend_spec(raw: str, default_type: str, api_key: str) -> Option<(BackendTarget, bool)> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let low = std.text.lower(t)
+    let http_pos: Option<u64> = try low.find("=http://")
+    let split_at: Option<u64> = match http_pos {
+        .Some(pos) => .Some(pos),
+        .None => try low.find("=https://"),
+    }
+    match split_at {
+        .Some(pos) => {
+            let prefix = std.text.lower(t[0..pos].trim())
+            let btype = if prefix.is_empty() { default_type.clone() } else { prefix }
+            let url = normalize_backend_url(t[pos + 1u64..])
+            if url.is_empty() { return .None }
+            .Some((BackendTarget { url, backend_type: btype, api_key: api_key.clone() }, true))
+        },
+        .None => {
+            let url = normalize_backend_url(t)
+            if url.is_empty() { return .None }
+            .Some((BackendTarget { url, backend_type: default_type.clone(), api_key: api_key.clone() }, false))
+        },
+    }
+}
+
+/// Selects the effective hostname from `HOSTNAME` env var, `/etc/hostname` contents,
+/// or `"collective-rig"` fallback.
+pub fn detect_hostname(env_hostname: str, etc_hostname: str) -> str {
+    let eh = env_hostname.trim()
+    if !eh.is_empty() { return eh }
+    let lines = etc_hostname.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if !line.is_empty() { return line }
+    }
+    "collective-rig"
+}
+
+priv fn detect_os_hostname() -> str needs { std.sys.Env, std.sys.Fs } {
+    let env_h = std.sys.Env.var("HOSTNAME") ?? ""
+    let etc_opt: Option<str> = try std.sys.Fs.read_text("/etc/hostname")
+    let etc_h = etc_opt ?? ""
+    detect_hostname(env_h, etc_h)
+}
+
+pub fn parse_agent_args(
+    args: [str],
+    env_hub: str,
+    env_tok: str,
+    env_backend: str,
+    env_backend_key: str = "",
+    default_hostname: str = "collective-rig",
+) -> AgentConfig {
     let hub = env_hub.clone()
     let tok = env_tok.clone()
-    let backend = if env_backend.is_empty() { "http://127.0.0.1:11434" } else { env_backend.clone() }
+    let bkey = env_backend_key.clone()
     let btype = "openai"
-    let host = "collective-rig"
+    let host = if default_hostname.trim().is_empty() { "collective-rig" } else { default_hostname.trim() }
     let poll_ms: u64 = 150u64
+    let hb_every_s: i64 = 15
+    let cli_backends: Vec<str> = []
 
-    let i: u64 = 0
+    let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
-        if a == "--hub" && i + 1 < args.len() {
-            hub = args[i + 1].clone()
-            i += 2
-        } else if a == "--token" && i + 1 < args.len() {
-            tok = args[i + 1].clone()
-            i += 2
-        } else if a == "--backend" && i + 1 < args.len() {
-            backend = args[i + 1].clone()
-            i += 2
-        } else if a == "--type" && i + 1 < args.len() {
-            btype = args[i + 1].clone()
-            i += 2
-        } else if a == "--hostname" && i + 1 < args.len() {
-            host = args[i + 1].clone()
-            i += 2
-        } else if a == "--poll-ms" && i + 1 < args.len() {
-            poll_ms = (try std.num.parse_u64(args[i + 1].trim())).ok() ?? 150u64
-            i += 2
+        if a == "--hub" && i + 1u64 < args.len() {
+            hub = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--token" && i + 1u64 < args.len() {
+            tok = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--backend" && i + 1u64 < args.len() {
+            let parts = args[i + 1u64].split(",")
+            for p in 0u64..parts.len() {
+                let item = parts[p].trim()
+                if !item.is_empty() { cli_backends.push(item) }
+            }
+            i += 2u64
+        } else if a == "--backend-key" && i + 1u64 < args.len() {
+            bkey = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--type" && i + 1u64 < args.len() {
+            btype = std.text.lower(args[i + 1u64].trim())
+            if btype.is_empty() { btype = "openai" }
+            i += 2u64
+        } else if a == "--hostname" && i + 1u64 < args.len() {
+            let h = args[i + 1u64].trim()
+            if !h.is_empty() { host = h }
+            i += 2u64
+        } else if a == "--poll-ms" && i + 1u64 < args.len() {
+            let p_opt: Option<u64> = try std.num.parse_u64(args[i + 1u64].trim())
+            poll_ms = p_opt ?? 150u64
+            i += 2u64
+        } else if a == "--heartbeat-s" && i + 1u64 < args.len() {
+            let v_opt: Option<i64> = try std.num.parse_i64(args[i + 1u64].trim())
+            let v = v_opt ?? 15
+            if v > 0 { hb_every_s = v }
+            i += 2u64
         } else {
-            i += 1
+            i += 1u64
         }
     }
 
+    let raw_specs: Vec<str> = if !cli_backends.is_empty() {
+        cli_backends
+    } else {
+        let from_env: Vec<str> = []
+        let parts = env_backend.split(",")
+        for p in 0u64..parts.len() {
+            let item = parts[p].trim()
+            if !item.is_empty() { from_env.push(item) }
+        }
+        from_env
+    }
+
+    let backends: Vec<BackendTarget> = []
+    for k in 0u64..raw_specs.len() {
+        if parse_backend_spec(raw_specs[k], btype, bkey) is .Some(pair) {
+            let (target, _explicit) = pair
+            backends.push(target)
+        }
+    }
+    if backends.is_empty() {
+        backends.push(BackendTarget {
+            url: "http://127.0.0.1:11434",
+            backend_type: btype.clone(),
+            api_key: bkey.clone(),
+        })
+    }
+
+    let primary = backends[0u64].clone()
     AgentConfig {
-        hub_url: trim_trailing_slash(hub),
+        hub_url: trim_trailing_slashes(hub),
         token: tok,
-        backend_url: trim_trailing_slash(backend),
-        backend_type: btype,
+        backend_url: primary.url,
+        backend_type: primary.backend_type,
+        backend_key: bkey,
+        backends,
         hostname: host,
         poll_ms,
-        heartbeat_every_s: 15,
+        heartbeat_every_s: hb_every_s,
     }
 }
 
-priv fn trim_trailing_slash(s: str) -> str {
+/// Computes the next exponential heartbeat failure backoff in seconds:
+/// `5 -> 10 -> 20 -> 30` (capped at 30s), resetting to `5` on success.
+pub fn next_heartbeat_backoff_s(current_backoff_s: i64, succeeded: bool) -> i64 {
+    if succeeded { return 5 }
+    let base = if current_backoff_s <= 0 { 5 } else { current_backoff_s }
+    let doubled = base * 2
+    if doubled > 30 { 30 } else { doubled }
+}
+
+// ---------------------------------------------------------------------------
+// Auth helpers (fail-closed)
+// ---------------------------------------------------------------------------
+
+/// Attaches `Authorization: Bearer <token>` when `token` is non-empty.
+/// Fails closed if `with_bearer` rejects the token (never falls back to unauthenticated requests).
+pub fn attach_optional_bearer(move req: http.ClientRequest, token: str) -> Result<http.ClientRequest, str> {
+    if token.is_empty() { return .Ok(req) }
+    match try req.with_bearer(token) {
+        .Ok(authed) => .Ok(authed),
+        .Err(_) => .Err("invalid bearer token (refusing unauthenticated request)"),
+    }
+}
+
+/// Attaches a required `Authorization: Bearer <token>` header, failing closed on empty or invalid tokens.
+pub fn attach_required_bearer(move req: http.ClientRequest, token: str) -> Result<http.ClientRequest, str> {
+    if token.is_empty() { return .Err("missing bearer token") }
+    match try req.with_bearer(token) {
+        .Ok(authed) => .Ok(authed),
+        .Err(_) => .Err("invalid bearer token (refusing unauthenticated request)"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPU Telemetry (NVIDIA + AMD ROCm: amd-smi & rocm-smi)
+// ---------------------------------------------------------------------------
+
+priv fn clean_na_str(s: str) -> str {
     let t = s.trim()
-    if t.ends_with("/") { t[0..t.len() - 1].clone() } else { t }
+    if t.is_empty() || t == "N/A" || t == "[N/A]" || t == "Not Supported" || t == "[Not Supported]" || t == "None" {
+        return ""
+    }
+    t
+}
+
+/// Parses an integer or fractional float metric (e.g. `"28.06"` -> `28`, `"[N/A]"` -> `0`).
+pub fn parse_metric_i64(raw: str) -> i64 {
+    let t = clean_na_str(raw)
+    if t.is_empty() { return 0 }
+    let i_opt: Option<i64> = try std.num.parse_i64(t)
+    if i_opt is .Some(v) { return v }
+    let f_opt: Option<f64> = try std.num.parse_f64(t)
+    if f_opt is .Some(f) {
+        if std.f64.is_finite(f) {
+            return std.f64.round(f).to_i64()
+        }
+    }
+    0
 }
 
 /// Parses CSV lines from:
-/// `nvidia-smi --query-gpu=index,name,memory.total,memory.free,utilization.gpu,temperature.gpu,driver_version --format=csv,noheader,nounits`
-pub fn parse_nvidia_smi_csv(text: str) -> Vec<collective.core.AgentGpuReport> {
+/// `nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,temperature.gpu,driver_version --format=csv,noheader,nounits`
+/// Also remains backwards-compatible with legacy 7-column CSV (without `uuid`).
+pub fn parse_nvidia_smi_csv(text: str, hostname: str = "") -> Vec<collective.core.AgentGpuReport> {
     let out: Vec<collective.core.AgentGpuReport> = []
     let lines = text.lines()
     for i in 0u64..lines.len() {
         let line = lines[i].trim()
         if line.is_empty() { continue }
         let cols = line.split(",")
-        if cols.len() < 7 { continue }
-        let idx = (try std.num.parse_i64(cols[0].trim())).ok() ?? i.to_i64()
-        let name = cols[1].trim()
-        let vram_tot = (try std.num.parse_i64(cols[2].trim())).ok() ?? 0
-        let vram_free = (try std.num.parse_i64(cols[3].trim())).ok() ?? 0
-        let util = (try std.num.parse_i64(cols[4].trim())).ok() ?? 0
-        let temp = (try std.num.parse_i64(cols[5].trim())).ok() ?? 0
-        let drv = cols[6].trim()
-        out.push(collective.core.AgentGpuReport {
-            gpu_index: idx,
-            model_name: name,
-            vram_total_mb: vram_tot,
-            vram_free_mb: vram_free,
-            utilization_pct: util,
-            temp_c: temp,
-            driver_version: drv,
-            available_for_training: true,
-        })
+        if cols.len() >= 8u64 {
+            let idx_opt: Option<i64> = try std.num.parse_i64(cols[0u64].trim())
+            let idx = idx_opt ?? i.to_i64()
+            let uuid = clean_na_str(cols[1u64])
+            let name = cols[2u64].trim()
+            let vram_tot = parse_metric_i64(cols[3u64])
+            let vram_free = parse_metric_i64(cols[4u64])
+            let util = parse_metric_i64(cols[5u64])
+            let temp = parse_metric_i64(cols[6u64])
+            let drv = clean_na_str(cols[7u64])
+            out.push(collective.core.AgentGpuReport {
+                gpu_index: idx,
+                model_name: name,
+                vram_total_mb: vram_tot,
+                vram_free_mb: vram_free,
+                utilization_pct: util,
+                temp_c: temp,
+                driver_version: drv,
+                available_for_training: true,
+                gpu_uuid: uuid,
+                vendor: "nvidia",
+                hostname: hostname.clone(),
+            })
+        } else if cols.len() == 7u64 {
+            let idx_opt: Option<i64> = try std.num.parse_i64(cols[0u64].trim())
+            let idx = idx_opt ?? i.to_i64()
+            let name = cols[1u64].trim()
+            let vram_tot = parse_metric_i64(cols[2u64])
+            let vram_free = parse_metric_i64(cols[3u64])
+            let util = parse_metric_i64(cols[4u64])
+            let temp = parse_metric_i64(cols[5u64])
+            let drv = clean_na_str(cols[6u64])
+            out.push(collective.core.AgentGpuReport {
+                gpu_index: idx,
+                model_name: name,
+                vram_total_mb: vram_tot,
+                vram_free_mb: vram_free,
+                utilization_pct: util,
+                temp_c: temp,
+                driver_version: drv,
+                available_for_training: true,
+                gpu_uuid: "",
+                vendor: "nvidia",
+                hostname: hostname.clone(),
+            })
+        }
     }
     out
 }
 
-priv fn probe_local_gpus() -> Vec<collective.core.AgentGpuReport> needs { std.sys.Process } {
-    let cmd = std.sys.command("nvidia-smi")
-    cmd.args.push("--query-gpu=index,name,memory.total,memory.free,utilization.gpu,temperature.gpu,driver_version")
-    cmd.args.push("--format=csv,noheader,nounits")
-    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
-    match out_opt {
-        .Some(res) => parse_nvidia_smi_csv(res.stdout),
-        .None => [],
+priv fn find_json_start(text: str) -> str {
+    let obj_pos: Option<u64> = try text.find("{")
+    let arr_pos: Option<u64> = try text.find("[")
+    match (obj_pos, arr_pos) {
+        (.Some(o), .Some(a)) => if o < a { text[o..].clone() } else { text[a..].clone() },
+        (.Some(o), .None) => text[o..].clone(),
+        (.None, .Some(a)) => text[a..].clone(),
+        (.None, .None) => "",
     }
 }
 
-priv fn parse_models_json(body: [u8]) -> Vec<collective.core.AgentModelReport> {
+priv fn cursor_to_metric_i64(c: std.json.Cursor) -> i64 {
+    let k = match try c.kind() {
+        .Ok(v) => v,
+        .Err(_) => return 0,
+    }
+    match k {
+        .Number => {
+            if (try c.as_i64()) is .Ok(v) { return v }
+            if (try c.as_f64()) is .Ok(f) {
+                if std.f64.is_finite(f) { return std.f64.round(f).to_i64() }
+            }
+            0
+        },
+        .Str => {
+            if (try c.as_str()) is .Ok(s) { parse_metric_i64(s) } else { 0 }
+        },
+        .Object => {
+            if (try c.opt_field("value")) is .Ok(.Some(vc)) {
+                cursor_to_metric_i64(vc)
+            } else {
+                0
+            }
+        },
+        _ => 0,
+    }
+}
+
+priv fn cursor_to_vram_mb(c: std.json.Cursor) -> i64 {
+    let k = match try c.kind() {
+        .Ok(v) => v,
+        .Err(_) => return 0,
+    }
+    if k is .Object {
+        let val: i64 = if (try c.opt_field("value")) is .Ok(.Some(vc)) {
+            cursor_to_metric_i64(vc)
+        } else {
+            0
+        }
+        let unit: str = if (try c.opt_str("unit")) is .Ok(.Some(u)) {
+            std.text.upper(u.trim())
+        } else {
+            "MB"
+        }
+        if unit == "B" || unit == "BYTES" { return val / 1_048_576 }
+        if unit == "KB" || unit == "KIB" { return val / 1024 }
+        if unit == "GB" || unit == "GIB" { return val * 1024 }
+        return val
+    }
+    cursor_to_metric_i64(c)
+}
+
+priv fn cursor_opt_clean_str(c: std.json.Cursor, key: str) -> str {
+    if (try c.opt_str(key)) is .Ok(.Some(s)) {
+        clean_na_str(s)
+    } else {
+        ""
+    }
+}
+
+priv struct AmdMetricSample {
+    pub vram_total_mb: i64 = 0
+    pub vram_free_mb: i64 = 0
+    pub utilization_pct: i64 = 0
+    pub temp_c: i64 = 0
+}
+
+/// Parses JSON output from `amd-smi static --json` and `amd-smi metric --json`.
+/// Handles both `{"gpu_data": [...]}` (ROCm 6.3+/7.x) and top-level `[...]` shapes,
+/// plus `"N/A"` fields (e.g. integrated GPUs).
+pub fn parse_amd_smi_json(static_text: str, metric_text: str, hostname: str = "") -> Vec<collective.core.AgentGpuReport> {
+    let metrics: Map<i64, AmdMetricSample> = Map.new()
+    let metric_order: Vec<i64> = []
+
+    let m_slice = find_json_start(metric_text)
+    if !m_slice.is_empty() {
+        let cur = std.json.Cursor.new(m_slice)
+        let arr_opt: Option<std.json.Cursor> = match (try cur.kind()).ok() {
+            .Some(.Array) => .Some(cur),
+            .Some(.Object) => match (try cur.opt_field("gpu_data")).ok() {
+                .Some(.Some(a)) => .Some(a),
+                _ => .None,
+            },
+            _ => .None,
+        }
+        if arr_opt is .Some(arr) {
+            let iter = arr
+            let idx_fallback: i64 = 0
+            let _: Result<(), std.json.Bad> = try {
+                while iter.next_elem()? is .Some(item) {
+                    if !(item.kind()? is .Object) { idx_fallback += 1; continue }
+                    let gpu_idx = if item.opt_field("gpu")? is .Some(gc) {
+                        cursor_to_metric_i64(gc)
+                    } else {
+                        idx_fallback
+                    }
+                    let util: i64 = 0
+                    if item.opt_field("usage")? is .Some(u) {
+                        if u.kind()? is .Object {
+                            if u.opt_field("gfx_activity")? is .Some(g) {
+                                util = cursor_to_metric_i64(g)
+                            }
+                        }
+                    }
+                    let temp: i64 = 0
+                    if item.opt_field("temperature")? is .Some(t) {
+                        if t.kind()? is .Object {
+                            if t.opt_field("edge")? is .Some(e) {
+                                temp = cursor_to_metric_i64(e)
+                            }
+                            if temp == 0 {
+                                if t.opt_field("hotspot")? is .Some(h) {
+                                    temp = cursor_to_metric_i64(h)
+                                }
+                            }
+                            if temp == 0 {
+                                if t.opt_field("junction")? is .Some(j) {
+                                    temp = cursor_to_metric_i64(j)
+                                }
+                            }
+                        }
+                    }
+                    let vtot: i64 = 0
+                    let vfree: i64 = 0
+                    let vused: i64 = 0
+                    if item.opt_field("mem_usage")? is .Some(mu) {
+                        if mu.kind()? is .Object {
+                            if mu.opt_field("total_vram")? is .Some(tv) { vtot = cursor_to_vram_mb(tv) }
+                            if mu.opt_field("free_vram")? is .Some(fv) { vfree = cursor_to_vram_mb(fv) }
+                            if mu.opt_field("used_vram")? is .Some(uv) { vused = cursor_to_vram_mb(uv) }
+                        }
+                    }
+                    if vfree == 0 && vtot > 0 && vused > 0 {
+                        vfree = if vtot >= vused { vtot - vused } else { 0 }
+                    }
+                    metrics.insert(gpu_idx, AmdMetricSample {
+                        vram_total_mb: vtot,
+                        vram_free_mb: vfree,
+                        utilization_pct: util,
+                        temp_c: temp,
+                    })
+                    metric_order.push(gpu_idx)
+                    idx_fallback += 1
+                }
+            }
+        }
+    }
+
+    let out: Vec<collective.core.AgentGpuReport> = []
+    let s_slice = find_json_start(static_text)
+    if !s_slice.is_empty() {
+        let cur = std.json.Cursor.new(s_slice)
+        let arr_opt: Option<std.json.Cursor> = match (try cur.kind()).ok() {
+            .Some(.Array) => .Some(cur),
+            .Some(.Object) => match (try cur.opt_field("gpu_data")).ok() {
+                .Some(.Some(a)) => .Some(a),
+                _ => .None,
+            },
+            _ => .None,
+        }
+        if arr_opt is .Some(arr) {
+            let iter = arr
+            let idx_fallback: i64 = 0
+            let _: Result<(), std.json.Bad> = try {
+                while iter.next_elem()? is .Some(item) {
+                    if !(item.kind()? is .Object) { idx_fallback += 1; continue }
+                    let gpu_idx = if item.opt_field("gpu")? is .Some(gc) {
+                        cursor_to_metric_i64(gc)
+                    } else {
+                        idx_fallback
+                    }
+                    let model_name = ""
+                    let gpu_uuid = ""
+                    if item.opt_field("asic")? is .Some(asic) {
+                        if asic.kind()? is .Object {
+                            model_name = cursor_opt_clean_str(asic, "market_name")
+                            gpu_uuid = cursor_opt_clean_str(asic, "asic_serial")
+                        }
+                    }
+                    if model_name.is_empty() {
+                        if item.opt_field("board")? is .Some(board) {
+                            if board.kind()? is .Object {
+                                model_name = cursor_opt_clean_str(board, "product_name")
+                            }
+                        }
+                    }
+                    if model_name.is_empty() { model_name = "AMD GPU" }
+                    if gpu_uuid.is_empty() {
+                        if item.opt_field("bus")? is .Some(bus) {
+                            if bus.kind()? is .Object {
+                                gpu_uuid = cursor_opt_clean_str(bus, "bdf")
+                            }
+                        }
+                    }
+                    let driver_ver = ""
+                    if item.opt_field("driver")? is .Some(drv) {
+                        if drv.kind()? is .Object {
+                            driver_ver = cursor_opt_clean_str(drv, "version")
+                            if driver_ver.is_empty() {
+                                driver_ver = cursor_opt_clean_str(drv, "os_kernel_version")
+                            }
+                        }
+                    }
+                    let static_vram_mb: i64 = 0
+                    if item.opt_field("vram")? is .Some(vram) {
+                        if vram.kind()? is .Object {
+                            if vram.opt_field("size")? is .Some(sz) {
+                                static_vram_mb = cursor_to_vram_mb(sz)
+                            }
+                        }
+                    }
+                    let m = metrics.lookup(gpu_idx) ?? AmdMetricSample {}
+                    let vtot = if m.vram_total_mb > 0 { m.vram_total_mb } else { static_vram_mb }
+                    out.push(collective.core.AgentGpuReport {
+                        gpu_index: gpu_idx,
+                        model_name,
+                        vram_total_mb: vtot,
+                        vram_free_mb: m.vram_free_mb,
+                        utilization_pct: m.utilization_pct,
+                        temp_c: m.temp_c,
+                        driver_version: driver_ver,
+                        available_for_training: true,
+                        gpu_uuid,
+                        vendor: "amd",
+                        hostname: hostname.clone(),
+                    })
+                    idx_fallback += 1
+                }
+            }
+        }
+    }
+
+    if out.is_empty() && !metric_order.is_empty() {
+        for i in 0u64..metric_order.len() {
+            let gid = metric_order[i]
+            let m = metrics.lookup(gid) ?? AmdMetricSample {}
+            out.push(collective.core.AgentGpuReport {
+                gpu_index: gid,
+                model_name: "AMD GPU",
+                vram_total_mb: m.vram_total_mb,
+                vram_free_mb: m.vram_free_mb,
+                utilization_pct: m.utilization_pct,
+                temp_c: m.temp_c,
+                driver_version: "",
+                available_for_training: true,
+                gpu_uuid: "",
+                vendor: "amd",
+                hostname: hostname.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Parses JSON output from:
+/// `rocm-smi --showproductname --showmeminfo vram --showuse --showtemp --showdriverversion --json`
+/// Tolerates leading non-JSON deprecation warning lines.
+pub fn parse_rocm_smi_json(text: str, hostname: str = "") -> Vec<collective.core.AgentGpuReport> {
+    let out: Vec<collective.core.AgentGpuReport> = []
+    let slice = find_json_start(text)
+    if slice.is_empty() { return out }
+
+    let driver_ver = ""
+    let cur_sys = std.json.Cursor.new(slice)
+    let _: Result<(), std.json.Bad> = try {
+        if cur_sys.opt_field("system")? is .Some(sys) {
+            if sys.kind()? is .Object {
+                driver_ver = cursor_opt_clean_str(sys, "Driver version")
+            }
+        }
+    }
+
+    let cur = std.json.Cursor.new(slice)
+    let fallback_idx: i64 = 0
+    let _: Result<(), std.json.Bad> = try {
+        while cur.next_field()? is .Some(f) {
+            let key = std.text.from_utf8_lossy(f.key_raw)
+            if !key.starts_with("card") { continue }
+            if !(f.value.kind()? is .Object) { continue }
+            let card = f.value
+            let idx_opt: Option<i64> = try std.num.parse_i64(key[4u64..])
+            let idx = idx_opt ?? fallback_idx
+
+            let name = cursor_opt_clean_str(card, "Card Series")
+            if name.is_empty() { name = cursor_opt_clean_str(card, "Card series") }
+            if name.is_empty() { name = cursor_opt_clean_str(card, "Card Model") }
+            if name.is_empty() { name = "AMD GPU" }
+
+            let total_b: i64 = if card.opt_field("VRAM Total Memory (B)")? is .Some(v) {
+                cursor_to_metric_i64(v)
+            } else {
+                0
+            }
+            let used_b: i64 = if card.opt_field("VRAM Total Used Memory (B)")? is .Some(v) {
+                cursor_to_metric_i64(v)
+            } else {
+                0
+            }
+            let vtot_mb = total_b / 1_048_576
+            let vfree_mb = if total_b >= used_b { (total_b - used_b) / 1_048_576 } else { 0 }
+
+            let util: i64 = if card.opt_field("GPU use (%)")? is .Some(v) {
+                cursor_to_metric_i64(v)
+            } else {
+                0
+            }
+
+            let temp: i64 = 0
+            if card.opt_field("Temperature (Sensor edge) (C)")? is .Some(v) {
+                temp = cursor_to_metric_i64(v)
+            }
+            if temp == 0 {
+                if card.opt_field("Temperature (Sensor junction) (C)")? is .Some(v) {
+                    temp = cursor_to_metric_i64(v)
+                }
+            }
+            if temp == 0 {
+                if card.opt_field("Temperature (Sensor memory) (C)")? is .Some(v) {
+                    temp = cursor_to_metric_i64(v)
+                }
+            }
+
+            let uuid = cursor_opt_clean_str(card, "Unique ID")
+            if uuid.is_empty() { uuid = cursor_opt_clean_str(card, "PCI Bus") }
+            if uuid.is_empty() { uuid = cursor_opt_clean_str(card, "GUID") }
+
+            out.push(collective.core.AgentGpuReport {
+                gpu_index: idx,
+                model_name: name,
+                vram_total_mb: vtot_mb,
+                vram_free_mb: vfree_mb,
+                utilization_pct: util,
+                temp_c: temp,
+                driver_version: driver_ver.clone(),
+                available_for_training: true,
+                gpu_uuid: uuid,
+                vendor: "amd",
+                hostname: hostname.clone(),
+            })
+            fallback_idx += 1
+        }
+    }
+    out
+}
+
+priv fn run_cmd_stdout(bin: str, args: [str]) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    for i in 0u64..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match out_opt {
+        .Some(res) => res.stdout,
+        .None => "",
+    }
+}
+
+priv fn probe_local_gpus(hostname: str) -> Vec<collective.core.AgentGpuReport> needs { std.sys.Process } {
+    let all: Vec<collective.core.AgentGpuReport> = []
+
+    // 1. NVIDIA via nvidia-smi (with UUID + float-tolerant telemetry)
+    let nv_args: Vec<str> = [
+        "--query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,temperature.gpu,driver_version",
+        "--format=csv,noheader,nounits",
+    ]
+    let nv_out = run_cmd_stdout("nvidia-smi", nv_args.view_of())
+    if !nv_out.trim().is_empty() {
+        let nv = parse_nvidia_smi_csv(nv_out, hostname)
+        for i in 0u64..nv.len() { all.push(nv[i].clone()) }
+    }
+
+    // 2. AMD ROCm via amd-smi (preferred) with rocm-smi fallback
+    let amd_static_args: Vec<str> = ["static", "--json"]
+    let amd_metric_args: Vec<str> = ["metric", "--json"]
+    let amd_static = run_cmd_stdout("amd-smi", amd_static_args.view_of())
+    let amd_metric = if !amd_static.trim().is_empty() {
+        run_cmd_stdout("amd-smi", amd_metric_args.view_of())
+    } else {
+        ""
+    }
+    let amd_gpus = if !amd_static.trim().is_empty() || !amd_metric.trim().is_empty() {
+        parse_amd_smi_json(amd_static, amd_metric, hostname)
+    } else {
+        []
+    }
+    if !amd_gpus.is_empty() {
+        for i in 0u64..amd_gpus.len() { all.push(amd_gpus[i].clone()) }
+    } else {
+        let rocm_args: Vec<str> = [
+            "--showproductname",
+            "--showmeminfo", "vram",
+            "--showuse",
+            "--showtemp",
+            "--showdriverversion",
+            "--json",
+        ]
+        let rocm_out = run_cmd_stdout("rocm-smi", rocm_args.view_of())
+        if !rocm_out.trim().is_empty() {
+            let rocm_gpus = parse_rocm_smi_json(rocm_out, hostname)
+            for i in 0u64..rocm_gpus.len() { all.push(rocm_gpus[i].clone()) }
+        }
+    }
+
+    all
+}
+
+// ---------------------------------------------------------------------------
+// Rich Model Metadata Discovery (OpenAI /v1/models & Ollama /api/tags + /api/show)
+// ---------------------------------------------------------------------------
+
+pub fn is_embedding_model_name(name: str) -> bool {
+    let low = std.text.lower(name)
+    low.contains("embed") || low.contains("bge-") || low.contains("e5-") || low.contains("gte-")
+}
+
+priv fn cursor_bool_or_obj_present(c: std.json.Cursor) -> Option<bool> {
+    let k = (try c.kind()).ok() ?? return .None
+    match k {
+        .Bool => (try c.as_bool()).ok(),
+        .Object => .Some(true),
+        _ => .None,
+    }
+}
+
+priv fn cursor_array_contains_ci(c: std.json.Cursor, needle_lower: str) -> bool {
+    if !((try c.kind()) is .Ok(.Array)) { return false }
+    let iter = c
+    let found: bool = false
+    let _: Result<(), std.json.Bad> = try {
+        while iter.next_elem()? is .Some(elem) {
+            if (try elem.as_str()) is .Ok(s) {
+                if std.text.lower(s.trim()) == needle_lower {
+                    found = true
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Parses OpenAI-compatible `/v1/models` payloads, preserving rich metadata such as
+/// `max_model_len` (vLLM / 1M NemoChonk), `context_length` (TensorFold 460K),
+/// `capabilities.limits.context_window`, `capabilities.tools`, `capabilities.vision`,
+/// `input_types` containing `"image"`, and `capabilities.reasoning` / `reasoning` objects.
+pub fn parse_openai_models_json(body: [u8]) -> Vec<collective.core.AgentModelReport> {
     let out: Vec<collective.core.AgentModelReport> = []
     let cur = std.json.Cursor.new(body)
     let _: Result<(), std.json.Bad> = try {
         if cur.opt_field("data")? is .Some(arr) {
             let iter = arr
             while iter.next_elem()? is .Some(item) {
-                if item.opt_str("id")? is .Some(mid) {
-                    if !mid.is_empty() {
-                        out.push(collective.core.AgentModelReport {
-                            upstream_model_id: mid.clone(),
-                            public_model_id: mid,
-                            context_length: 32768,
-                        })
+                if !(item.kind()? is .Object) { continue }
+                let mid = match item.opt_str("id")? {
+                    .Some(s) => s.trim(),
+                    .None => "",
+                }
+                if mid.is_empty() { continue }
+
+                let ctx: i64 = 0
+                if item.opt_field("max_model_len")? is .Some(v) {
+                    let n = cursor_to_metric_i64(v)
+                    if n > 0 { ctx = n }
+                }
+                if ctx <= 0 {
+                    if item.opt_field("context_length")? is .Some(v) {
+                        let n = cursor_to_metric_i64(v)
+                        if n > 0 { ctx = n }
                     }
                 }
+                if ctx <= 0 {
+                    if item.opt_field("context_window")? is .Some(v) {
+                        let n = cursor_to_metric_i64(v)
+                        if n > 0 { ctx = n }
+                    }
+                }
+                if ctx <= 0 {
+                    if item.opt_field("meta")? is .Some(meta) {
+                        if meta.kind()? is .Object {
+                            if meta.opt_field("n_ctx_train")? is .Some(v) {
+                                let n = cursor_to_metric_i64(v)
+                                if n > 0 { ctx = n }
+                            }
+                        }
+                    }
+                }
+
+                let supports_streaming = true
+                let supports_tools = true
+                let supports_completions = true
+                let supports_embeddings = false
+                let supports_vision = false
+                let supports_reasoning = false
+                let explicit_completions = false
+
+                // Top-level capability booleans (if present)
+                if item.opt_field("supports_streaming")? is .Some(v) {
+                    if (try v.as_bool()) is .Ok(b) { supports_streaming = b }
+                }
+                if item.opt_field("supports_tools")? is .Some(v) {
+                    if (try v.as_bool()) is .Ok(b) { supports_tools = b }
+                }
+                if item.opt_field("supports_completions")? is .Some(v) {
+                    if (try v.as_bool()) is .Ok(b) { supports_completions = b; explicit_completions = true }
+                }
+                if item.opt_field("supports_embeddings")? is .Some(v) {
+                    if (try v.as_bool()) is .Ok(b) { supports_embeddings = b }
+                }
+                if item.opt_field("supports_vision")? is .Some(v) {
+                    if (try v.as_bool()) is .Ok(b) { supports_vision = b }
+                }
+                if item.opt_field("supports_reasoning")? is .Some(v) {
+                    if (try v.as_bool()) is .Ok(b) { supports_reasoning = b }
+                }
+
+                // Nested `capabilities` object (e.g. TensorFold / OpenAI-extended servers)
+                if item.opt_field("capabilities")? is .Some(caps) {
+                    if caps.kind()? is .Object {
+                        if ctx <= 0 {
+                            if caps.opt_field("limits")? is .Some(lim) {
+                                if lim.kind()? is .Object {
+                                    if lim.opt_field("context_window")? is .Some(cw) {
+                                        let n = cursor_to_metric_i64(cw)
+                                        if n > 0 { ctx = n }
+                                    }
+                                    if ctx <= 0 {
+                                        if lim.opt_field("max_context_length")? is .Some(mc) {
+                                            let n = cursor_to_metric_i64(mc)
+                                            if n > 0 { ctx = n }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if caps.opt_field("streaming")? is .Some(v) {
+                            if cursor_bool_or_obj_present(v) is .Some(b) { supports_streaming = b }
+                        }
+                        if caps.opt_field("tools")? is .Some(v) {
+                            if cursor_bool_or_obj_present(v) is .Some(b) { supports_tools = b }
+                        }
+                        if caps.opt_field("function_calling")? is .Some(v) {
+                            if cursor_bool_or_obj_present(v) is .Some(b) { supports_tools = b }
+                        }
+                        if caps.opt_field("vision")? is .Some(v) {
+                            if cursor_bool_or_obj_present(v) is .Some(b) { supports_vision = b }
+                        }
+                        if caps.opt_field("reasoning")? is .Some(v) {
+                            if cursor_bool_or_obj_present(v) is .Some(b) { supports_reasoning = b }
+                        }
+                        if caps.opt_field("embeddings")? is .Some(v) {
+                            if cursor_bool_or_obj_present(v) is .Some(b) { supports_embeddings = b }
+                        }
+                        if caps.opt_field("completions")? is .Some(v) {
+                            if cursor_bool_or_obj_present(v) is .Some(b) { supports_completions = b; explicit_completions = true }
+                        }
+                        if caps.opt_field("chat")? is .Some(v) {
+                            if cursor_bool_or_obj_present(v) is .Some(b) { supports_completions = b; explicit_completions = true }
+                        }
+                        if caps.opt_field("input_types")? is .Some(it) {
+                            if cursor_array_contains_ci(it, "image") { supports_vision = true }
+                        }
+                    }
+                }
+
+                // Top-level `input_types`, `modalities`, `architecture.input_modalities`
+                if item.opt_field("input_types")? is .Some(it) {
+                    if cursor_array_contains_ci(it, "image") { supports_vision = true }
+                }
+                if item.opt_field("modalities")? is .Some(md) {
+                    if cursor_array_contains_ci(md, "image") { supports_vision = true }
+                }
+                if item.opt_field("architecture")? is .Some(arch) {
+                    if arch.kind()? is .Object {
+                        if arch.opt_field("input_modalities")? is .Some(im) {
+                            if cursor_array_contains_ci(im, "image") { supports_vision = true }
+                        }
+                    }
+                }
+
+                // Top-level `reasoning` object or boolean
+                if item.opt_field("reasoning")? is .Some(r) {
+                    if cursor_bool_or_obj_present(r) is .Some(b) { supports_reasoning = b }
+                }
+
+                // Heuristic for embedding-only models if completions wasn't explicitly set
+                if !explicit_completions && (supports_embeddings || is_embedding_model_name(mid)) {
+                    supports_embeddings = true
+                    supports_completions = false
+                    supports_tools = false
+                    supports_streaming = false
+                }
+
+                let final_ctx = if ctx > 0 { ctx } else { 32768 }
+                out.push(collective.core.AgentModelReport {
+                    upstream_model_id: mid.clone(),
+                    public_model_id: mid,
+                    context_length: final_ctx,
+                    supports_streaming,
+                    supports_tools,
+                    supports_completions,
+                    supports_embeddings,
+                    supports_vision,
+                    supports_reasoning,
+                })
             }
         }
     }
-    if !out.is_empty() { return out }
-    let cur2 = std.json.Cursor.new(body)
+    out
+}
+
+/// Extracts model names from an Ollama `/api/tags` JSON response.
+pub fn parse_ollama_tags_names(body: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.json.Cursor.new(body)
     let _: Result<(), std.json.Bad> = try {
-        if cur2.opt_field("models")? is .Some(arr) {
+        if cur.opt_field("models")? is .Some(arr) {
             let iter = arr
             while iter.next_elem()? is .Some(item) {
                 if item.opt_str("name")? is .Some(mid) {
-                    if !mid.is_empty() {
-                        out.push(collective.core.AgentModelReport {
-                            upstream_model_id: mid.clone(),
-                            public_model_id: mid,
-                            context_length: 32768,
-                        })
-                    }
+                    let clean = mid.trim()
+                    if !clean.is_empty() { out.push(clean) }
                 }
             }
         }
@@ -142,29 +944,332 @@ priv fn parse_models_json(body: [u8]) -> Vec<collective.core.AgentModelReport> {
     out
 }
 
-priv fn probe_local_models(cfg: AgentConfig) -> Vec<collective.core.AgentModelReport> needs { http.Client } {
-    let path = if cfg.backend_type == "ollama" { "/api/tags" } else { "/v1/models" }
-    let req = http.ClientRequest.get("${cfg.backend_url}$path")
-        .with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 5000, total_ms: 8000, idle_ms: 3000 })
-    if (try http.Client.execute(req)) is .Ok(resp) {
-        let found = parse_models_json(resp.body.view_of())
-        if !found.is_empty() { return found }
+priv fn parse_ollama_parameters_num_ctx(params: str) -> i64 {
+    let lines = params.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("num_ctx") {
+            let rest = line[7u64..].trim()
+            if !rest.is_empty() {
+                // Take the first whitespace-delimited token
+                let end: u64 = 0u64
+                while end < rest.len() {
+                    let b = rest.byte(end)
+                    if b == ' ' || b == '\t' || b == '\r' || b == '\n' { break }
+                    end += 1u64
+                }
+                let n = parse_metric_i64(rest[0..end])
+                if n > 0 { return n }
+            }
+        }
     }
-    // Fallback probe /v1/models if ollama /api/tags failed or vice versa
-    let alt = if path == "/api/tags" { "/v1/models" } else { "/api/tags" }
-    let req2 = http.ClientRequest.get("${cfg.backend_url}$alt")
+    0
+}
+
+/// Parses an Ollama `POST /api/show` response into an `AgentModelReport`, extracting
+/// real context length (`model_info.*.context_length` or `parameters` `num_ctx`) and
+/// `capabilities` (`completion`, `embedding`, `tools`, `vision`, `thinking`).
+pub fn parse_ollama_show_json(model_name: str, body: [u8]) -> collective.core.AgentModelReport {
+    let ctx_from_info: i64 = 0
+    let ctx_from_params: i64 = 0
+    let has_vision_info = false
+
+    let saw_caps = false
+    let has_completion = false
+    let has_embedding = false
+    let has_tools = false
+    let has_vision = false
+    let has_reasoning = false
+
+    let cur = std.json.Cursor.new(body)
+    let _: Result<(), std.json.Bad> = try {
+        if cur.opt_field("model_info")? is .Some(mi) {
+            if mi.kind()? is .Object {
+                let iter = mi
+                while iter.next_field()? is .Some(f) {
+                    let key = std.text.lower(std.text.from_utf8_lossy(f.key_raw))
+                    if key.ends_with(".context_length") || key == "context_length" {
+                        let n = cursor_to_metric_i64(f.value)
+                        if n > ctx_from_info { ctx_from_info = n }
+                    }
+                    if key.contains(".vision.") {
+                        has_vision_info = true
+                    }
+                }
+            }
+        }
+        if cur.opt_str("parameters")? is .Some(params) {
+            ctx_from_params = parse_ollama_parameters_num_ctx(params)
+        }
+        if cur.opt_field("capabilities")? is .Some(caps) {
+            if caps.kind()? is .Array {
+                let iter = caps
+                while iter.next_elem()? is .Some(elem) {
+                    if (try elem.as_str()) is .Ok(cap_raw) {
+                        let cap = std.text.lower(cap_raw.trim())
+                        if cap.is_empty() { continue }
+                        saw_caps = true
+                        if cap == "completion" || cap == "chat" {
+                            has_completion = true
+                        } else if cap == "embedding" || cap == "embeddings" {
+                            has_embedding = true
+                        } else if cap == "tools" || cap == "tool" || cap == "function_calling" {
+                            has_tools = true
+                        } else if cap == "vision" || cap == "image" {
+                            has_vision = true
+                        } else if cap == "thinking" || cap == "reasoning" {
+                            has_reasoning = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ctx = if ctx_from_info > 0 {
+        ctx_from_info
+    } else if ctx_from_params > 0 {
+        ctx_from_params
+    } else {
+        32768
+    }
+
+    let supports_embeddings = false
+    let supports_completions = true
+    let supports_tools = true
+    let supports_vision = has_vision_info
+    let supports_reasoning = false
+    let supports_streaming = true
+
+    if saw_caps {
+        supports_embeddings = has_embedding
+        supports_completions = if has_embedding && !has_completion { false } else { true }
+        supports_tools = has_tools
+        supports_vision = has_vision || has_vision_info
+        supports_reasoning = has_reasoning
+        supports_streaming = supports_completions
+    } else if is_embedding_model_name(model_name) {
+        supports_embeddings = true
+        supports_completions = false
+        supports_tools = false
+        supports_streaming = false
+    }
+
+    collective.core.AgentModelReport {
+        upstream_model_id: model_name.clone(),
+        public_model_id: model_name.clone(),
+        context_length: ctx,
+        supports_streaming,
+        supports_tools,
+        supports_completions,
+        supports_embeddings,
+        supports_vision,
+        supports_reasoning,
+    }
+}
+
+priv fn fallback_ollama_model_report(name: str) -> collective.core.AgentModelReport {
+    let is_emb = is_embedding_model_name(name)
+    collective.core.AgentModelReport {
+        upstream_model_id: name.clone(),
+        public_model_id: name.clone(),
+        context_length: 32768,
+        supports_streaming: !is_emb,
+        supports_tools: !is_emb,
+        supports_completions: !is_emb,
+        supports_embeddings: is_emb,
+        supports_vision: false,
+        supports_reasoning: false,
+    }
+}
+
+priv fn probe_openai_backend(backend: BackendTarget) -> Vec<collective.core.AgentModelReport> needs { http.Client, std.sys.Stdio } {
+    let base = http.ClientRequest.get("${backend.url}/v1/models")
         .with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 5000, total_ms: 8000, idle_ms: 3000 })
-    if (try http.Client.execute(req2)) is .Ok(resp2) {
-        return parse_models_json(resp2.body.view_of())
+    let req = match attach_optional_bearer(move base, backend.api_key) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("collective-agent: model probe aborted for ${backend.url}: $msg")
+            return []
+        },
+    }
+    if (try http.Client.execute(req)) is .Ok(resp) {
+        if resp.status >= 200u16 && resp.status < 300u16 {
+            return parse_openai_models_json(resp.body.view_of())
+        }
     }
     []
 }
 
-priv fn extract_tokens_from_reply(body: [u8]) -> (i64, i64) {
+@derive(std.Json)
+priv struct OllamaShowRequest {
+    pub model: str
+}
+
+priv fn probe_ollama_backend(backend: BackendTarget) -> Vec<collective.core.AgentModelReport> needs { http.Client, std.sys.Stdio } {
+    let base = http.ClientRequest.get("${backend.url}/api/tags")
+        .with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 5000, total_ms: 8000, idle_ms: 3000 })
+    let req = match attach_optional_bearer(move base, backend.api_key) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("collective-agent: ollama probe aborted for ${backend.url}: $msg")
+            return []
+        },
+    }
+    let names: Vec<str> = match try http.Client.execute(req) {
+        .Ok(resp) => {
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                parse_ollama_tags_names(resp.body.view_of())
+            } else {
+                []
+            }
+        },
+        .Err(_) => [],
+    }
+    let out: Vec<collective.core.AgentModelReport> = []
+    for i in 0u64..names.len() {
+        let name = names[i]
+        let show_base = http.ClientRequest.post("${backend.url}/api/show")
+            .with_json(OllamaShowRequest { model: name.clone() })
+            .with_timeout(http.ClientTimeout { connect_ms: 3000, headers_ms: 5000, total_ms: 8000, idle_ms: 3000 })
+        let show_req = match attach_optional_bearer(move show_base, backend.api_key) {
+            .Ok(r) => r,
+            .Err(_) => {
+                out.push(fallback_ollama_model_report(name))
+                continue
+            },
+        }
+        match try http.Client.execute(show_req) {
+            .Ok(sresp) => {
+                if sresp.status >= 200u16 && sresp.status < 300u16 {
+                    out.push(parse_ollama_show_json(name, sresp.body.view_of()))
+                } else {
+                    out.push(fallback_ollama_model_report(name))
+                }
+            },
+            .Err(_) => out.push(fallback_ollama_model_report(name)),
+        }
+    }
+    out
+}
+
+priv fn probe_single_backend(backend: BackendTarget) -> Vec<collective.core.AgentModelReport> needs { http.Client, std.sys.Stdio } {
+    if backend.backend_type == "ollama" {
+        let found = probe_ollama_backend(backend)
+        if !found.is_empty() { return found }
+        return probe_openai_backend(backend)
+    }
+    let found = probe_openai_backend(backend)
+    if !found.is_empty() { return found }
+    probe_ollama_backend(backend)
+}
+
+/// Probes every configured local backend and returns deduplicated model reports plus
+/// a `model_id -> BackendTarget` routing map.
+pub fn probe_all_backends(cfg: AgentConfig) -> (Vec<collective.core.AgentModelReport>, Map<str, BackendTarget>) needs { http.Client, std.sys.Stdio } {
+    let models: Vec<collective.core.AgentModelReport> = []
+    let routes: Map<str, BackendTarget> = Map.new()
+    for b in 0u64..cfg.backends.len() {
+        let target = cfg.backends[b]
+        let found = probe_single_backend(target)
+        for m in 0u64..found.len() {
+            let report = found[m].clone()
+            if routes.lookup(report.upstream_model_id) is .None {
+                routes.insert(report.upstream_model_id.clone(), target.clone())
+                if !report.public_model_id.is_empty() && report.public_model_id != report.upstream_model_id {
+                    if routes.lookup(report.public_model_id) is .None {
+                        routes.insert(report.public_model_id.clone(), target.clone())
+                    }
+                }
+                models.push(report)
+            }
+        }
+    }
+    (models, routes)
+}
+
+// ---------------------------------------------------------------------------
+// Stream Options Injection & Cross-Chunk SSE Usage Extraction
+// ---------------------------------------------------------------------------
+
+priv fn inject_include_usage_into_obj(obj_cur: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte('{')
+    let first = true
+    let has_inc = false
+    let iter = obj_cur
+    while iter.next_field()? is .Some(f) {
+        if !first { out.push_byte(',') }
+        first = false
+        if f.key_eq("include_usage") { has_inc = true }
+        out.push_byte('"')
+        out.push_bytes(f.key_raw)
+        out.push_str("\":")
+        out.push_bytes(f.value.raw()?)
+    }
+    if !has_inc {
+        if !first { out.push_byte(',') }
+        out.push_str("\"include_usage\":true")
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{\"include_usage\":true}"
+}
+
+/// Auto-injects `"stream_options":{"include_usage":true}` into a JSON object body if not
+/// already present, preserving all existing fields verbatim.
+pub fn inject_stream_options_usage(body: str) -> str {
+    let cur = std.json.Cursor.new(body)
+    if !((try cur.kind()) is .Ok(.Object)) { return body.clone() }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 48u64)
+    out.push_byte('{')
+    let first = true
+    let saw_so = false
+    let res: Result<(), std.json.Bad> = try {
+        while cur.next_field()? is .Some(f) {
+            if !first { out.push_byte(',') }
+            first = false
+            if f.key_eq("stream_options") {
+                saw_so = true
+                out.push_str("\"stream_options\":")
+                let fk = f.value.kind()?
+                if fk is .Object {
+                    let merged = inject_include_usage_into_obj(f.value)?
+                    out.push_str(merged)
+                } else if fk is .Null {
+                    out.push_str("{\"include_usage\":true}")
+                } else {
+                    out.push_bytes(f.value.raw()?)
+                }
+            } else {
+                out.push_byte('"')
+                out.push_bytes(f.key_raw)
+                out.push_str("\":")
+                out.push_bytes(f.value.raw()?)
+            }
+        }
+    }
+    if res is .Err(_) { return body.clone() }
+    if !saw_so {
+        if !first { out.push_byte(',') }
+        out.push_str("\"stream_options\":{\"include_usage\":true}")
+    }
+    out.push_byte('}')
+    out.to_str() ?? body.clone()
+}
+
+pub fn extract_tokens_from_reply(body: [u8]) -> (i64, i64) {
     let cur = std.json.Cursor.new(body)
     let res: Result<(i64, i64), std.json.Bad> = try {
         if cur.opt_field("usage")? is .Some(u) {
-            (u.i64_or("prompt_tokens", 0)?, u.i64_or("completion_tokens", 0)?)
+            if u.kind()? is .Object {
+                let pt = u.i64_or("prompt_tokens", 0)?
+                let ct = u.i64_or("completion_tokens", 0)?
+                let pt2 = if pt > 0 { pt } else { u.i64_or("input_tokens", 0)? }
+                let ct2 = if ct > 0 { ct } else { u.i64_or("output_tokens", 0)? }
+                (pt2, ct2)
+            } else {
+                (0, 0)
+            }
         } else {
             (0, 0)
         }
@@ -175,21 +1280,146 @@ priv fn extract_tokens_from_reply(body: [u8]) -> (i64, i64) {
     }
 }
 
-priv fn send_heartbeat(cfg: AgentConfig) -> bool needs { http.Client, std.sys.Process, std.sys.Stdio } {
-    let models = probe_local_models(cfg)
-    let gpus = probe_local_gpus()
+/// Line-buffered SSE usage scanner that handles `data: {... "usage": ...}` lines split
+/// arbitrarily across TCP/HTTP chunk boundaries.
+pub struct SseUsageScanner {
+    pub line_buf: std.bytes.Bytes
+    pub prompt_tokens: i64 = 0
+    pub completion_tokens: i64 = 0
+}
+
+pub fn SseUsageScanner.new() -> SseUsageScanner {
+    SseUsageScanner {
+        line_buf: std.bytes.Bytes.with_capacity(512u64),
+        prompt_tokens: 0,
+        completion_tokens: 0,
+    }
+}
+
+priv fn SseUsageScanner.process_line(mut s: SseUsageScanner) {
+    if s.line_buf.len() == 0u64 { return }
+    let line = std.text.from_utf8_lossy(s.line_buf.view_of()).trim()
+    s.line_buf.clear()
+    if !line.starts_with("data:") { return }
+    let payload = line[5u64..].trim()
+    if payload.starts_with("{") && payload.contains("\"usage\"") {
+        let pair = extract_tokens_from_reply(payload)
+        if pair.0 > 0 || pair.1 > 0 {
+            s.prompt_tokens = pair.0
+            s.completion_tokens = pair.1
+        }
+    }
+}
+
+pub fn SseUsageScanner.feed(mut s: SseUsageScanner, chunk: [u8]) {
+    let start: u64 = 0u64
+    for i in 0u64..chunk.len() {
+        if chunk[i] == 10u8 {
+            if i > start {
+                s.line_buf.push_bytes(chunk[start..i])
+            }
+            s.process_line()
+            start = i + 1u64
+        }
+    }
+    if start < chunk.len() {
+        let rem = chunk.len() - start
+        // Bound pathological newline-free lines to 2 MiB
+        if s.line_buf.len() + rem > 2u64 * 1024u64 * 1024u64 {
+            s.line_buf.clear()
+        } else {
+            s.line_buf.push_bytes(chunk[start..chunk.len()])
+        }
+    }
+}
+
+pub fn SseUsageScanner.finish(mut s: SseUsageScanner) {
+    s.process_line()
+}
+
+/// Decodes streaming UTF-8 bytes without splitting multi-byte codepoints across chunks.
+priv fn decode_utf8_streaming(mut carry: Vec<u8>, chunk: [u8], is_final: bool) -> str {
+    for i in 0u64..chunk.len() {
+        carry.push(chunk[i])
+    }
+    if carry.is_empty() { return "" }
+    if is_final {
+        let text = std.text.from_utf8_lossy(carry.view_of())
+        carry.clear()
+        return text
+    }
+
+    // Check trailing 1..=3 bytes for an incomplete UTF-8 lead/continuation sequence.
+    let n = carry.len()
+    let cut = n
+    let back: u64 = 1u64
+    while back <= 3u64 && back <= n {
+        let b = carry[n - back]
+        if (b & 0x80u8) == 0u8 {
+            // ASCII byte terminates any prior sequence
+            break
+        } else if (b & 0xC0u8) == 0xC0u8 {
+            // Found UTF-8 leading byte; check expected total length
+            let expected: u64 = if (b & 0xE0u8) == 0xC0u8 {
+                2u64
+            } else if (b & 0xF0u8) == 0xE0u8 {
+                3u64
+            } else if (b & 0xF8u8) == 0xF0u8 {
+                4u64
+            } else {
+                1u64
+            }
+            if back < expected {
+                cut = n - back
+            }
+            break
+        }
+        back += 1u64
+    }
+
+    if cut == 0u64 { return "" }
+    let slice = carry.view_of()
+    let text = std.text.from_utf8_lossy(slice[0..cut])
+    if cut == n {
+        carry.clear()
+    } else {
+        let tail: Vec<u8> = []
+        for k in cut..n { tail.push(carry[k]) }
+        carry = tail
+    }
+    text
+}
+
+// ---------------------------------------------------------------------------
+// Heartbeat & Incremental Tunnel Job Execution
+// ---------------------------------------------------------------------------
+
+priv fn send_heartbeat(
+    cfg: AgentConfig,
+    mut routes: Map<str, BackendTarget>,
+) -> bool needs { http.Client, std.sys.Process, std.sys.Stdio } {
+    let (models, fresh_routes) = probe_all_backends(cfg)
+    if !fresh_routes.is_empty() {
+        routes = fresh_routes
+    }
+    let gpus = probe_local_gpus(cfg.hostname)
     let hb_req = collective.core.TunnelHeartbeatRequest {
         hostname: cfg.hostname.clone(),
         backend_type: cfg.backend_type.clone(),
         models,
         gpus,
     }
-    let req_base = http.ClientRequest.post("${cfg.hub_url}/tunnel/v1/heartbeat")
+    let base = http.ClientRequest.post("${cfg.hub_url}/tunnel/v1/heartbeat")
         .with_json(hb_req)
         .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 10000, total_ms: 15000, idle_ms: 5000 })
-    let req_copy = req_base.clone()
-    let req = (try req_base.with_bearer(cfg.token)).ok() ?? req_copy
-    match (try http.Client.execute(req)) {
+    let req = match attach_required_bearer(move base, cfg.token) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("collective-agent: heartbeat aborted: $msg")
+            return false
+        },
+    }
+    match try http.Client.execute(req) {
         .Ok(resp) => {
             if resp.status >= 200u16 && resp.status < 300u16 {
                 return true
@@ -200,114 +1430,388 @@ priv fn send_heartbeat(cfg: AgentConfig) -> bool needs { http.Client, std.sys.Pr
         .Err(e) => {
             std.sys.Stdio.eprintln("collective-agent: heartbeat error: ${e.describe()}")
             false
+        },
+    }
+}
+
+priv fn push_tunnel_chunk(
+    cfg: AgentConfig,
+    job_id: str,
+    payload: collective.core.TunnelChunkRequest,
+) -> bool needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let url = "${cfg.hub_url}/tunnel/v1/jobs/${job_id}/chunk"
+    let body_json = std.json.encode(payload)
+    let attempt: i64 = 0
+    while attempt < 2 {
+        let base = http.ClientRequest.post(url)
+            .with_json_body(body_json)
+            .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 15000, total_ms: 30000, idle_ms: 10000 })
+        let req = match attach_required_bearer(move base, cfg.token) {
+            .Ok(r) => r,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("collective-agent: chunk push aborted for $job_id: $msg")
+                return false
+            },
+        }
+        match try http.Client.execute(req) {
+            .Ok(resp) => {
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    return true
+                }
+                // Do not retry non-transient 401/403/404 responses
+                if resp.status == 401u16 || resp.status == 403u16 || resp.status == 404u16 {
+                    std.sys.Stdio.eprintln("collective-agent: chunk rejected for $job_id (HTTP ${resp.status})")
+                    return false
+                }
+                if attempt == 0 {
+                    std.sys.Clock.sleep(std.time.millis(150))
+                } else {
+                    std.sys.Stdio.eprintln("collective-agent: chunk push failed for $job_id (HTTP ${resp.status})")
+                }
+            },
+            .Err(e) => {
+                if attempt == 0 {
+                    std.sys.Clock.sleep(std.time.millis(150))
+                } else {
+                    std.sys.Stdio.eprintln("collective-agent: failed to deliver chunk for $job_id: ${e.describe()}")
+                }
+            },
+        }
+        attempt += 1
+    }
+    false
+}
+
+priv fn method_from_str(m: str) -> http.Method {
+    let up = std.text.upper(m.trim())
+    if up == "GET" { return http.Method.Get }
+    if up == "POST" { return http.Method.Post }
+    if up == "PUT" { return http.Method.Put }
+    if up == "DELETE" { return http.Method.Delete }
+    if up == "PATCH" { return http.Method.Patch }
+    if up == "HEAD" { return http.Method.Head }
+    http.Method.Post
+}
+
+pub fn resolve_backend_for_model(
+    cfg: AgentConfig,
+    routes: Map<str, BackendTarget>,
+    upstream_model: str,
+) -> BackendTarget {
+    if !upstream_model.is_empty() {
+        if routes.lookup(upstream_model) is .Some(target) {
+            return target
         }
     }
+    if !cfg.backends.is_empty() {
+        return cfg.backends[0u64].clone()
+    }
+    BackendTarget {
+        url: cfg.backend_url.clone(),
+        backend_type: cfg.backend_type.clone(),
+        api_key: cfg.backend_key.clone(),
+    }
 }
 
-priv fn execute_tunnel_job(cfg: AgentConfig, job: collective.core.TunnelJob) needs { http.Client, std.sys.Stdio } {
-    let target_url = "${cfg.backend_url}${job.path}"
-    let local_req = http.ClientRequest.post(target_url)
-        .with_json_body(job.body.clone())
-        .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 120_000, total_ms: 180_000, idle_ms: 60_000 })
-        .with_max_response_bytes(16 * 1024 * 1024)
+priv fn should_inject_usage_path(path: str) -> bool {
+    let low = std.text.lower(path)
+    low.contains("/chat/completions") || low.contains("/completions")
+}
 
-    let reply_payload = match (try http.Client.execute(local_req)) {
-        .Ok(resp) => {
-            let ct = resp.headers.get("Content-Type") ?? "application/json"
-            let body_txt = std.text.from_utf8_lossy(resp.body.view_of())
-            let toks = extract_tokens_from_reply(resp.body.view_of())
-            collective.core.TunnelChunkRequest {
-                status: resp.status.to_i64(),
-                content_type: ct,
-                data: body_txt,
+/// Executes a single `TunnelJob` against the owning local backend with true incremental
+/// HTTP/1.1 streaming (via `http.Client.open` + `http.Client.read_body`), exact upstream
+/// status & `Content-Type` propagation, `stream_options.include_usage` auto-injection,
+/// cross-chunk SSE usage extraction, and fail-closed bearer auth.
+pub fn execute_tunnel_job(
+    cfg: AgentConfig,
+    routes: Map<str, BackendTarget>,
+    job: collective.core.TunnelJob,
+) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let backend = resolve_backend_for_model(cfg, routes, job.upstream_model)
+    let path = if job.path.starts_with("/") { job.path.clone() } else { "/${job.path}" }
+    let target_url = "${backend.url}$path"
+    let method = method_from_str(job.method)
+
+    let body_to_send = if job.stream && should_inject_usage_path(path) && !job.body.trim().is_empty() {
+        inject_stream_options_usage(job.body)
+    } else {
+        job.body.clone()
+    }
+
+    let timeout = if job.stream {
+        http.ClientTimeout { connect_ms: 5000, headers_ms: 120_000, total_ms: 0, idle_ms: 60_000 }
+    } else {
+        http.ClientTimeout { connect_ms: 5000, headers_ms: 120_000, total_ms: 300_000, idle_ms: 60_000 }
+    }
+
+    let req_raw = http.ClientRequest.new(method, target_url).with_timeout(timeout)
+    let req_with_body = if !(method is http.Method.Get) && !(method is http.Method.Head) && !body_to_send.is_empty() {
+        req_raw.with_json_body(body_to_send)
+    } else {
+        req_raw
+    }
+
+    let local_req = match attach_optional_bearer(move req_with_body, backend.api_key) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            let _ = push_tunnel_chunk(cfg, job.job_id, collective.core.TunnelChunkRequest {
+                status: 500,
+                content_type: "application/json",
+                data: "",
                 done: true,
-                error: "",
-                prompt_tokens: toks.0,
-                completion_tokens: toks.1,
+                error: msg,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                is_head: true,
+            })
+            return
+        },
+    }
+
+    match try http.Client.open(local_req) {
+        .Err(e) => {
+            let _ = push_tunnel_chunk(cfg, job.job_id, collective.core.TunnelChunkRequest {
+                status: 502,
+                content_type: "application/json",
+                data: "",
+                done: true,
+                error: e.describe(),
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                is_head: true,
+            })
+        },
+        .Ok(opened) => {
+            let (status_u16, headers, body): (u16, http.ClientHeaders, http.BodyHandle) =
+                http.OpenedResponse.into_parts(move opened)
+            defer http.Client.close_body_quiet(move body)
+
+            let status = status_u16.to_i64()
+            let ct = headers.get("Content-Type") ?? "application/json"
+            let is_sse = std.text.lower(ct).contains("text/event-stream")
+            let stream_mode = is_sse || (job.stream && status >= 200 && status < 300)
+
+            if stream_mode {
+                let sent_head = false
+                let scanner = SseUsageScanner.new()
+                let utf8_carry: Vec<u8> = []
+                loop {
+                    match try http.Client.read_body(mut body, 4096u64) {
+                        .Ok(chunk) => {
+                            if !chunk.data.is_empty() {
+                                scanner.feed(chunk.data.view_of())
+                            }
+                            if chunk.done {
+                                scanner.finish()
+                            }
+                            let text_out = decode_utf8_streaming(mut utf8_carry, chunk.data.view_of(), chunk.done)
+                            if chunk.done {
+                                let _ = push_tunnel_chunk(cfg, job.job_id, collective.core.TunnelChunkRequest {
+                                    status,
+                                    content_type: ct.clone(),
+                                    data: text_out,
+                                    done: true,
+                                    error: "",
+                                    prompt_tokens: scanner.prompt_tokens,
+                                    completion_tokens: scanner.completion_tokens,
+                                    is_head: !sent_head,
+                                })
+                                break
+                            }
+                            if !text_out.is_empty() {
+                                let ok = push_tunnel_chunk(cfg, job.job_id, collective.core.TunnelChunkRequest {
+                                    status,
+                                    content_type: ct.clone(),
+                                    data: text_out,
+                                    done: false,
+                                    error: "",
+                                    prompt_tokens: scanner.prompt_tokens,
+                                    completion_tokens: scanner.completion_tokens,
+                                    is_head: !sent_head,
+                                })
+                                sent_head = true
+                                if !ok { break }
+                            }
+                        },
+                        .Err(e) => {
+                            scanner.finish()
+                            let empty_tail: Vec<u8> = []
+                            let rem = decode_utf8_streaming(mut utf8_carry, empty_tail.view_of(), true)
+                            let _ = push_tunnel_chunk(cfg, job.job_id, collective.core.TunnelChunkRequest {
+                                status,
+                                content_type: ct.clone(),
+                                data: rem,
+                                done: true,
+                                error: e.describe(),
+                                prompt_tokens: scanner.prompt_tokens,
+                                completion_tokens: scanner.completion_tokens,
+                                is_head: !sent_head,
+                            })
+                            break
+                        },
+                    }
+                }
+            } else {
+                let max_bytes: u64 = 16u64 * 1024u64 * 1024u64
+                let acc = std.bytes.Bytes.new()
+                let read_err = ""
+                loop {
+                    match try http.Client.read_body(mut body, 65536u64) {
+                        .Ok(chunk) => {
+                            if !chunk.data.is_empty() {
+                                if acc.len() + chunk.data.len() > max_bytes {
+                                    read_err = "upstream response exceeded 16 MiB cap"
+                                    break
+                                }
+                                acc.push_bytes(chunk.data.view_of())
+                            }
+                            if chunk.done { break }
+                        },
+                        .Err(e) => {
+                            read_err = e.describe()
+                            break
+                        },
+                    }
+                }
+                let body_txt = std.text.from_utf8_lossy(acc.view_of())
+                let toks = extract_tokens_from_reply(acc.view_of())
+                let _ = push_tunnel_chunk(cfg, job.job_id, collective.core.TunnelChunkRequest {
+                    status,
+                    content_type: ct,
+                    data: body_txt,
+                    done: true,
+                    error: read_err,
+                    prompt_tokens: toks.0,
+                    completion_tokens: toks.1,
+                    is_head: true,
+                })
             }
         },
-        .Err(e) => collective.core.TunnelChunkRequest {
-            status: 502,
-            content_type: "application/json",
-            data: "",
-            done: true,
-            error: e.describe(),
-            prompt_tokens: 0,
-            completion_tokens: 0,
-        },
-    }
-
-    let push_base = http.ClientRequest.post("${cfg.hub_url}/tunnel/v1/jobs/${job.job_id}/chunk")
-        .with_json(reply_payload)
-        .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 15000, total_ms: 30000, idle_ms: 10000 })
-    let push_copy = push_base.clone()
-    let push_req = (try push_base.with_bearer(cfg.token)).ok() ?? push_copy
-    if (try http.Client.execute(push_req)) is .Err(e) {
-        std.sys.Stdio.eprintln("collective-agent: failed to deliver chunk for ${job.job_id}: ${e.describe()}")
     }
 }
 
-priv fn run_agent() -> u8 needs { std.sys.Host } {
+priv fn run_agent() -> u8 needs { std.sys.Host, http.Client } {
     let args = std.os.args()
     let env_hub = std.sys.Env.var("COLLECTIVE_HUB") ?? ""
     let env_tok = std.sys.Env.var("COLLECTIVE_AGENT_TOKEN") ?? ""
     let env_backend = std.sys.Env.var("COLLECTIVE_BACKEND") ?? ""
-    let cfg = parse_agent_args(args.view_of(), env_hub, env_tok, env_backend)
+    let env_backend_key = std.sys.Env.var("COLLECTIVE_BACKEND_KEY") ?? ""
+    let os_host = detect_os_hostname()
+    let cfg = parse_agent_args(args.view_of(), env_hub, env_tok, env_backend, env_backend_key, os_host)
 
     if cfg.hub_url.is_empty() || cfg.token.is_empty() {
-        std.sys.Stdio.eprintln("Usage: collective-agent --hub <URL> --token <agt-col-...> [--backend http://127.0.0.1:11434] [--type openai|ollama|vllm|llamacpp]")
+        std.sys.Stdio.eprintln("Usage: collective-agent --hub <URL> --token <agt-col-...> [--backend [type=]URL ...] [--backend-key <KEY>] [--type openai|ollama|vllm|llamacpp] [--hostname <NAME>]")
         return 2u8
+    }
+
+    // Fail closed upfront if configured bearer tokens are malformed
+    let probe_hub = http.ClientRequest.get("${cfg.hub_url}/tunnel/v1/next")
+    if attach_required_bearer(move probe_hub, cfg.token) is .Err(msg) {
+        std.sys.Stdio.eprintln("collective-agent: $msg")
+        return 2u8
+    }
+    if !cfg.backend_key.is_empty() {
+        let probe_be = http.ClientRequest.get("${cfg.backend_url}/v1/models")
+        if attach_optional_bearer(move probe_be, cfg.backend_key) is .Err(msg) {
+            std.sys.Stdio.eprintln("collective-agent: backend key rejected: $msg")
+            return 2u8
+        }
     }
 
     let _ = try std.sys.Stdio.write_out("============================================================\n")
     let _ = try std.sys.Stdio.write_out("  OUTCROP LABS // COLLECTIVE AGENT v${collective.core.VERSION}\n")
+    let _ = try std.sys.Stdio.write_out("  HOST    : ${cfg.hostname}\n")
     let _ = try std.sys.Stdio.write_out("  HUB     : ${cfg.hub_url}\n")
-    let _ = try std.sys.Stdio.write_out("  BACKEND : ${cfg.backend_url} (${cfg.backend_type})\n")
+    for b in 0u64..cfg.backends.len() {
+        let be = cfg.backends[b]
+        let auth_tag = if be.api_key.is_empty() { "" } else { " [auth]" }
+        let _ = try std.sys.Stdio.write_out("  BACKEND : ${be.url} (${be.backend_type})$auth_tag\n")
+    }
     let _ = try std.sys.Stdio.write_out("============================================================\n")
 
-    provide {
-        tls.Unaudited,
-        http.DnsLookup,
-        http.ClientFetch(http.ClientFetchConfig {
-            allow_http: true,
-            allow_private_ips: true,
-        }),
-    } {
-        let last_hb: i64 = 0
-        loop (running: bool = true) {
-            if !running { break }
-            let now_s = collective.core.now_epoch_s()
-            if now_s - last_hb >= cfg.heartbeat_every_s {
-                if send_heartbeat(cfg) {
-                    last_hb = now_s
-                }
-            }
+    let routes: Map<str, BackendTarget> = Map.new()
+    let next_hb_at: i64 = 0
+    let hb_backoff_s: i64 = 5
+    let poll_err_streak: i64 = 0
+    let last_poll_log_s: i64 = 0
 
-            let poll_base = http.ClientRequest.get("${cfg.hub_url}/tunnel/v1/next")
-                .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 10000, total_ms: 15000, idle_ms: 5000 })
-            let poll_copy = poll_base.clone()
-            let poll_req = (try poll_base.with_bearer(cfg.token)).ok() ?? poll_copy
-
-            match (try http.Client.execute(poll_req)) {
-                .Ok(resp) => {
-                    if resp.status == 200u16 {
-                        if (try std.json.decode_bytes<collective.core.TunnelJob>(resp.body)) is .Ok(job) {
-                            execute_tunnel_job(cfg, job)
-                            continue(true)
-                        }
-                    }
-                },
-                .Err(_) => (),
+    loop (running: bool = true) {
+        if !running { break }
+        let now_s = collective.core.now_epoch_s()
+        if now_s >= next_hb_at {
+            if send_heartbeat(cfg, mut routes) {
+                hb_backoff_s = next_heartbeat_backoff_s(hb_backoff_s, true)
+                next_hb_at = now_s + cfg.heartbeat_every_s
+            } else {
+                std.sys.Stdio.eprintln("collective-agent: retrying heartbeat in ${hb_backoff_s}s")
+                next_hb_at = now_s + hb_backoff_s
+                hb_backoff_s = next_heartbeat_backoff_s(hb_backoff_s, false)
             }
-            std.sys.Clock.sleep(std.time.millis(cfg.poll_ms.to_i64()))
-            continue(true)
         }
+
+        let poll_base = http.ClientRequest.get("${cfg.hub_url}/tunnel/v1/next")
+            .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 10000, total_ms: 15000, idle_ms: 5000 })
+        let poll_req = match attach_required_bearer(move poll_base, cfg.token) {
+            .Ok(r) => r,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("collective-agent: poll aborted: $msg")
+                break
+            },
+        }
+
+        let sleep_ms = cfg.poll_ms.to_i64()
+        match try http.Client.execute(poll_req) {
+            .Ok(resp) => {
+                if resp.status == 200u16 {
+                    poll_err_streak = 0
+                    if (try std.json.decode_bytes<collective.core.TunnelJob>(resp.body)) is .Ok(job) {
+                        execute_tunnel_job(cfg, routes, job)
+                        continue(true)
+                    }
+                } else if resp.status == 204u16 {
+                    poll_err_streak = 0
+                } else if resp.status == 401u16 || resp.status == 403u16 {
+                    poll_err_streak += 1
+                    if poll_err_streak == 1 || (now_s - last_poll_log_s) >= 30 {
+                        std.sys.Stdio.eprintln("collective-agent: poll rejected (HTTP ${resp.status}) — verify agent token")
+                        last_poll_log_s = now_s
+                    }
+                    sleep_ms = 5000
+                } else {
+                    poll_err_streak += 1
+                    if poll_err_streak == 1 || (now_s - last_poll_log_s) >= 30 {
+                        std.sys.Stdio.eprintln("collective-agent: poll failed (HTTP ${resp.status}, streak=${poll_err_streak})")
+                        last_poll_log_s = now_s
+                    }
+                    sleep_ms = if poll_err_streak >= 4 { 2000 } else { 500 }
+                }
+            },
+            .Err(e) => {
+                poll_err_streak += 1
+                if poll_err_streak == 1 || (now_s - last_poll_log_s) >= 30 {
+                    std.sys.Stdio.eprintln("collective-agent: poll error (streak=${poll_err_streak}): ${e.describe()}")
+                    last_poll_log_s = now_s
+                }
+                sleep_ms = if poll_err_streak >= 4 { 2000 } else { 500 }
+            },
+        }
+        std.sys.Clock.sleep(std.time.millis(sleep_ms))
+        continue(true)
     }
     0u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks.Deterministic,
+        tls.Unaudited,
+        http.DnsLookup,
+        http.Client.Reactor(http.ClientReactorConfig {
+            allow_http: true,
+            allow_private_ips: true,
+        }),
+    } {
         run_agent()
     }
 }

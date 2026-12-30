@@ -1,18 +1,521 @@
 namespace collective.agent
 
-test "parse nvidia-smi csv output and agent cli flags" {
-    let sample = "0, NVIDIA GB10, 131072, 64000, 42, 57, 570.124\n1, NVIDIA RTX 4090, 24576, 19200, 10, 41, 570.124\n"
-    let gpus = parse_nvidia_smi_csv(sample)
-    assert gpus.len() == 2
-    assert gpus[0].model_name == "NVIDIA GB10"
-    assert gpus[0].vram_total_mb == 131072
-    assert gpus[1].gpu_index == 1
-    assert gpus[1].temp_c == 41
+test "backend url normalization, multi-backend cli/env parsing, auth key, hostname, and backoff" {
+    assert normalize_backend_url("http://127.0.0.1:8000/v1") == "http://127.0.0.1:8000"
+    assert normalize_backend_url("http://127.0.0.1:8000/v1/") == "http://127.0.0.1:8000"
+    assert normalize_backend_url("http://127.0.0.1:11434///") == "http://127.0.0.1:11434"
+    assert normalize_backend_url("https://api.rig.local:8443/V1/") == "https://api.rig.local:8443"
 
-    let args: Vec<str> = ["--hub", "http://127.0.0.1:8080/", "--token", "agt-col-abc", "--backend", "http://127.0.0.1:11434/", "--type", "ollama"]
-    let cfg = parse_agent_args(args.view_of(), "", "", "")
+    // Repeatable --backend flags with explicit type prefixes + --backend-key
+    let args: Vec<str> = [
+        "--hub", "http://127.0.0.1:8080///",
+        "--token", "agt-col-abc",
+        "--backend", "openai=http://127.0.0.1:8080/v1/",
+        "--backend", "ollama=http://127.0.0.1:11434/",
+        "--backend-key", "sk-local-secret",
+        "--hostname", "cerebrus",
+    ]
+    let cfg = parse_agent_args(args.view_of(), "", "", "", "", "fallback-host")
     assert cfg.hub_url == "http://127.0.0.1:8080"
     assert cfg.token == "agt-col-abc"
-    assert cfg.backend_url == "http://127.0.0.1:11434"
-    assert cfg.backend_type == "ollama"
+    assert cfg.hostname == "cerebrus"
+    assert cfg.backend_key == "sk-local-secret"
+    assert cfg.backends.len() == 2u64
+    assert cfg.backends[0u64].url == "http://127.0.0.1:8080"
+    assert cfg.backends[0u64].backend_type == "openai"
+    assert cfg.backends[0u64].api_key == "sk-local-secret"
+    assert cfg.backends[1u64].url == "http://127.0.0.1:11434"
+    assert cfg.backends[1u64].backend_type == "ollama"
+    assert cfg.backend_url == "http://127.0.0.1:8080"
+    assert cfg.backend_type == "openai"
+
+    // Comma-separated COLLECTIVE_BACKEND env var + COLLECTIVE_BACKEND_KEY
+    let empty_args: Vec<str> = []
+    let cfg_env = parse_agent_args(
+        empty_args.view_of(),
+        "https://hub.outcrop.labs/",
+        "agt-col-env",
+        "vllm=http://127.0.0.1:8000/v1, ollama=http://127.0.0.1:11434",
+        "sk-env-key",
+        "wishgranter",
+    )
+    assert cfg_env.hub_url == "https://hub.outcrop.labs"
+    assert cfg_env.hostname == "wishgranter"
+    assert cfg_env.backends.len() == 2u64
+    assert cfg_env.backends[0u64].url == "http://127.0.0.1:8000"
+    assert cfg_env.backends[0u64].backend_type == "vllm"
+    assert cfg_env.backends[0u64].api_key == "sk-env-key"
+    assert cfg_env.backends[1u64].url == "http://127.0.0.1:11434"
+    assert cfg_env.backends[1u64].backend_type == "ollama"
+
+    // Hostname detection priority: HOSTNAME env > /etc/hostname > collective-rig
+    assert detect_hostname("rig-env", "rig-etc\n") == "rig-env"
+    assert detect_hostname("  ", "wishgranter\n") == "wishgranter"
+    assert detect_hostname("", "\n  ") == "collective-rig"
+
+    // Exponential heartbeat backoff: 5 -> 10 -> 20 -> 30 (cap), reset to 5 on success
+    let b1 = next_heartbeat_backoff_s(5, false)
+    let b2 = next_heartbeat_backoff_s(b1, false)
+    let b3 = next_heartbeat_backoff_s(b2, false)
+    let b4 = next_heartbeat_backoff_s(b3, false)
+    assert b1 == 10
+    assert b2 == 20
+    assert b3 == 30
+    assert b4 == 30
+    assert next_heartbeat_backoff_s(b4, true) == 5
+}
+
+test "parse nvidia-smi csv with uuid, float temperature, [N/A] memory, and legacy 7-col format" {
+    let sample_v2 = "0, GPU-aaaa-1111, NVIDIA GB10, [N/A], [N/A], 42.4, 28.06, 570.124\n1, GPU-bbbb-2222, NVIDIA RTX 4090, 24576, 19200, 10, 57.8, 570.124\n"
+    let gpus = parse_nvidia_smi_csv(sample_v2, "dgx-spark")
+    assert gpus.len() == 2u64
+    assert gpus[0u64].gpu_index == 0
+    assert gpus[0u64].gpu_uuid == "GPU-aaaa-1111"
+    assert gpus[0u64].model_name == "NVIDIA GB10"
+    assert gpus[0u64].vram_total_mb == 0
+    assert gpus[0u64].vram_free_mb == 0
+    assert gpus[0u64].utilization_pct == 42
+    assert gpus[0u64].temp_c == 28
+    assert gpus[0u64].vendor == "nvidia"
+    assert gpus[0u64].hostname == "dgx-spark"
+
+    assert gpus[1u64].gpu_index == 1
+    assert gpus[1u64].gpu_uuid == "GPU-bbbb-2222"
+    assert gpus[1u64].vram_total_mb == 24576
+    assert gpus[1u64].vram_free_mb == 19200
+    assert gpus[1u64].temp_c == 58
+    assert gpus[1u64].driver_version == "570.124"
+
+    // Legacy 7-column CSV still parses cleanly
+    let legacy = "0, NVIDIA RTX 4090, 24576, 19200, 10, 41, 570.124\n"
+    let lg = parse_nvidia_smi_csv(legacy)
+    assert lg.len() == 1u64
+    assert lg[0u64].model_name == "NVIDIA RTX 4090"
+    assert lg[0u64].temp_c == 41
+    assert lg[0u64].vendor == "nvidia"
+}
+
+test "parse AMD ROCm amd-smi and rocm-smi JSON telemetry (wishgranter R9700 samples)" {
+    // Real amd-smi static + metric JSON shape from wishgranter (2x Radeon AI PRO R9700 + iGPU)
+    let amd_static = "{\"gpu_data\":[{\"gpu\":0,\"asic\":{\"market_name\":\"AMD Radeon AI PRO R9700\",\"asic_serial\":\"0xFB69D37DD9E33494\"},\"bus\":{\"bdf\":\"0000:03:00.0\"},\"driver\":{\"name\":\"amdgpu\",\"version\":\"N/A\",\"os_kernel_version\":\"7.3.11-1-omarchy\"},\"vram\":{\"size\":{\"value\":32624,\"unit\":\"MB\"}}},{\"gpu\":1,\"asic\":{\"market_name\":\"AMD Radeon AI PRO R9700\",\"asic_serial\":\"0xBD6B6939F4987808\"},\"bus\":{\"bdf\":\"0000:07:00.0\"},\"driver\":{\"name\":\"amdgpu\",\"version\":\"6.12.0\",\"os_kernel_version\":\"7.3.11-1-omarchy\"},\"vram\":{\"size\":{\"value\":32624,\"unit\":\"MB\"}}},{\"gpu\":2,\"asic\":{\"market_name\":\"AMD Ryzen 9 9950X3D 16-Core Processor\",\"asic_serial\":\"N/A\"},\"bus\":{\"bdf\":\"0000:11:00.0\"},\"driver\":{\"name\":\"amdgpu\",\"version\":\"N/A\",\"os_kernel_version\":\"7.3.11-1-omarchy\"},\"vram\":{\"size\":{\"value\":2048,\"unit\":\"MB\"}}}]}"
+    let amd_metric = "{\"gpu_data\":[{\"gpu\":0,\"usage\":{\"gfx_activity\":{\"value\":4,\"unit\":\"%\"}},\"temperature\":{\"edge\":{\"value\":33,\"unit\":\"C\"},\"hotspot\":{\"value\":37,\"unit\":\"C\"}},\"mem_usage\":{\"total_vram\":{\"value\":32624,\"unit\":\"MB\"},\"used_vram\":{\"value\":31458,\"unit\":\"MB\"},\"free_vram\":{\"value\":1166,\"unit\":\"MB\"}}},{\"gpu\":1,\"usage\":{\"gfx_activity\":{\"value\":6,\"unit\":\"%\"}},\"temperature\":{\"edge\":{\"value\":43,\"unit\":\"C\"}},\"mem_usage\":{\"total_vram\":{\"value\":32624,\"unit\":\"MB\"},\"used_vram\":{\"value\":3730,\"unit\":\"MB\"},\"free_vram\":{\"value\":28894,\"unit\":\"MB\"}}},{\"gpu\":2,\"usage\":\"N/A\",\"temperature\":{\"edge\":{\"value\":39,\"unit\":\"C\"},\"hotspot\":\"N/A\"},\"mem_usage\":{\"total_vram\":{\"value\":2048,\"unit\":\"MB\"},\"used_vram\":{\"value\":16,\"unit\":\"MB\"}}}]}"
+
+    let amd_gpus = parse_amd_smi_json(amd_static, amd_metric, "wishgranter")
+    assert amd_gpus.len() == 3u64
+    assert amd_gpus[0u64].gpu_index == 0
+    assert amd_gpus[0u64].vendor == "amd"
+    assert amd_gpus[0u64].hostname == "wishgranter"
+    assert amd_gpus[0u64].model_name == "AMD Radeon AI PRO R9700"
+    assert amd_gpus[0u64].gpu_uuid == "0xFB69D37DD9E33494"
+    assert amd_gpus[0u64].vram_total_mb == 32624
+    assert amd_gpus[0u64].vram_free_mb == 1166
+    assert amd_gpus[0u64].utilization_pct == 4
+    assert amd_gpus[0u64].temp_c == 33
+    assert amd_gpus[0u64].driver_version == "7.3.11-1-omarchy"
+
+    assert amd_gpus[1u64].gpu_index == 1
+    assert amd_gpus[1u64].vram_free_mb == 28894
+    assert amd_gpus[1u64].driver_version == "6.12.0"
+
+    assert amd_gpus[2u64].gpu_index == 2
+    assert amd_gpus[2u64].gpu_uuid == "0000:11:00.0"
+    assert amd_gpus[2u64].utilization_pct == 0
+    assert amd_gpus[2u64].temp_c == 39
+    assert amd_gpus[2u64].vram_free_mb == 2032
+
+    // Real rocm-smi JSON output with deprecation WARNING line before JSON
+    let rocm_sample = "WARNING: ROCm-SMI is fully deprecated as of ROCm 10.1. Please switch to AMD-SMI.\n{\"card0\":{\"Temperature (Sensor edge) (C)\":\"33.0\",\"GPU use (%)\":\"3\",\"VRAM Total Memory (B)\":\"34208743424\",\"VRAM Total Used Memory (B)\":\"32986206208\",\"Card Series\":\"AMD Radeon AI PRO R9700\",\"GUID\":\"44339\"},\"card1\":{\"Temperature (Sensor edge) (C)\":\"43.6\",\"GPU use (%)\":\"12\",\"VRAM Total Memory (B)\":\"34208743424\",\"VRAM Total Used Memory (B)\":\"3899215872\",\"Card Series\":\"AMD Radeon AI PRO R9700\",\"GUID\":\"28209\"},\"system\":{\"Driver version\":\"7.3.11-1-omarchy\"}}"
+    let rocm_gpus = parse_rocm_smi_json(rocm_sample, "wishgranter")
+    assert rocm_gpus.len() == 2u64
+    assert rocm_gpus[0u64].gpu_index == 0
+    assert rocm_gpus[0u64].vendor == "amd"
+    assert rocm_gpus[0u64].hostname == "wishgranter"
+    assert rocm_gpus[0u64].model_name == "AMD Radeon AI PRO R9700"
+    assert rocm_gpus[0u64].vram_total_mb == 32624
+    assert rocm_gpus[0u64].vram_free_mb == 1165
+    assert rocm_gpus[0u64].utilization_pct == 3
+    assert rocm_gpus[0u64].temp_c == 33
+    assert rocm_gpus[0u64].gpu_uuid == "44339"
+    assert rocm_gpus[0u64].driver_version == "7.3.11-1-omarchy"
+
+    assert rocm_gpus[1u64].gpu_index == 1
+    assert rocm_gpus[1u64].temp_c == 44
+    assert rocm_gpus[1u64].utilization_pct == 12
+    assert rocm_gpus[1u64].vram_free_mb == 28905
+}
+
+test "parse rich OpenAI /v1/models metadata (1M NemoChonk, 460K TensorFold, vision/reasoning/tools)" {
+    let payload = "{\"object\":\"list\",\"data\":[{\"id\":\"nemochonk-1m\",\"object\":\"model\",\"max_model_len\":1048576,\"reasoning\":{\"effort\":\"high\"},\"input_types\":[\"text\",\"image\"]},{\"id\":\"tensorfold-460k\",\"object\":\"model\",\"context_length\":460800,\"capabilities\":{\"limits\":{\"context_window\":460800},\"tools\":true,\"vision\":true,\"reasoning\":true,\"streaming\":true}},{\"id\":\"cap-limit-only\",\"object\":\"model\",\"capabilities\":{\"limits\":{\"context_window\":262144},\"tools\":false,\"vision\":false,\"reasoning\":false}},{\"id\":\"bge-m3-embed\",\"object\":\"model\",\"context_length\":8192}]}"
+    let models = parse_openai_models_json(payload)
+    assert models.len() == 4u64
+
+    // 1M NemoChonk
+    assert models[0u64].upstream_model_id == "nemochonk-1m"
+    assert models[0u64].context_length == 1048576
+    assert models[0u64].supports_vision == true
+    assert models[0u64].supports_reasoning == true
+    assert models[0u64].supports_tools == true
+    assert models[0u64].supports_completions == true
+    assert models[0u64].supports_embeddings == false
+
+    // 460K TensorFold
+    assert models[1u64].upstream_model_id == "tensorfold-460k"
+    assert models[1u64].context_length == 460800
+    assert models[1u64].supports_tools == true
+    assert models[1u64].supports_vision == true
+    assert models[1u64].supports_reasoning == true
+    assert models[1u64].supports_streaming == true
+
+    // capabilities.limits.context_window + tools: false
+    assert models[2u64].upstream_model_id == "cap-limit-only"
+    assert models[2u64].context_length == 262144
+    assert models[2u64].supports_tools == false
+    assert models[2u64].supports_vision == false
+    assert models[2u64].supports_reasoning == false
+
+    // Embedding model heuristic
+    assert models[3u64].upstream_model_id == "bge-m3-embed"
+    assert models[3u64].context_length == 8192
+    assert models[3u64].supports_embeddings == true
+    assert models[3u64].supports_completions == false
+    assert models[3u64].supports_streaming == false
+}
+
+test "parse Ollama /api/tags and /api/show metadata (model_info, num_ctx, capabilities, embeddings)" {
+    let tags = "{\"models\":[{\"name\":\"qwen3:32b\"},{\"name\":\"nomic-embed-text:latest\"}]}"
+    let names = parse_ollama_tags_names(tags)
+    assert names.len() == 2u64
+    assert names[0u64] == "qwen3:32b"
+    assert names[1u64] == "nomic-embed-text:latest"
+
+    // Chat/thinking/vision/tools model with model_info.*.context_length
+    let show_qwen = "{\"model_info\":{\"general.architecture\":\"qwen3\",\"qwen3.context_length\":131072},\"capabilities\":[\"completion\",\"tools\",\"vision\",\"thinking\"]}"
+    let m1 = parse_ollama_show_json("qwen3:32b", show_qwen)
+    assert m1.context_length == 131072
+    assert m1.supports_completions == true
+    assert m1.supports_streaming == true
+    assert m1.supports_tools == true
+    assert m1.supports_vision == true
+    assert m1.supports_reasoning == true
+    assert m1.supports_embeddings == false
+
+    // Model with context length via parameters num_ctx
+    let show_params = "{\"parameters\":\"temperature 0.7\\nnum_ctx 65536\\ntop_p 0.9\",\"capabilities\":[\"completion\"]}"
+    let m2 = parse_ollama_show_json("custom-llama:8b", show_params)
+    assert m2.context_length == 65536
+    assert m2.supports_completions == true
+    assert m2.supports_tools == false
+
+    // Embedding model via capabilities ["embedding"]
+    let show_embed = "{\"model_info\":{\"nomic-bert.context_length\":2048},\"capabilities\":[\"embedding\"]}"
+    let m3 = parse_ollama_show_json("nomic-embed-text:latest", show_embed)
+    assert m3.context_length == 2048
+    assert m3.supports_embeddings == true
+    assert m3.supports_completions == false
+    assert m3.supports_streaming == false
+    assert m3.supports_tools == false
+
+    // Older Ollama without capabilities array still detects nomic-embed-text by name
+    let show_legacy_embed = "{\"model_info\":{\"nomic-bert.context_length\":8192}}"
+    let m4 = parse_ollama_show_json("nomic-embed-text", show_legacy_embed)
+    assert m4.context_length == 8192
+    assert m4.supports_embeddings == true
+    assert m4.supports_completions == false
+}
+
+test "stream_options include_usage auto-injection" {
+    // Missing stream_options -> injected
+    let b1 = "{\"model\":\"qwen\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+    let r1 = inject_stream_options_usage(b1)
+    assert r1.contains("\"stream_options\":{\"include_usage\":true}")
+    assert r1.contains("\"model\":\"qwen\"")
+    assert r1.contains("\"stream\":true")
+
+    // Existing stream_options with include_usage: false -> preserved
+    let b2 = "{\"model\":\"qwen\",\"stream\":true,\"stream_options\":{\"include_usage\":false}}"
+    let r2 = inject_stream_options_usage(b2)
+    assert r2.contains("\"include_usage\":false")
+    assert !r2.contains("\"include_usage\":true")
+
+    // Existing stream_options object missing include_usage -> merged cleanly
+    let b3 = "{\"model\":\"qwen\",\"stream_options\":{\"continuous_usage_stats\":true}}"
+    let r3 = inject_stream_options_usage(b3)
+    assert r3.contains("\"continuous_usage_stats\":true")
+    assert r3.contains("\"include_usage\":true")
+
+    // Null stream_options -> replaced
+    let b4 = "{\"model\":\"qwen\",\"stream_options\":null}"
+    let r4 = inject_stream_options_usage(b4)
+    assert r4.contains("\"stream_options\":{\"include_usage\":true}")
+
+    // Non-object body -> returned unchanged
+    assert inject_stream_options_usage("not json") == "not json"
+}
+
+test "cross-chunk SSE usage extraction across arbitrary chunk boundaries" {
+    let scanner = SseUsageScanner.new()
+
+    // Chunk 1: normal token with usage: null, plus start of final usage line split mid-key
+    let c1 = "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}],\"usage\":null}\r\n\r\ndata: {\"id\":\"1\",\"choices\":[],\"usa"
+    // Chunk 2: middle of usage object split mid-number
+    let c2 = "ge\":{\"prompt_tokens\":51"
+    // Chunk 3: rest of usage object + [DONE]
+    let c3 = "2,\"completion_tokens\":128}}\n\ndata: [DONE]\n\n"
+
+    scanner.feed(c1)
+    assert scanner.prompt_tokens == 0
+    assert scanner.completion_tokens == 0
+
+    scanner.feed(c2)
+    assert scanner.prompt_tokens == 0
+    assert scanner.completion_tokens == 0
+
+    scanner.feed(c3)
+    scanner.finish()
+    assert scanner.prompt_tokens == 512
+    assert scanner.completion_tokens == 128
+
+    // Final line without trailing newline is still captured by finish()
+    let s2 = SseUsageScanner.new()
+    s2.feed("data: {\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":7}}")
+    s2.finish()
+    assert s2.prompt_tokens == 19
+    assert s2.completion_tokens == 7
+}
+
+test "execute_tunnel_job streams SSE incrementally, injects stream_options, propagates status, and enforces fail-closed auth" {
+    let cfg = AgentConfig {
+        hub_url: "http://hub.local:9000",
+        token: "agt-col-hubtoken",
+        backend_url: "http://backend1.local:8080",
+        backend_type: "openai",
+        backend_key: "sk-be-secret",
+        backends: [
+            BackendTarget { url: "http://backend1.local:8080", backend_type: "openai", api_key: "sk-be-secret" },
+            BackendTarget { url: "http://backend2.local:11434", backend_type: "ollama", api_key: "sk-be-secret" },
+        ],
+        hostname: "cerebrus",
+        poll_ms: 150u64,
+        heartbeat_every_s: 15,
+    }
+
+    let routes: Map<str, BackendTarget> = Map.new()
+    routes.insert("qwen3-coder", BackendTarget { url: "http://backend1.local:8080", backend_type: "openai", api_key: "sk-be-secret" })
+    routes.insert("llama3.3:70b", BackendTarget { url: "http://backend2.local:11434", backend_type: "ollama", api_key: "sk-be-secret" })
+
+    // 1. Incremental SSE streaming test with small chunk size (48 bytes)
+    let sse_body = "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\ndata: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":42,\"completion_tokens\":17}}\n\ndata: [DONE]\n\n"
+    let sse_hdrs = http.ClientHeaders.new()
+    sse_hdrs.set("Content-Type", "text/event-stream; charset=utf-8")?
+
+    let stub_cfg = http.ClientStubConfig.empty()
+        .with_chunk_size(48u64)
+        .with_route(http.StubRoute.ok(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/v1/chat/completions" },
+            200u16,
+            move sse_hdrs,
+            std.bytes.of_str(sse_body),
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/tunnel/v1/jobs/job-sse/chunk" },
+            200u16,
+            "{\"ok\":true}",
+        ))
+
+    provide { std.sys.Host, http.Client.Stub(move stub_cfg) } {
+        execute_tunnel_job(cfg, routes, collective.core.TunnelJob {
+            job_id: "job-sse",
+            method: "POST",
+            path: "/v1/chat/completions",
+            upstream_model: "qwen3-coder",
+            body: "{\"model\":\"qwen3-coder\",\"stream\":true,\"messages\":[]}",
+            stream: true,
+        })
+
+        let reqs = http.ClientStubCtrl.requests()
+        // First request is to backend1, followed by >= 3 incremental chunk pushes to hub
+        assert reqs.len() >= 4u64
+        assert reqs[0u64].url == "http://backend1.local:8080/v1/chat/completions"
+        assert (reqs[0u64].headers.get("Authorization") ?? "") == "Bearer sk-be-secret"
+        let out_body: str = match reqs[0u64].body {
+            .Json { data } => data,
+            _ => "",
+        }
+        assert out_body.contains("\"stream_options\":{\"include_usage\":true}")
+
+        // Inspect pushed TunnelChunkRequests
+        let first_chunk_json: str = match reqs[1u64].body {
+            .Json { data } => data,
+            _ => "",
+        }
+        let first_chunk = std.json.decode<collective.core.TunnelChunkRequest>(first_chunk_json)?
+        assert first_chunk.is_head == true
+        assert first_chunk.done == false
+        assert first_chunk.status == 200
+        assert first_chunk.content_type == "text/event-stream; charset=utf-8"
+        assert (reqs[1u64].headers.get("Authorization") ?? "") == "Bearer agt-col-hubtoken"
+
+        let last_idx = reqs.len() - 1u64
+        let last_chunk_json: str = match reqs[last_idx].body {
+            .Json { data } => data,
+            _ => "",
+        }
+        let last_chunk = std.json.decode<collective.core.TunnelChunkRequest>(last_chunk_json)?
+        assert last_chunk.done == true
+        assert last_chunk.is_head == false
+        assert last_chunk.prompt_tokens == 42
+        assert last_chunk.completion_tokens == 17
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // 2. Non-streaming 404 status propagation + GET method + multi-backend routing to backend2
+    let err_hdrs = http.ClientHeaders.new()
+    err_hdrs.set("Content-Type", "text/plain")?
+    let stub_cfg2 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/v1/models/missing" },
+            404u16,
+            move err_hdrs,
+            std.bytes.of_str("model not found"),
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/tunnel/v1/jobs/job-404/chunk" },
+            200u16,
+            "{\"ok\":true}",
+        ))
+
+    provide { std.sys.Host, http.Client.Stub(move stub_cfg2) } {
+        execute_tunnel_job(cfg, routes, collective.core.TunnelJob {
+            job_id: "job-404",
+            method: "GET",
+            path: "/v1/models/missing",
+            upstream_model: "llama3.3:70b",
+            body: "",
+            stream: false,
+        })
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].method == http.Method.Get
+        assert reqs[0u64].url == "http://backend2.local:11434/v1/models/missing"
+        let chunk_json: str = match reqs[1u64].body {
+            .Json { data } => data,
+            _ => "",
+        }
+        let chunk = std.json.decode<collective.core.TunnelChunkRequest>(chunk_json)?
+        assert chunk.status == 404
+        assert chunk.content_type == "text/plain"
+        assert chunk.data == "model not found"
+        assert chunk.done == true
+        assert chunk.is_head == true
+    }
+
+    // 3. Fail-closed bearer auth: malformed backend key must NOT send unauthenticated request
+    let bad_cfg = AgentConfig {
+        hub_url: "http://hub.local:9000",
+        token: "agt-col-hubtoken",
+        backend_url: "http://backend1.local:8080",
+        backend_type: "openai",
+        backend_key: "bad token with spaces",
+        backends: [
+            BackendTarget { url: "http://backend1.local:8080", backend_type: "openai", api_key: "bad token with spaces" },
+        ],
+        hostname: "cerebrus",
+        poll_ms: 150u64,
+        heartbeat_every_s: 15,
+    }
+    let stub_cfg3 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/tunnel/v1/jobs/job-badkey/chunk" },
+            200u16,
+            "{\"ok\":true}",
+        ))
+    let empty_routes: Map<str, BackendTarget> = Map.new()
+
+    provide { std.sys.Host, http.Client.Stub(move stub_cfg3) } {
+        execute_tunnel_job(bad_cfg, empty_routes, collective.core.TunnelJob {
+            job_id: "job-badkey",
+            method: "POST",
+            path: "/v1/chat/completions",
+            upstream_model: "qwen3-coder",
+            body: "{\"model\":\"qwen3-coder\"}",
+            stream: false,
+        })
+        let reqs = http.ClientStubCtrl.requests()
+        // Only 1 request (the error chunk to hub); ZERO requests sent to backend!
+        assert reqs.len() == 1u64
+        assert reqs[0u64].url == "http://hub.local:9000/tunnel/v1/jobs/job-badkey/chunk"
+        let chunk_json: str = match reqs[0u64].body {
+            .Json { data } => data,
+            _ => "",
+        }
+        let chunk = std.json.decode<collective.core.TunnelChunkRequest>(chunk_json)?
+        assert chunk.status == 500
+        assert chunk.done == true
+        assert !chunk.error.is_empty()
+    }
+}
+
+test "probe_all_backends discovers OpenAI + Ollama /api/show models with auth and populates model route map" {
+    let cfg = AgentConfig {
+        hub_url: "http://hub.local:9000",
+        token: "agt-col-hubtoken",
+        backend_url: "http://vllm.local:8080",
+        backend_type: "openai",
+        backend_key: "sk-probe-key",
+        backends: [
+            BackendTarget { url: "http://vllm.local:8080", backend_type: "openai", api_key: "sk-probe-key" },
+            BackendTarget { url: "http://ollama.local:11434", backend_type: "ollama", api_key: "sk-probe-key" },
+        ],
+        hostname: "cerebrus",
+        poll_ms: 150u64,
+        heartbeat_every_s: 15,
+    }
+
+    let stub_cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/v1/models" },
+            200u16,
+            "{\"object\":\"list\",\"data\":[{\"id\":\"nemochonk-1m\",\"max_model_len\":1048576}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/api/tags" },
+            200u16,
+            "{\"models\":[{\"name\":\"nomic-embed-text\"}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/api/show" },
+            200u16,
+            "{\"model_info\":{\"nomic-bert.context_length\":2048},\"capabilities\":[\"embedding\"]}",
+        ))
+
+    provide { std.sys.Host, http.Client.Stub(move stub_cfg) } {
+        let (models, routes) = probe_all_backends(cfg)
+        assert models.len() == 2u64
+        assert models[0u64].upstream_model_id == "nemochonk-1m"
+        assert models[0u64].context_length == 1048576
+        assert models[1u64].upstream_model_id == "nomic-embed-text"
+        assert models[1u64].context_length == 2048
+        assert models[1u64].supports_embeddings == true
+        assert models[1u64].supports_completions == false
+
+        let r1 = resolve_backend_for_model(cfg, routes, "nemochonk-1m")
+        let r2 = resolve_backend_for_model(cfg, routes, "nomic-embed-text")
+        assert r1.url == "http://vllm.local:8080"
+        assert r2.url == "http://ollama.local:11434"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert (reqs[0u64].headers.get("Authorization") ?? "") == "Bearer sk-probe-key"
+        assert (reqs[1u64].headers.get("Authorization") ?? "") == "Bearer sk-probe-key"
+        assert (reqs[2u64].headers.get("Authorization") ?? "") == "Bearer sk-probe-key"
+    }
 }

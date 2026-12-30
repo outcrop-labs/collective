@@ -63,6 +63,9 @@ pub struct NodeGpu {
     pub driver_version: str
     pub available_for_training: bool
     pub updated_at: i64
+    pub gpu_uuid: str = ""
+    pub vendor: str = "nvidia"
+    pub hostname: str = ""
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -73,10 +76,14 @@ pub struct NodeModel {
     pub public_model_id: str
     pub max_concurrency: i64
     pub context_length: i64
-    pub supports_streaming: bool
-    pub supports_tools: bool
-    pub enabled: bool
+    pub supports_streaming: bool = true
+    pub supports_tools: bool = true
+    pub enabled: bool = true
     pub active_slots: i64 = 0
+    pub supports_completions: bool = true
+    pub supports_embeddings: bool = false
+    pub supports_vision: bool = false
+    pub supports_reasoning: bool = false
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -118,6 +125,12 @@ pub struct CatalogModel {
     pub avg_latency_ms: i64
     pub max_context_length: i64
     pub providers: Vec<str>
+    pub supports_streaming: bool = true
+    pub supports_tools: bool = true
+    pub supports_completions: bool = true
+    pub supports_embeddings: bool = false
+    pub supports_vision: bool = false
+    pub supports_reasoning: bool = false
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -385,6 +398,7 @@ pub struct UpdateNodeRequest {
     pub weight: i64 = -1
     pub visibility: str = ""
     pub enabled: Option<bool> = .None
+    pub clear_upstream_api_key: bool = false
 }
 
 @derive(std.Json)
@@ -396,6 +410,10 @@ pub struct UpsertModelRequest {
     pub supports_streaming: bool = true
     pub supports_tools: bool = true
     pub enabled: bool = true
+    pub supports_completions: bool = true
+    pub supports_embeddings: bool = false
+    pub supports_vision: bool = false
+    pub supports_reasoning: bool = false
 }
 
 @derive(std.Json)
@@ -493,14 +511,20 @@ pub struct UpdateFederationPeerRequest {
 
 // --- Agent Tunnel DTOs ---
 
-@derive(std.Json)
+@derive(std.Json, std.Eq, std.Show)
 pub struct AgentModelReport {
     pub upstream_model_id: str
     pub public_model_id: str = ""
     pub context_length: i64 = 32768
+    pub supports_streaming: bool = true
+    pub supports_tools: bool = true
+    pub supports_completions: bool = true
+    pub supports_embeddings: bool = false
+    pub supports_vision: bool = false
+    pub supports_reasoning: bool = false
 }
 
-@derive(std.Json)
+@derive(std.Json, std.Eq, std.Show)
 pub struct AgentGpuReport {
     pub gpu_index: i64
     pub model_name: str
@@ -510,6 +534,9 @@ pub struct AgentGpuReport {
     pub temp_c: i64 = 0
     pub driver_version: str = ""
     pub available_for_training: bool = true
+    pub gpu_uuid: str = ""
+    pub vendor: str = "nvidia"
+    pub hostname: str = ""
 }
 
 @derive(std.Json)
@@ -546,16 +573,25 @@ pub struct TunnelChunkRequest {
     pub error: str = ""
     pub prompt_tokens: i64 = 0
     pub completion_tokens: i64 = 0
+    pub is_head: bool = false
 }
 
 // --- OpenAI-Compatible DTOs ---
 
-@derive(std.Json)
+@derive(std.Json, std.Eq, std.Show)
 pub struct OpenAiModel {
     pub id: str
     pub object: str = "model"
     pub created: i64 = 1700000000
     pub owned_by: str = "collective"
+    pub context_length: i64 = 0
+    pub max_model_len: i64 = 0
+    pub supports_streaming: bool = true
+    pub supports_tools: bool = true
+    pub supports_completions: bool = true
+    pub supports_embeddings: bool = false
+    pub supports_vision: bool = false
+    pub supports_reasoning: bool = false
 }
 
 @derive(std.Json)

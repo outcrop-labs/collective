@@ -537,3 +537,767 @@ test "CreateApiKeyRequest serde defaults preserve backward compatibility" {
     assert locked.blocked_models.len() == 1
     assert locked.blocked_models[0] == "gpt-*"
 }
+
+test "ct_str_eq constant-time string equality" {
+    assert ct_str_eq("", "")
+    assert ct_str_eq("COL-BOOT-1234-ABCD", "COL-BOOT-1234-ABCD")
+    assert !ct_str_eq("COL-BOOT-1234-ABCD", "COL-BOOT-1234-ABCE")
+    assert !ct_str_eq("COL-BOOT-1234-ABCD", "XOL-BOOT-1234-ABCD")
+    assert !ct_str_eq("short", "shorter")
+    assert !ct_str_eq("", "a")
+}
+
+test "RBAC escalation guards: caller_can_grant_scopes and caller_can_manage_target" {
+    let founder = User {
+        id: "u_founder", username: "founder", display_name: "Founder",
+        role: "admin", invited_by: "", disabled: false, created_at: 1,
+    }
+    let other_admin = User {
+        id: "u_admin2", username: "admin2", display_name: "Admin 2",
+        role: "admin", invited_by: "founder", disabled: false, created_at: 2,
+    }
+    let delegated_mgr = User {
+        id: "u_mgr", username: "mgr", display_name: "Delegated Manager",
+        role: "member", invited_by: "founder", disabled: false, created_at: 3,
+        custom_permissions: true,
+        permissions: ["users:manage", "invites:manage", "inference:use", "models:read"],
+    }
+    let regular_member = User {
+        id: "u_mem", username: "mem", display_name: "Member",
+        role: "member", invited_by: "founder", disabled: false, created_at: 4,
+    }
+    let disabled_inst_holder = User {
+        id: "u_inst_dis", username: "inst_dis", display_name: "Disabled Instance Holder",
+        role: "member", invited_by: "founder", disabled: true, created_at: 5,
+        custom_permissions: true,
+        permissions: ["instance:manage"],
+    }
+    let disabled_admin = User {
+        id: "u_dis_adm", username: "dis_adm", display_name: "Disabled Admin",
+        role: "admin", invited_by: "", disabled: true, created_at: 6,
+    }
+
+    // Founder (has instance:manage) can grant any valid scope and manage anyone
+    let all_scopes = all_user_permissions()
+    assert caller_can_grant_scopes(founder, all_scopes.view_of())
+    assert !caller_can_grant_scopes(founder, ["not:a_valid_scope"])
+    assert caller_can_manage_target(founder, other_admin)
+    assert caller_can_manage_target(founder, delegated_mgr)
+    assert caller_can_manage_target(founder, regular_member)
+    assert caller_can_manage_target(founder, disabled_inst_holder)
+
+    // Delegated manager can only grant scopes they possess and cannot manage admins or instance:manage holders
+    assert caller_can_grant_scopes(delegated_mgr, [])
+    assert caller_can_grant_scopes(delegated_mgr, ["inference:use", "models:read"])
+    assert !caller_can_grant_scopes(delegated_mgr, ["instance:manage"])
+    assert !caller_can_grant_scopes(delegated_mgr, ["federation:manage"])
+    assert caller_can_manage_target(delegated_mgr, regular_member)
+    assert !caller_can_manage_target(delegated_mgr, founder)
+    assert !caller_can_manage_target(delegated_mgr, other_admin)
+    assert !caller_can_manage_target(delegated_mgr, disabled_inst_holder)
+
+    // Regular member without users:manage cannot manage anyone
+    assert !caller_can_manage_target(regular_member, regular_member)
+
+    // Disabled admin cannot grant or manage anything
+    assert !caller_can_grant_scopes(disabled_admin, [])
+    assert !caller_can_grant_scopes(disabled_admin, ["inference:use"])
+    assert !caller_can_manage_target(disabled_admin, regular_member)
+}
+
+test "parse_collective_toml parses sections, comments, multiline lists, and validates bounds" {
+    let toml = """
+        # Top-level comment
+        [instance]
+        name = "Spark #1 Collective" # inline comment after quoted hash
+        slug = 'spark-west'
+        public_url = "https://collective.example.org"
+
+        [server]
+        host = "127.0.0.1"
+        port = 9090
+        db_path = "/var/lib/collective/state.db"
+        assets_dir = "/usr/share/collective/assets"
+        allow_private_nodes = false
+        trusted_proxies = [
+            "10.0.0.1", # internal lb
+            "192.168.10.5",
+        ]
+
+        [security]
+        admin_user = "comrade_root"
+        admin_pass = "pass#with#hashes"
+        setup_token = "COL-SETUP-9999"
+        session_ttl_hours = 72
+
+        [routing]
+        default_strategy = "random"
+        max_fallbacks = 5
+        upstream_timeout_ms = 90_000
+        stale_node_seconds = 45
+    """
+    let cfg = parse_collective_toml(toml)
+    assert cfg.instance_name == "Spark #1 Collective"
+    assert cfg.instance_slug == "spark-west"
+    assert cfg.public_url == "https://collective.example.org"
+    assert cfg.host == "127.0.0.1"
+    assert cfg.port == 9090u16
+    assert cfg.db_path == "/var/lib/collective/state.db"
+    assert cfg.assets_dir == "/usr/share/collective/assets"
+    assert !cfg.allow_private_nodes
+    assert cfg.trusted_proxies.len() == 2
+    assert cfg.trusted_proxies[0] == "10.0.0.1"
+    assert cfg.trusted_proxies[1] == "192.168.10.5"
+    assert cfg.admin_user == "comrade_root"
+    assert cfg.admin_pass == "pass#with#hashes"
+    assert cfg.setup_token == "COL-SETUP-9999"
+    assert cfg.session_ttl_hours == 72
+    assert cfg.default_strategy == "random"
+    assert cfg.max_fallbacks == 5u64
+    assert cfg.upstream_timeout_ms == 90_000
+    assert cfg.stale_node_seconds == 45
+
+    // Out-of-range port and unknown strategy keep safe defaults
+    let bad = parse_collective_toml("""
+        [server]
+        port = 70000
+        [routing]
+        default_strategy = "bogus_mode"
+    """)
+    assert bad.port == 8080u16
+    assert bad.default_strategy == "balanced"
+}
+
+test "WAL pragma, schema indexes, session pruning, stale tunnel reaper, and DB snapshot export" {
+    provide { std.sys.Host } {
+        let tmp_path = "/tmp/collective-test-wal-indexes.db"
+        let wal_path = "/tmp/collective-test-wal-indexes.db-wal"
+        let shm_path = "/tmp/collective-test-wal-indexes.db-shm"
+        let _ = try std.sys.Fs.remove(tmp_path)
+        let _ = try std.sys.Fs.remove(wal_path)
+        let _ = try std.sys.Fs.remove(shm_path)
+        defer {
+            let _ = try std.sys.Fs.remove(tmp_path)
+            let _ = try std.sys.Fs.remove(wal_path)
+            let _ = try std.sys.Fs.remove(shm_path)
+        }
+
+        let db = open_db(tmp_path)?
+        defer bsqlite.Database.close(move db)
+
+        let jm_rows = db.query("PRAGMA journal_mode")?
+        assert jm_rows.len() > 0
+        let jm_raw = match jm_rows.cell(0, 0) {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let jm = std.text.ascii_lower_str(jm_raw)
+        assert jm == "wal"
+
+        let idx_rows = db.query("SELECT name FROM sqlite_master WHERE type = 'index'")?
+        let idx_names: Set<str> = Set.new()
+        for i in 0u64..idx_rows.len() {
+            if idx_rows.cell(i, 0) is .Some(v) {
+                if v.as_str() is .Some(s) {
+                    let _ = idx_names.insert(s)
+                }
+            }
+        }
+        let expected_indexes: [str; 12] = [
+            "idx_sessions_user_id",
+            "idx_sessions_expires_at",
+            "idx_api_keys_user_id",
+            "idx_nodes_owner_user_id",
+            "idx_nodes_agent_token_hash",
+            "idx_node_models_node_id",
+            "idx_node_models_public_model_id",
+            "idx_node_gpus_node_id",
+            "idx_usage_logs_created_at",
+            "idx_usage_logs_user_id",
+            "idx_audit_logs_created_at",
+            "idx_training_jobs_status",
+        ]
+        for k in 0u64..expected_indexes.len() {
+            assert idx_names.contains(expected_indexes[k])
+        }
+
+        let _ = ensure_instance_config(mut db, "Snapshot Collective", "snap-col", "http://localhost:8080")?
+        let u = create_user(mut db, "u_snap", "snap_admin", "Snap Admin", "admin", "pw", "", 1000)?
+
+        // Expired session pruning
+        create_session(mut db, "s_exp_1", u.id, 900, 800)?
+        create_session(mut db, "s_exp_2", u.id, 1000, 800)?
+        create_session(mut db, "s_live", u.id, 2000, 1000)?
+        let pruned = prune_expired_sessions(mut db, 1000)?
+        assert pruned == 2
+        assert get_session_user(mut db, "s_exp_1", 950)? is .None
+        assert get_session_user(mut db, "s_live", 1000)? is .Some(_)
+
+        // Stale tunnel reaper
+        let t_stale = create_node(mut db, "n_tstale", u.id, CreateNodeRequest {
+            name: "stale-tunnel", connection_mode: "tunnel",
+        }, "hash_t1", 1000)?
+        touch_node_heartbeat(mut db, t_stale.id, "online", "ollama", 1000)?
+
+        let t_fresh = create_node(mut db, "n_tfresh", u.id, CreateNodeRequest {
+            name: "fresh-tunnel", connection_mode: "tunnel",
+        }, "hash_t2", 1000)?
+        touch_node_heartbeat(mut db, t_fresh.id, "online", "ollama", 1080)?
+
+        let d_node = create_node(mut db, "n_direct", u.id, CreateNodeRequest {
+            name: "direct-box", connection_mode: "direct", endpoint_url: "http://127.0.0.1:8000",
+        }, "", 1000)?
+        assert d_node.status == "online"
+
+        let reaped = reap_stale_tunnel_nodes(mut db, 1100, 60)?
+        assert reaped == 1
+        assert (get_node(mut db, t_stale.id)? ?? fail StoreError.NotFound { entity: "node" }).status == "offline"
+        assert (get_node(mut db, t_fresh.id)? ?? fail StoreError.NotFound { entity: "node" }).status == "online"
+        assert (get_node(mut db, d_node.id)? ?? fail StoreError.NotFound { entity: "node" }).status == "online"
+
+        // Export binary DB snapshot and verify SQLite header + readable copy
+        let snap = export_db_snapshot(mut db)?
+        assert snap.len() > 100u64
+        assert snap[0] == 'S' && snap[1] == 'Q' && snap[2] == 'L' && snap[3] == 'i' && snap[4] == 't' && snap[5] == 'e'
+        let snap_db = bsqlite.Database.open_memory(snap.view_of(), .Reader)?
+        defer bsqlite.Database.close(move snap_db)
+        assert count_users(mut snap_db)? == 1
+    }
+}
+
+test "case-insensitive usernames and atomic register_user_with_invite rollback" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        let admin = create_user(mut db, "u_founder", "Founder", "Founder", "admin", "pw_hash", "", 1000)?
+        assert admin.username == "Founder"
+
+        // Case-insensitive duplicate check on create_user and lookups
+        assert (try create_user(mut db, "u_dup1", "founder", "Dup", "member", "pw_hash", "", 1001)) is .Err(_)
+        assert (try create_user(mut db, "u_dup2", "FOUNDER", "Dup", "member", "pw_hash", "", 1001)) is .Err(_)
+        assert get_user_auth(mut db, "fOuNdEr", 1001)? is .Some(_)
+        assert get_user_by_username_at(mut db, "FOUNDER", 1001)? is .Some(_)
+
+        // Invite validation rejects invalid max_uses or negative expiry
+        assert (try create_invite(mut db, "COL-BAD-0001", "member", admin.username, 0, 0, 1000)) is .Err(_)
+        assert (try create_invite(mut db, "COL-BAD-0002", "member", admin.username, -2, 0, 1000)) is .Err(_)
+        assert (try create_invite(mut db, "COL-BAD-0003", "member", admin.username, 1, -10, 1000)) is .Err(_)
+        assert (try create_invite_from_request(mut db, "COL-BAD-0004", admin.username, CreateInviteRequest {
+            role: "member", max_uses: 1, expires_in_hours: -1,
+        }, 1000)) is .Err(_)
+
+        // Single-use invite MUST NOT be burned when username collides case-insensitively
+        let inv = create_invite_with_permissions(
+            mut db, "COL-ONCE-0001", "member", admin.username, 1, 0,
+            ["inference:use", "models:read", "keys:manage"], 1000,
+        )?
+        assert inv.max_uses == 1
+        assert inv.uses == 0
+
+        let conflict_reg = try register_user_with_invite(
+            mut db, "u_collide", "COL-ONCE-0001", "fOuNdEr", "Collider", "pw_hash", 1005, "sess_collide", 2000,
+        )
+        assert conflict_reg is .Err(_)
+
+        let invs_after_fail = list_invites(mut db)?
+        assert invs_after_fail.len() == 1
+        assert invs_after_fail[0].uses == 0
+        assert get_session_user(mut db, "sess_collide", 1005)? is .None
+
+        // Same single-use invite now succeeds for a fresh username
+        let alice = register_user_with_invite(
+            mut db, "u_alice", "COL-ONCE-0001", "Alice", "Alice Spark", "pw_hash", 1010, "sess_alice", 2000,
+        )?
+        assert alice.username == "Alice"
+        assert alice.custom_permissions
+        assert alice.effective_permissions.len() == 3
+        assert alice.active_sessions == 1
+        assert list_invites(mut db)?[0].uses == 1
+        assert get_session_user(mut db, "sess_alice", 1010)? is .Some(_)
+
+        // Exhausted invite rejects next attempt
+        assert (try register_user_with_invite(mut db, "u_bob", "COL-ONCE-0001", "bob", "Bob", "pw_hash", 1015)) is .Err(_)
+
+        // Case-insensitive conflict on update_user_profile & admin_update_user, while allowing own case change
+        assert (try update_user_profile(mut db, alice.id, UpdateProfileRequest { username: "founder" }, 1020)) is .Err(_)
+        let alice_lower = update_user_profile(mut db, alice.id, UpdateProfileRequest { username: "alice", display_name: "Alice" }, 1020)?
+        assert alice_lower.username == "alice"
+        assert (try admin_update_user(mut db, alice.id, AdminUpdateUserRequest { username: .Some("FOUNDER") }, 1025)) is .Err(_)
+    }
+}
+
+test "admin_delete_user cascade cleanup, rotate_api_key revoked guard, priority clamping, and update_node secret clearing" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        let admin = create_user(mut db, "u_adm", "admin", "Admin", "admin", "pw", "", 1000)?
+        let member = create_user(mut db, "u_mem", "member1", "Member 1", "member", "pw", "admin", 1005)?
+
+        // Negative API key limits rejected on create & update
+        assert (try create_api_key(mut db, "k_bad1", member.id, CreateApiKeyRequest { name: "bad", rpm_limit: -1 }, "sk-col-bad", "h_bad1", 1010)) is .Err(_)
+        assert (try create_api_key(mut db, "k_bad2", member.id, CreateApiKeyRequest { name: "bad", tpm_limit: -1 }, "sk-col-bad", "h_bad2", 1010)) is .Err(_)
+        assert (try create_api_key(mut db, "k_bad3", member.id, CreateApiKeyRequest { name: "bad", max_concurrency: -1 }, "sk-col-bad", "h_bad3", 1010)) is .Err(_)
+
+        let key = create_api_key(mut db, "k_mem", member.id, CreateApiKeyRequest { name: "mem-key" }, "sk-col-111111", "hash_k1", 1010)?
+        assert (try update_api_key(mut db, key.id, UpdateApiKeyRequest { rpm_limit: .Some(-5) }, 1012)) is .Err(_)
+        assert (try update_api_key(mut db, key.id, UpdateApiKeyRequest { tpm_limit: .Some(-5) }, 1012)) is .Err(_)
+        assert (try update_api_key(mut db, key.id, UpdateApiKeyRequest { max_concurrency: .Some(-5) }, 1012)) is .Err(_)
+
+        // Active key rotates; revoked key refuses rotation and stays revoked
+        let rotated = rotate_api_key(mut db, key.id, "sk-col-222222", "hash_k2", 1015)?
+        assert !rotated.revoked
+        assert get_api_key_by_hash_at(mut db, "hash_k2", 1015)? is .Some(_)
+
+        let revoked_k = update_api_key(mut db, key.id, UpdateApiKeyRequest { revoked: .Some(true) }, 1016)?
+        assert revoked_k.revoked
+        assert (try rotate_api_key(mut db, key.id, "sk-col-333333", "hash_k3", 1017)) is .Err(_)
+        let still_revoked = get_api_key_by_id_at(mut db, key.id, 1017)? ?? fail StoreError.NotFound { entity: "api_key" }
+        assert still_revoked.revoked
+        assert get_api_key_by_hash_at(mut db, "hash_k3", 1017)? is .None
+
+        // Priority clamping to 1..=1000 and update_node clearing upstream_api_key on URL change or explicit clear
+        let sec_node = create_node(mut db, "n_sec", admin.id, CreateNodeRequest {
+            name: "vllm-internal",
+            connection_mode: "direct",
+            endpoint_url: "https://vllm-a.internal:8000",
+            upstream_api_key: "sk-upstream-secret",
+            priority: 5000,
+        }, "", 1020)?
+        assert sec_node.priority == 1000
+        assert sec_node.has_upstream_key
+        assert list_nodes_with_secrets(mut db)?[0].upstream_api_key == "sk-upstream-secret"
+
+        // Updating name & clamping low priority to 1 preserves upstream_api_key when URL is unchanged
+        let renamed_node = update_node(mut db, sec_node.id, UpdateNodeRequest {
+            name: "vllm-internal-renamed",
+            priority: 0,
+        })?
+        assert renamed_node.priority == 1
+        assert renamed_node.has_upstream_key
+
+        // Changing endpoint_url without providing a new upstream_api_key clears the secret!
+        let re_pointed = update_node(mut db, sec_node.id, UpdateNodeRequest {
+            endpoint_url: "https://untrusted.example:8000",
+        })?
+        assert !re_pointed.has_upstream_key
+        assert list_nodes_with_secrets(mut db)?[0].upstream_api_key == ""
+
+        // Setting a new secret with URL update stores it, and clear_upstream_api_key clears it
+        let with_new_sec = update_node(mut db, sec_node.id, UpdateNodeRequest {
+            endpoint_url: "https://vllm-b.internal:8000",
+            upstream_api_key: "sk-upstream-v2",
+        })?
+        assert with_new_sec.has_upstream_key
+        let cleared_sec = update_node(mut db, sec_node.id, UpdateNodeRequest {
+            clear_upstream_api_key: true,
+        })?
+        assert !cleared_sec.has_upstream_key
+        delete_node(mut db, sec_node.id)?
+
+        // Populate member-owned tunnel node, models, GPUs, pool, job, and session, then cascade-delete member
+        create_session(mut db, "sess_mem", member.id, 5000, 1020)?
+        let m_node = create_node(mut db, "n_mem_tun", member.id, CreateNodeRequest {
+            name: "member-rig",
+            connection_mode: "tunnel",
+            priority: -50,
+        }, "agt_hash_member", 1025)?
+        assert m_node.priority == 1
+        let _ = upsert_node_model(mut db, "nm_mem", m_node.id, UpsertModelRequest {
+            upstream_model_id: "llama3:8b",
+            public_model_id: "llama-8b",
+        })?
+        replace_node_gpus(mut db, m_node.id, [
+            AgentGpuReport { gpu_index: 0, model_name: "RTX 4090", vram_total_mb: 24576, vram_free_mb: 20000, gpu_uuid: "GPU-mem-1" },
+        ], 1026)?
+        let m_pool = create_compute_pool(mut db, "pool_mem", member.id, CreatePoolRequest {
+            name: "Member Private Pool", visibility: "private",
+        }, 1027)?
+        let _ = create_training_job(mut db, "job_mem", member.id, CreateTrainingJobRequest {
+            pool_id: m_pool.id, name: "member-lora", base_model: "llama-8b",
+        }, 1028)?
+
+        let deleted = admin_delete_user(mut db, admin.id, member.id, 1030)?
+        assert deleted.id == member.id
+        assert get_user_by_id_at(mut db, member.id, 1030)? is .None
+        assert get_node(mut db, m_node.id)? is .None
+        assert get_node_by_agent_token_hash(mut db, "agt_hash_member")? is .None
+        assert list_node_models(mut db, m_node.id)?.len() == 0
+        assert list_all_gpus(mut db)?.len() == 0
+        assert list_compute_pools(mut db)?.len() == 0
+        assert list_training_jobs(mut db)?.len() == 0
+        assert list_api_keys_at(mut db, .Some(member.id), 1030)?.len() == 0
+        assert get_session_user(mut db, "sess_mem", 1030)? is .None
+    }
+}
+
+test "sync_discovered_node_models preserves custom alias and concurrency, updates capabilities, and prunes missing" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        let admin = create_user(mut db, "u1", "admin", "Admin", "admin", "pw", "", 1000)?
+        let node = create_node(mut db, "n1", admin.id, CreateNodeRequest {
+            name: "vision-node",
+            connection_mode: "direct",
+            endpoint_url: "http://127.0.0.1:8000",
+            max_concurrency: 4,
+        }, "", 1000)?
+
+        // Custom alias + custom max_concurrency set by operator
+        let _ = upsert_node_model(mut db, "m_custom", node.id, UpsertModelRequest {
+            upstream_model_id: "Qwen/Qwen2.5-VL-72B-Instruct",
+            public_model_id: "qwen-vl-flagship",
+            max_concurrency: 8,
+            context_length: 16384,
+            supports_streaming: true,
+            supports_tools: false,
+            supports_completions: true,
+            supports_embeddings: false,
+            supports_vision: false,
+            supports_reasoning: false,
+        })?
+
+        // Discovery reports updated capabilities + new embedding model
+        sync_discovered_node_models(mut db, node.id, [
+            AgentModelReport {
+                upstream_model_id: "Qwen/Qwen2.5-VL-72B-Instruct",
+                public_model_id: "Qwen/Qwen2.5-VL-72B-Instruct",
+                context_length: 65536,
+                supports_streaming: true,
+                supports_tools: true,
+                supports_completions: true,
+                supports_embeddings: false,
+                supports_vision: true,
+                supports_reasoning: true,
+            },
+            AgentModelReport {
+                upstream_model_id: "BAAI/bge-m3",
+                context_length: 8192,
+                supports_streaming: false,
+                supports_tools: false,
+                supports_completions: false,
+                supports_embeddings: true,
+                supports_vision: false,
+                supports_reasoning: false,
+            },
+        ], 3, true)?
+
+        let models1 = list_node_models(mut db, node.id)?
+        assert models1.len() == 2
+        // Sorted by public_model_id ASC: "BAAI/bge-m3", "qwen-vl-flagship"
+        assert models1[0].public_model_id == "BAAI/bge-m3"
+        assert models1[0].max_concurrency == 3
+        assert models1[0].supports_embeddings
+        assert !models1[0].supports_completions
+        assert models1[0].enabled
+
+        assert models1[1].public_model_id == "qwen-vl-flagship"
+        assert models1[1].max_concurrency == 8
+        assert models1[1].context_length == 65536
+        assert models1[1].supports_tools
+        assert models1[1].supports_vision
+        assert models1[1].supports_reasoning
+        assert models1[1].enabled
+
+        // Catalog reflects rich capabilities
+        let cat = get_catalog_models(mut db, SlotTracker.new(), admin, 1005, 60)?
+        assert cat.len() == 2
+        assert cat[0].id == "BAAI/bge-m3"
+        assert cat[0].supports_embeddings
+        assert !cat[0].supports_completions
+        assert cat[1].id == "qwen-vl-flagship"
+        assert cat[1].supports_vision
+        assert cat[1].supports_reasoning
+
+        // Next sync omits BAAI/bge-m3 with prune_missing = true and reports context_length = 0 on Qwen
+        sync_discovered_node_models(mut db, node.id, [
+            AgentModelReport {
+                upstream_model_id: "Qwen/Qwen2.5-VL-72B-Instruct",
+                context_length: 0,
+                supports_streaming: true,
+                supports_tools: true,
+                supports_completions: true,
+                supports_embeddings: false,
+                supports_vision: true,
+                supports_reasoning: true,
+            },
+        ], 3, true)?
+
+        let models2 = list_node_models(mut db, node.id)?
+        assert !models2[0].enabled
+        assert models2[1].enabled
+        assert models2[1].context_length == 65536
+        assert models2[1].public_model_id == "qwen-vl-flagship"
+
+        // Re-reporting BAAI/bge-m3 re-enables it
+        sync_discovered_node_models(mut db, node.id, [
+            AgentModelReport {
+                upstream_model_id: "BAAI/bge-m3",
+                context_length: 8192,
+                supports_completions: false,
+                supports_embeddings: true,
+            },
+        ], 3, false)?
+        let models3 = list_node_models(mut db, node.id)?
+        assert models3[0].enabled
+        assert models3[1].enabled
+    }
+}
+
+test "GPU UUID and hostname deduplication, stale/private exclusion, and scoped cluster overview" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        let _ = ensure_instance_config(mut db, "GPU Dedup Collective", "gpu-dedup", "http://localhost:8080")?
+        let admin = create_user(mut db, "u_admin", "admin", "Admin", "admin", "pw", "", 1000)?
+        let alice = create_user(mut db, "u_alice", "alice", "Alice", "member", "pw", "admin", 1000)?
+        let bob = create_user(mut db, "u_bob", "bob", "Bob", "member", "pw", "admin", 1000)?
+
+        // Two agents on same host reporting the same physical GPU UUID
+        let n_uuid_a = create_node(mut db, "n_ua", alice.id, CreateNodeRequest {
+            name: "host1-vllm", connection_mode: "direct", endpoint_url: "http://10.0.0.1:8000",
+        }, "", 1000)?
+        let n_uuid_b = create_node(mut db, "n_ub", alice.id, CreateNodeRequest {
+            name: "host1-ollama", connection_mode: "direct", endpoint_url: "http://10.0.0.1:11434",
+        }, "", 1000)?
+        replace_node_gpus(mut db, n_uuid_a.id, [
+            AgentGpuReport { gpu_index: 0, model_name: "RTX 5090", vram_total_mb: 32768, vram_free_mb: 12000, gpu_uuid: "GPU-shared-5090", hostname: "rig-01" },
+        ], 1010)?
+        replace_node_gpus(mut db, n_uuid_b.id, [
+            AgentGpuReport { gpu_index: 0, model_name: "RTX 5090", vram_total_mb: 32768, vram_free_mb: 10000, gpu_uuid: "GPU-SHARED-5090", hostname: "rig-01" },
+        ], 1020)?
+
+        // Two agents on same unified-memory host without UUID (dedup by hostname + gpu_index + model_name)
+        let n_host_a = create_node(mut db, "n_ha", alice.id, CreateNodeRequest {
+            name: "spark-sglang", connection_mode: "direct", endpoint_url: "http://10.0.0.2:8000",
+        }, "", 1000)?
+        let n_host_b = create_node(mut db, "n_hb", alice.id, CreateNodeRequest {
+            name: "spark-llamacpp", connection_mode: "direct", endpoint_url: "http://10.0.0.2:8081",
+        }, "", 1000)?
+        replace_node_gpus(mut db, n_host_a.id, [
+            AgentGpuReport { gpu_index: 0, model_name: "NVIDIA GB10", vram_total_mb: 131072, vram_free_mb: 64000, gpu_uuid: "", vendor: "nvidia", hostname: "dgx-spark-01" },
+        ], 1015)?
+        replace_node_gpus(mut db, n_host_b.id, [
+            AgentGpuReport { gpu_index: 0, model_name: "NVIDIA GB10", vram_total_mb: 131072, vram_free_mb: 60000, gpu_uuid: "", vendor: "nvidia", hostname: "DGX-SPARK-01" },
+        ], 1025)?
+
+        // Stale tunnel node GPU (excluded when stale_s = 60 at now_s = 1200)
+        let n_stale = create_node(mut db, "n_stale", alice.id, CreateNodeRequest {
+            name: "stale-tun", connection_mode: "tunnel",
+        }, "h_stale", 1000)?
+        touch_node_heartbeat(mut db, n_stale.id, "online", "ollama", 1050)?
+        replace_node_gpus(mut db, n_stale.id, [
+            AgentGpuReport { gpu_index: 0, model_name: "RTX 3090", vram_total_mb: 24576, vram_free_mb: 24000, gpu_uuid: "GPU-stale-3090" },
+        ], 1050)?
+
+        // Private node owned by Alice (visible to Alice and Admin, hidden from Bob)
+        let n_priv = create_node(mut db, "n_priv", alice.id, CreateNodeRequest {
+            name: "alice-private", connection_mode: "direct", endpoint_url: "http://10.0.0.9:8000", visibility: "private",
+        }, "", 1000)?
+        replace_node_gpus(mut db, n_priv.id, [
+            AgentGpuReport { gpu_index: 0, model_name: "H100", vram_total_mb: 81920, vram_free_mb: 70000, gpu_uuid: "GPU-priv-h100" },
+        ], 1030)?
+
+        let bob_gpus = list_all_gpus_for_user(mut db, bob, 1200, 60)?
+        assert bob_gpus.len() == 2
+
+        let alice_gpus = list_all_gpus_for_user(mut db, alice, 1200, 60)?
+        assert alice_gpus.len() == 3
+
+        let admin_gpus = list_all_gpus_for_user(mut db, admin, 1200, 60)?
+        assert admin_gpus.len() == 3
+
+        // Pools & jobs visibility scoping + usage scoping in get_cluster_overview_for_user
+        let priv_pool = create_compute_pool(mut db, "p_priv", alice.id, CreatePoolRequest { name: "Alice Lab", visibility: "private" }, 1040)?
+        let col_pool = create_compute_pool(mut db, "p_col", alice.id, CreatePoolRequest { name: "Shared Pool", visibility: "collective" }, 1041)?
+        let _ = create_training_job(mut db, "j_priv", alice.id, CreateTrainingJobRequest { pool_id: priv_pool.id, name: "alice-secret-ft", base_model: "qwen" }, 1042)?
+        let _ = create_training_job(mut db, "j_col", alice.id, CreateTrainingJobRequest { pool_id: col_pool.id, name: "collective-ft", base_model: "qwen" }, 1043)?
+
+        assert list_compute_pools_for_user(mut db, bob)?.len() == 1
+        assert list_compute_pools_for_user(mut db, alice)?.len() == 2
+        assert list_compute_pools_for_user(mut db, admin)?.len() == 2
+        assert list_training_jobs_for_user(mut db, bob)?.len() == 1
+        assert list_training_jobs_for_user(mut db, alice)?.len() == 2
+        assert list_training_jobs_for_user(mut db, admin)?.len() == 2
+
+        insert_usage_log(mut db, UsageLog {
+            id: "l_alice", api_key_id: "k1", user_id: alice.id.clone(), node_id: n_uuid_a.id.clone(),
+            requested_model: "qwen", served_model: "qwen", prompt_tokens: 100, completion_tokens: 50,
+            latency_ms: 20, ttft_ms: 5, status_code: 200, streamed: false, error_code: "", created_at: 1100,
+        })?
+        insert_usage_log(mut db, UsageLog {
+            id: "l_bob", api_key_id: "k2", user_id: bob.id.clone(), node_id: n_uuid_a.id.clone(),
+            requested_model: "qwen", served_model: "qwen", prompt_tokens: 20, completion_tokens: 10,
+            latency_ms: 15, ttft_ms: 4, status_code: 200, streamed: false, error_code: "", created_at: 1105,
+        })?
+
+        let bob_ov = get_cluster_overview_for_user(mut db, bob, 1200, 60)?
+        assert bob_ov.total_gpus == 2
+        assert bob_ov.total_vram_mb == 32768 + 131072
+        assert bob_ov.recent_logs.len() == 1
+        assert bob_ov.recent_logs[0].user_id == bob.id
+        assert bob_ov.total_requests == 1
+        assert bob_ov.total_tokens == 30
+        assert bob_ov.active_training_jobs == 1
+
+        let admin_ov = get_cluster_overview_for_user(mut db, admin, 1200, 60)?
+        assert admin_ov.total_gpus == 3
+        assert admin_ov.recent_logs.len() == 2
+        assert admin_ov.total_requests == 2
+        assert admin_ov.total_tokens == 180
+        assert admin_ov.active_training_jobs == 2
+
+        // Empty GPU list in replace_node_gpus deletes old rows cleanly
+        replace_node_gpus(mut db, n_priv.id, [], 1210)?
+        assert list_node_gpus(mut db, n_priv.id)?.len() == 0
+    }
+}
+
+test "router v2: stale tunnels, alias blocklist bypass, endpoint capabilities, classify_no_candidate, random strategy, and rate limiters" {
+    let stale_tun = Node {
+        id: "n_stale", owner_user_id: "u1", name: "stale-tun",
+        connection_mode: "tunnel", endpoint_url: "", backend_type: "ollama",
+        max_concurrency: 4, priority: 500, weight: 100, visibility: "collective",
+        status: "online", last_heartbeat_at: 1000, avg_latency_ms: 20, enabled: true, created_at: 900,
+        models: [
+            NodeModel {
+                id: "m_s1", node_id: "n_stale", upstream_model_id: "Qwen/Qwen2.5-72B", public_model_id: "qwen-alias",
+                max_concurrency: 2, context_length: 32768, supports_completions: true, supports_embeddings: false,
+            },
+        ],
+    }
+    let fresh_node_a = Node {
+        id: "n_fresh_a", owner_user_id: "u1", name: "fresh-a",
+        connection_mode: "tunnel", endpoint_url: "", backend_type: "vllm",
+        max_concurrency: 4, priority: 100, weight: 100, visibility: "collective",
+        status: "online", last_heartbeat_at: 1080, avg_latency_ms: 100, enabled: true, created_at: 900,
+        models: [
+            NodeModel {
+                id: "m_fa_chat", node_id: "n_fresh_a", upstream_model_id: "Qwen/Qwen2.5-72B", public_model_id: "qwen-alias",
+                max_concurrency: 1, context_length: 32768, supports_completions: true, supports_embeddings: false,
+            },
+            NodeModel {
+                id: "m_fa_emb", node_id: "n_fresh_a", upstream_model_id: "BAAI/bge-m3", public_model_id: "bge-m3",
+                max_concurrency: 2, context_length: 8192, supports_completions: false, supports_embeddings: true,
+            },
+        ],
+    }
+    let fresh_node_b = Node {
+        id: "n_fresh_b", owner_user_id: "u1", name: "fresh-b",
+        connection_mode: "direct", endpoint_url: "http://10.0.0.5:8000", backend_type: "vllm",
+        max_concurrency: 4, priority: 100, weight: 100, visibility: "collective",
+        status: "online", last_heartbeat_at: 1000, avg_latency_ms: 100, enabled: true, created_at: 900,
+        models: [
+            NodeModel {
+                id: "m_fb_chat", node_id: "n_fresh_b", upstream_model_id: "Qwen/Qwen2.5-72B", public_model_id: "qwen-alias",
+                max_concurrency: 2, context_length: 32768, supports_completions: true, supports_embeddings: false,
+            },
+            NodeModel {
+                id: "m_fb_fb", node_id: "n_fresh_b", upstream_model_id: "meta-llama/Llama-3.3-70B", public_model_id: "llama-70b",
+                max_concurrency: 2, context_length: 32768, supports_completions: true, supports_embeddings: false,
+            },
+        ],
+    }
+
+    assert is_tunnel_stale(stale_tun, 1100, 60)
+    assert !is_tunnel_stale(fresh_node_a, 1100, 60)
+    assert !is_tunnel_stale(fresh_node_b, 1100, 60)
+
+    let views: Vec<NodeSecretView> = [
+        NodeSecretView { node: stale_tun, upstream_api_key: "" },
+        NodeSecretView { node: fresh_node_a, upstream_api_key: "" },
+        NodeSecretView { node: fresh_node_b, upstream_api_key: "" },
+    ]
+    let slots = SlotTracker.new()
+
+    // Stale tunnel node (priority 500) is filtered out when stale_s = 60 at now_s = 1100
+    let c_fresh = select_candidates_v2(
+        views.view_of(), slots, "qwen-alias", [], [], "u2", "priority",
+        [], [], true, "/v1/chat/completions", 1100, 60, 0u64,
+    )
+    assert c_fresh.len() == 2
+    for i in 0u64..c_fresh.len() {
+        assert c_fresh[i].node_id != "n_stale"
+    }
+
+    // Alias blocklist bypass prevention: blocking upstream blocks public alias, and blocking public alias blocks upstream
+    let c_blk_upstream = select_candidates_v2(
+        views.view_of(), slots, "qwen-alias", [], ["*"], "u2", "balanced",
+        ["Qwen/*"], [], true, "/v1/chat/completions", 1100, 60, 0u64,
+    )
+    assert c_blk_upstream.len() == 0
+    let c_blk_public = select_candidates_v2(
+        views.view_of(), slots, "Qwen/Qwen2.5-72B", [], ["*"], "u2", "balanced",
+        ["qwen-*"], [], true, "/v1/chat/completions", 1100, 60, 0u64,
+    )
+    assert c_blk_public.len() == 0
+
+    // Endpoint capability filtering
+    assert select_candidates_v2(
+        views.view_of(), slots, "bge-m3", [], [], "u2", "balanced",
+        [], [], true, "/v1/embeddings", 1100, 60, 0u64,
+    ).len() == 1
+    assert select_candidates_v2(
+        views.view_of(), slots, "bge-m3", [], [], "u2", "balanced",
+        [], [], true, "/v1/chat/completions", 1100, 60, 0u64,
+    ).len() == 0
+    assert select_candidates_v2(
+        views.view_of(), slots, "qwen-alias", [], [], "u2", "balanced",
+        [], [], true, "/v1/embeddings", 1100, 60, 0u64,
+    ).len() == 0
+
+    // classify_no_candidate distinguishes model_not_found, no_available_node, and concurrency_limit
+    assert classify_no_candidate(views.view_of(), slots, "nonexistent-model", [], [], "u2", [], [], true, "/v1/chat/completions", 1100, 60) == "model_not_found"
+    assert classify_no_candidate(views.view_of(), slots, "bge-m3", [], [], "u2", [], [], true, "/v1/chat/completions", 1100, 60) == "no_available_node"
+    assert classify_no_candidate(views.view_of(), slots, "qwen-alias", [], ["*"], "u2", ["Qwen/*"], [], true, "/v1/chat/completions", 1100, 60) == "no_available_node"
+
+    let _ = slots.try_acquire("n_fresh_a", 4, "m_fa_emb", 2, "k1", 10)
+    let _ = slots.try_acquire("n_fresh_a", 4, "m_fa_emb", 2, "k1", 10)
+    assert classify_no_candidate(views.view_of(), slots, "bge-m3", [], [], "u2", [], [], true, "/v1/embeddings", 1100, 60) == "concurrency_limit"
+    slots.release("n_fresh_a", "m_fa_emb", "k1")
+    slots.release("n_fresh_a", "m_fa_emb", "k1")
+
+    // "random" strategy preserves fallback rank and distributes across nonces
+    let saw_a_first: bool = false
+    let saw_b_first: bool = false
+    for seed in 1u64..32u64 {
+        let rc = select_candidates_v2(
+            views.view_of(), slots, "qwen-alias", ["llama-70b"], [], "u2", "random",
+            [], [], true, "/v1/chat/completions", 1100, 60, seed,
+        )
+        assert rc.len() == 3
+        assert rc[2].public_model_id == "llama-70b"
+        if rc[0].node_id == "n_fresh_a" { saw_a_first = true }
+        if rc[0].node_id == "n_fresh_b" { saw_b_first = true }
+    }
+    assert saw_a_first && saw_b_first
+
+    // KeyRateLimiters.invalidate resets both RPM and TPM buckets
+    let krl = KeyRateLimiters.new()
+    let t0: u64 = 10_000_000_000u64
+    assert krl.check_rpm("k_test", 1, t0) is .None
+    assert krl.check_rpm("k_test", 1, t0) is .Some(_)
+    krl.record_tokens("k_test", 100, 100, t0)
+    assert krl.check_tpm("k_test", 100, t0) is .Some(_)
+    krl.invalidate("k_test")
+    assert krl.check_rpm("k_test", 1, t0) is .None
+    assert krl.check_tpm("k_test", 100, t0) is .None
+
+    // IpRateLimiter burst, invalidate, clear, and bounded eviction
+    let ip_rl = IpRateLimiter.new(60u64, 2u64, 2u64)
+    assert ip_rl.allow("10.1.1.1", t0)
+    assert ip_rl.allow("10.1.1.1", t0)
+    assert !ip_rl.allow("10.1.1.1", t0)
+    ip_rl.invalidate("10.1.1.1")
+    assert ip_rl.allow("10.1.1.1", t0)
+
+    assert ip_rl.allow("10.1.1.2", t0 + 100u64)
+    assert ip_rl.len() == 2u64
+    assert ip_rl.allow("10.1.1.3", t0 + 200u64)
+    assert ip_rl.len() <= 2u64
+    ip_rl.clear()
+    assert ip_rl.len() == 0u64
+}

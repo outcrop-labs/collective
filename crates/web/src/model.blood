@@ -10,7 +10,7 @@ pub struct InstanceInfo {
     pub public_url: str = ""
     pub ed25519_pub_hex: str = ""
     pub org: str = "Outcrop Labs"
-    pub version: str = "0.2.0"
+    pub version: str = "0.2.1"
     pub setup_required: bool = false
 }
 
@@ -61,12 +61,17 @@ pub struct SessionStatus {
 pub struct PlaygroundDefaults {
     pub stream: bool = true
     pub system: str = ""
+    pub max_tokens: str = ""
+    pub temperature: str = ""
+    pub reasoning_effort: str = "default"
 }
 
 @derive(std.Json)
 pub struct NodeGpu {
     pub id: str = ""
     pub node_id: str = ""
+    pub gpu_uuid: str = ""
+    pub vendor: str = ""
     pub gpu_index: i64 = 0
     pub model_name: str = ""
     pub vram_total_mb: i64 = 0
@@ -88,6 +93,10 @@ pub struct NodeModel {
     pub context_length: i64 = 32768
     pub supports_streaming: bool = true
     pub supports_tools: bool = true
+    pub supports_completions: bool = true
+    pub supports_embeddings: bool = false
+    pub supports_vision: bool = false
+    pub supports_reasoning: bool = false
     pub enabled: bool = true
     pub active_slots: i64 = 0
 }
@@ -293,6 +302,7 @@ pub struct RevokeSessionsResponse {
 pub struct ChatMessage {
     pub role: str = "user"
     pub content: str = ""
+    pub reasoning: str = ""
     pub node_name: str = ""
     pub latency_ms: i64 = 0
 }
@@ -470,7 +480,7 @@ pub struct UiState {
     pub toast_kind: str
     pub toast_seq: i64
 
-    /// Active modal dialog: "" | "add_node" | "create_key" | "create_invite" | "add_model" | "create_job" | "create_pool" | "create_peer" | "admin_create_user" | "confirm_delete"
+    /// Active modal dialog: "" | "add_node" | "create_key" | "create_invite" | "add_model" | "edit_model" | "create_job" | "create_pool" | "create_peer" | "admin_create_user" | "confirm_delete"
     pub modal: str
     pub modal_arg: str
     pub show_form_advanced: bool
@@ -513,6 +523,9 @@ pub struct UiState {
     pub pg_model: str
     pub pg_defaults: PlaygroundDefaults
     pub pg_system: str
+    pub pg_max_tokens: str
+    pub pg_temperature: str
+    pub pg_reasoning_effort: str
     pub pg_stream: bool
     pub pg_show_params: bool
     pub pg_messages: Vec<ChatMessage>
@@ -524,7 +537,7 @@ pub struct UiState {
 
 pub fn UiState.new() -> UiState {
     UiState {
-        origin: "http://localhost:8787",
+        origin: "http://localhost:8080",
         token: "",
         tab: "overview",
         settings_subtab: "account",
@@ -572,6 +585,9 @@ pub fn UiState.new() -> UiState {
         pg_model: "",
         pg_defaults: PlaygroundDefaults {},
         pg_system: "",
+        pg_max_tokens: "",
+        pg_temperature: "",
+        pg_reasoning_effort: "default",
         pg_stream: true,
         pg_show_params: false,
         pg_messages: [],
@@ -580,4 +596,28 @@ pub fn UiState.new() -> UiState {
         pg_last_latency_ms: 0,
         cached_frame: "",
     }
+}
+
+pub struct Removal {
+    pub kind: str
+    pub id: str
+    pub label: str
+}
+
+// The label is user input. Only the first two separators belong to the envelope.
+pub fn removal_target(arg: str) -> Option<Removal> {
+    let action = (try std.text.split_once(arg, "|")).ok() ?? return .None
+    let item = (try std.text.split_once(action.after, "|")).ok() ?? return .None
+    .Some(Removal { kind: action.before.clone(), id: item.before.clone(), label: item.after.clone() })
+}
+
+pub fn online_model(s: UiState) -> str {
+    let first = ""
+    for i in 0u64..s.catalog.len() {
+        let m = s.catalog[i]
+        if m.online_nodes <= 0 { continue }
+        if m.id == s.pg_model { return m.id.clone() }
+        if first.is_empty() { first = m.id.clone() }
+    }
+    first
 }

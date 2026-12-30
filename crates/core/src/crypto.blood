@@ -1,8 +1,9 @@
 namespace collective.core
 
-pub const ARGON2_MEM_KIB: u32 = 16384u32
+pub const ARGON2_MEM_KIB: u32 = 19456u32
 pub const ARGON2_ITERS: u32 = 2u32
 pub const ARGON2_PARALLEL: u32 = 1u32
+pub const MAX_PASSWORD_BYTES: u64 = 256u64
 
 pub fn now_epoch_s() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000_000
@@ -75,7 +76,16 @@ pub fn generate_ed25519_keypair() -> (str, str) needs { std.sys.Random } fails {
     (hex_encode(seed), hex_encode(pub_key))
 }
 
+pub fn ct_str_eq(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    std.crypto.ct_eq(ab, bb)
+}
+
 pub fn hash_password_with_salt(password: str, salt: [u8]) -> str fails { std.crypto.Argon2Error } {
+    if password.len() > MAX_PASSWORD_BYTES {
+        fail std.crypto.Argon2Error.PasswordTooLong
+    }
     let digest = std.crypto.argon2id(password, salt, ARGON2_MEM_KIB, ARGON2_ITERS, ARGON2_PARALLEL, 32)?
     let salt_hex = hex_encode(salt)
     let digest_hex = hex_encode(digest.view_of())
@@ -83,11 +93,15 @@ pub fn hash_password_with_salt(password: str, salt: [u8]) -> str fails { std.cry
 }
 
 pub fn hash_password(password: str) -> str needs { std.sys.Random } fails { std.os.Errno, std.crypto.Argon2Error } {
+    if password.len() > MAX_PASSWORD_BYTES {
+        fail std.crypto.Argon2Error.PasswordTooLong
+    }
     let salt = std.sys.Random.bytes(16)?
     hash_password_with_salt(password, salt.view_of())?
 }
 
 pub fn verify_password(password: str, stored: str) -> bool {
+    if password.len() > MAX_PASSWORD_BYTES { return false }
     let parts = stored.split("$")
     if parts.len() != 3 { return false }
     if parts[0] != "argon2id" { return false }

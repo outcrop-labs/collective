@@ -111,6 +111,34 @@ pub fn is_model_allowed(allowed: [str], model_id: str) -> bool {
     key_allows_model(allowed, [], model_id)
 }
 
+pub fn is_tunnel_stale(node: Node, now_s: i64, stale_s: i64) -> bool {
+    node.connection_mode == "tunnel"
+        && (node.last_heartbeat_at <= 0 || (stale_s > 0 && (now_s - node.last_heartbeat_at) > stale_s))
+}
+
+pub fn model_supports_endpoint(m: NodeModel, endpoint: str) -> bool {
+    let ep = endpoint.trim()
+    if ep.is_empty() {
+        return true
+    }
+    if ep == "embeddings" || ep == "/v1/embeddings" {
+        return m.supports_embeddings
+    }
+    if ep == "completions" || ep == "/v1/completions" {
+        return m.supports_completions
+    }
+    if ep == "chat" || ep == "/v1/chat/completions" {
+        return !m.supports_embeddings || m.supports_completions
+    }
+    true
+}
+
+priv fn candidate_nonce(seed: u64, node_id: str, model_id: str) -> u64 {
+    let msg = "${seed}:${node_id}:${model_id}"
+    let d: [u8; 32] = std.crypto.blake2s_256(msg)
+    (d[0].to_u64() << 24) | (d[1].to_u64() << 16) | (d[2].to_u64() << 8) | d[3].to_u64()
+}
+
 pub fn score_candidate(
     strategy: str,
     priority: i64,
@@ -119,13 +147,20 @@ pub fn score_candidate(
     active_slots: i64,
     max_concurrency: i64,
     model_rank: i64,
+    nonce: u64 = 0u64,
 ) -> i64 {
     // Lower score = higher preference. Model fallback rank dominates first.
     let rank_penalty: i64 = model_rank * 10_000_000
+    if strategy == "random" {
+        let jitter: i64 = (candidate_nonce(nonce, "", "") % 1_000_000u64).to_i64()
+        return rank_penalty + jitter
+    }
+
     let cap: i64 = if max_concurrency > 0 { max_concurrency } else { 1 }
     let util_pct: i64 = (active_slots * 1000) / cap
     let lat: i64 = if avg_latency_ms > 0 { avg_latency_ms } else { 250 }
-    let prio_bonus: i64 = if priority > 0 { 1000 - priority } else { 1000 }
+    let clamped_prio: i64 = if priority < 1 { 1 } else if priority > 1000 { 1000 } else { priority }
+    let prio_bonus: i64 = 1000 - clamped_prio
     let weight_adj: i64 = if weight > 0 { 1000 / weight } else { 1000 }
 
     if strategy == "lowest_latency" {
@@ -138,7 +173,7 @@ pub fn score_candidate(
     }
 }
 
-pub fn select_candidates(
+pub fn select_candidates_v2(
     nodes: [NodeSecretView],
     slots: SlotTracker,
     requested_model: str,
@@ -149,18 +184,27 @@ pub fn select_candidates(
     blocked_models: [str] = [],
     allowed_nodes: [str] = [],
     allow_federated: bool = true,
+    endpoint: str = "",
+    now_s: i64 = 0,
+    stale_s: i64 = 0,
+    nonce: u64 = 0u64,
 ) -> Vec<RouteCandidate> {
+    let seen_targets: Set<str> = Set.new()
     let target_models: Vec<str> = []
-    if requested_model.len() > 0 && key_allows_model(allowed_models, blocked_models, requested_model) {
-        target_models.push(requested_model.clone())
+    let req_trimmed = requested_model.trim()
+    if !req_trimmed.is_empty() && key_allows_model(allowed_models, blocked_models, req_trimmed) {
+        let _ = seen_targets.insert(req_trimmed.clone())
+        target_models.push(req_trimmed)
     }
     for i in 0u64..fallback_models.len() {
-        let fm = fallback_models[i]
-        if fm != requested_model && key_allows_model(allowed_models, blocked_models, fm) {
-            target_models.push(fm.clone())
+        let fm = fallback_models[i].trim()
+        if !fm.is_empty() && !seen_targets.contains(fm) && key_allows_model(allowed_models, blocked_models, fm) {
+            let _ = seen_targets.insert(fm.clone())
+            target_models.push(fm)
         }
     }
 
+    let seen_node_models: Set<str> = Set.new()
     let out: Vec<RouteCandidate> = []
     for r in 0u64..target_models.len() {
         let want = target_models[r]
@@ -169,6 +213,7 @@ pub fn select_candidates(
             let nv = nodes[ni]
             let n = nv.node
             if !n.enabled || n.status != "online" { continue }
+            if is_tunnel_stale(n, now_s, stale_s) { continue }
             if n.visibility == "private" && n.owner_user_id != caller_user_id { continue }
             if !allow_federated && is_federated_node(n) { continue }
             if !key_allows_node(allowed_nodes, n.id, n.name) { continue }
@@ -179,9 +224,20 @@ pub fn select_candidates(
                 let m = n.models[mi]
                 if !m.enabled { continue }
                 if m.public_model_id != want && m.upstream_model_id != want { continue }
+                if !key_allows_model_pair(allowed_models, blocked_models, m.public_model_id, m.upstream_model_id) { continue }
+                if !model_supports_endpoint(m, endpoint) { continue }
                 let m_active = slots.model_active(m.id)
                 if m.max_concurrency > 0 && m_active >= m.max_concurrency { continue }
 
+                let nm_key = "${n.id}:${m.id}"
+                if seen_node_models.contains(nm_key) { continue }
+                let _ = seen_node_models.insert(nm_key)
+
+                let cand_seed = if strategy == "random" {
+                    candidate_nonce(nonce, n.id, m.id)
+                } else {
+                    nonce
+                }
                 let score = score_candidate(
                     strategy,
                     n.priority,
@@ -190,6 +246,7 @@ pub fn select_candidates(
                     n_active,
                     n.max_concurrency,
                     rank,
+                    cand_seed,
                 )
                 out.push(RouteCandidate {
                     node_id: n.id.clone(),
@@ -218,6 +275,109 @@ pub fn select_candidates(
     out
 }
 
+pub fn select_candidates(
+    nodes: [NodeSecretView],
+    slots: SlotTracker,
+    requested_model: str,
+    fallback_models: [str],
+    allowed_models: [str],
+    caller_user_id: str,
+    strategy: str,
+    blocked_models: [str] = [],
+    allowed_nodes: [str] = [],
+    allow_federated: bool = true,
+) -> Vec<RouteCandidate> {
+    select_candidates_v2(
+        nodes,
+        slots,
+        requested_model,
+        fallback_models,
+        allowed_models,
+        caller_user_id,
+        strategy,
+        blocked_models,
+        allowed_nodes,
+        allow_federated,
+        "",
+        0,
+        0,
+        0u64,
+    )
+}
+
+pub fn classify_no_candidate(
+    nodes: [NodeSecretView],
+    slots: SlotTracker,
+    requested_model: str,
+    fallback_models: [str] = [],
+    allowed_models: [str] = [],
+    caller_user_id: str = "",
+    blocked_models: [str] = [],
+    allowed_nodes: [str] = [],
+    allow_federated: bool = true,
+    endpoint: str = "",
+    now_s: i64 = 0,
+    stale_s: i64 = 0,
+) -> str {
+    let seen_wants: Set<str> = Set.new()
+    let wants: Vec<str> = []
+    let req_trimmed = requested_model.trim()
+    if !req_trimmed.is_empty() {
+        let _ = seen_wants.insert(req_trimmed.clone())
+        wants.push(req_trimmed)
+    }
+    for i in 0u64..fallback_models.len() {
+        let fm = fallback_models[i].trim()
+        if !fm.is_empty() && !seen_wants.contains(fm) {
+            let _ = seen_wants.insert(fm.clone())
+            wants.push(fm)
+        }
+    }
+    if wants.is_empty() {
+        return "model_not_found"
+    }
+
+    let any_enabled_serves: bool = false
+    let any_online_eligible: bool = false
+    let _ = slots.total_active()
+
+    for w in 0u64..wants.len() {
+        let want = wants[w]
+        let want_acl_ok = key_allows_model(allowed_models, blocked_models, want)
+        for ni in 0u64..nodes.len() {
+            let n = nodes[ni].node
+            if !n.enabled { continue }
+            if n.visibility == "private" && !caller_user_id.is_empty() && n.owner_user_id != caller_user_id { continue }
+            for mi in 0u64..n.models.len() {
+                let m = n.models[mi]
+                if !m.enabled { continue }
+                if m.public_model_id != want && m.upstream_model_id != want { continue }
+                any_enabled_serves = true
+
+                if n.status != "online" { continue }
+                if is_tunnel_stale(n, now_s, stale_s) { continue }
+                if !allow_federated && is_federated_node(n) { continue }
+                if !key_allows_node(allowed_nodes, n.id, n.name) { continue }
+                if !want_acl_ok { continue }
+                if !key_allows_model_pair(allowed_models, blocked_models, m.public_model_id, m.upstream_model_id) { continue }
+                if !model_supports_endpoint(m, endpoint) { continue }
+
+                any_online_eligible = true
+            }
+        }
+    }
+
+    if any_online_eligible {
+        "concurrency_limit"
+    } else if !any_enabled_serves {
+        "model_not_found"
+    } else {
+        "no_available_node"
+    }
+}
+
+pub const MAX_KEY_LIMITER_ENTRIES: u64 = 16384u64
+
 pub struct KeyRateLimiters {
     pub rpm: Map<str, ratelimit.Limiter>
     pub tpm: Map<str, ratelimit.Limiter>
@@ -230,13 +390,34 @@ pub fn KeyRateLimiters.new() -> KeyRateLimiters {
     }
 }
 
+pub fn KeyRateLimiters.invalidate(mut rl: KeyRateLimiters, key_id: str) {
+    let _ = rl.rpm.remove(key_id)
+    let _ = rl.tpm.remove(key_id)
+}
+
+priv fn evict_one_limiter(mut m: Map<str, ratelimit.Limiter>) {
+    let keys = m.keys_view()
+    if keys.len() > 0 {
+        let oldest = keys[0].clone()
+        let _ = m.remove(oldest)
+    }
+}
+
 pub fn KeyRateLimiters.check_rpm(mut rl: KeyRateLimiters, key_id: str, rpm_limit: i64, now_ns: u64) -> Option<u64> {
     if rpm_limit <= 0 { return .None }
     let limit_u = rpm_limit.to_u64()
+    let cfg = ratelimit.Config { rate: ratelimit.Rate.per_minute(limit_u), burst: limit_u }
     let lim = match rl.rpm.remove(key_id) {
-        .Some(existing) => existing,
+        .Some(existing) => {
+            if existing.burst() != limit_u {
+                existing.set_config(now_ns, cfg)
+            }
+            existing
+        },
         .None => {
-            let cfg = ratelimit.Config { rate: ratelimit.Rate.per_minute(limit_u), burst: limit_u }
+            if rl.rpm.len() >= MAX_KEY_LIMITER_ENTRIES {
+                evict_one_limiter(mut rl.rpm)
+            }
             ratelimit.Limiter.new(cfg)
         }
     }
@@ -255,10 +436,18 @@ pub fn KeyRateLimiters.check_rpm(mut rl: KeyRateLimiters, key_id: str, rpm_limit
 pub fn KeyRateLimiters.record_tokens(mut rl: KeyRateLimiters, key_id: str, tpm_limit: i64, tokens: i64, now_ns: u64) {
     if tpm_limit <= 0 || tokens <= 0 { return }
     let limit_u = tpm_limit.to_u64()
+    let cfg = ratelimit.Config { rate: ratelimit.Rate.per_minute(limit_u), burst: limit_u }
     let lim = match rl.tpm.remove(key_id) {
-        .Some(existing) => existing,
+        .Some(existing) => {
+            if existing.burst() != limit_u {
+                existing.set_config(now_ns, cfg)
+            }
+            existing
+        },
         .None => {
-            let cfg = ratelimit.Config { rate: ratelimit.Rate.per_minute(limit_u), burst: limit_u }
+            if rl.tpm.len() >= MAX_KEY_LIMITER_ENTRIES {
+                evict_one_limiter(mut rl.tpm)
+            }
             ratelimit.Limiter.new(cfg)
         }
     }
@@ -269,8 +458,15 @@ pub fn KeyRateLimiters.record_tokens(mut rl: KeyRateLimiters, key_id: str, tpm_l
 
 pub fn KeyRateLimiters.check_tpm(mut rl: KeyRateLimiters, key_id: str, tpm_limit: i64, now_ns: u64) -> Option<u64> {
     if tpm_limit <= 0 { return .None }
+    let limit_u = tpm_limit.to_u64()
     let lim = match rl.tpm.remove(key_id) {
-        .Some(existing) => existing,
+        .Some(existing) => {
+            if existing.burst() != limit_u {
+                let cfg = ratelimit.Config { rate: ratelimit.Rate.per_minute(limit_u), burst: limit_u }
+                existing.set_config(now_ns, cfg)
+            }
+            existing
+        },
         .None => return .None,
     }
     let retry_after: Option<u64> = match lim.check_n(now_ns, 1) {
@@ -283,4 +479,120 @@ pub fn KeyRateLimiters.check_tpm(mut rl: KeyRateLimiters, key_id: str, tpm_limit
     }
     rl.tpm.insert(key_id.clone(), move lim)
     retry_after
+}
+
+pub struct IpLimiterEntry {
+    pub limiter: ratelimit.Limiter
+    pub last_seen_ns: u64
+}
+
+pub struct IpRateLimiter {
+    pub entries: Map<str, IpLimiterEntry>
+    pub rpm_limit: u64
+    pub burst: u64
+    pub max_entries: u64
+}
+
+pub fn IpRateLimiter.new(
+    rpm_limit: u64 = 30u64,
+    burst: u64 = 10u64,
+    max_entries: u64 = 4096u64,
+) -> IpRateLimiter {
+    IpRateLimiter {
+        entries: Map.new(),
+        rpm_limit,
+        burst: if burst == 0u64 { 1u64 } else { burst },
+        max_entries: if max_entries == 0u64 { 1u64 } else { max_entries },
+    }
+}
+
+pub fn IpRateLimiter.len(rl: IpRateLimiter) -> u64 {
+    rl.entries.len()
+}
+
+pub fn IpRateLimiter.clear(mut rl: IpRateLimiter) {
+    rl.entries.clear()
+}
+
+pub fn IpRateLimiter.invalidate(mut rl: IpRateLimiter, ip: str) {
+    let key = if ip.trim().is_empty() { "unknown" } else { ip.trim() }
+    let _ = rl.entries.remove(key)
+}
+
+priv fn evict_ip_entries(mut rl: IpRateLimiter, now_ns: u64) {
+    if rl.max_entries <= 1u64 {
+        rl.entries.clear()
+        return
+    }
+
+    let idle_cutoff_ns: u64 = 60u64 * ratelimit.NS_PER_SEC
+    let expired_keys: Vec<str> = []
+    let keys = rl.entries.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if rl.entries.get_view(k) is .Some(entry) {
+            if now_ns > entry.last_seen_ns && (now_ns - entry.last_seen_ns) >= idle_cutoff_ns {
+                expired_keys.push(k.clone())
+            }
+        }
+    }
+    for j in 0u64..expired_keys.len() {
+        let _ = rl.entries.remove(expired_keys[j])
+    }
+    if rl.entries.len() < rl.max_entries {
+        return
+    }
+
+    let oldest_key: Option<str> = .None
+    let oldest_ts: u64 = std.u64.MAX
+    let rem_keys = rl.entries.keys_view()
+    for i in 0u64..rem_keys.len() {
+        let k = rem_keys[i]
+        if rl.entries.get_view(k) is .Some(entry) {
+            if oldest_key.is_none() || entry.last_seen_ns < oldest_ts {
+                oldest_ts = entry.last_seen_ns
+                oldest_key = .Some(k.clone())
+            }
+        }
+    }
+    if oldest_key is .Some(victim) {
+        let _ = rl.entries.remove(victim)
+    }
+}
+
+pub fn IpRateLimiter.check(mut rl: IpRateLimiter, ip: str, now_ns: u64) -> Option<u64> {
+    if rl.rpm_limit == 0u64 {
+        return .None
+    }
+    let key = if ip.trim().is_empty() { "unknown" } else { ip.trim() }
+    let lim = match rl.entries.remove(key) {
+        .Some(existing) => existing.limiter,
+        .None => {
+            if rl.entries.len() >= rl.max_entries {
+                evict_ip_entries(mut rl, now_ns)
+            }
+            let cfg = ratelimit.Config {
+                rate: ratelimit.Rate.per_minute(rl.rpm_limit),
+                burst: if rl.burst == 0u64 { 1u64 } else { rl.burst },
+            }
+            ratelimit.Limiter.new(cfg)
+        }
+    }
+    let retry_after: Option<u64> = match lim.check_n(now_ns, 1) {
+        .Allowed => .None,
+        .Denied { retry_after_ns } => {
+            let secs = if retry_after_ns == 0 { 1u64 } else { (retry_after_ns - 1) / ratelimit.NS_PER_SEC + 1 }
+            .Some(secs)
+        },
+        .ExceedsBurst => .Some(60u64),
+    }
+    rl.entries.insert(key.clone(), IpLimiterEntry {
+        limiter: move lim,
+        last_seen_ns: now_ns,
+    })
+    retry_after
+}
+
+pub fn IpRateLimiter.allow(mut rl: IpRateLimiter, ip: str, now_ns: u64) -> bool {
+    rl.check(ip, now_ns).is_none()
 }

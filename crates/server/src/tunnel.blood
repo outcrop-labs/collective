@@ -18,6 +18,8 @@ pub struct FlightRecord {
     pub error_code: str
     pub is_tunnel: bool
     pub tunnel_job_id: str
+    pub sse_carry: str = ""
+    pub response_status: u16 = 200u16
 }
 
 pub struct TunnelFlight {
@@ -31,6 +33,10 @@ pub struct TunnelFlight {
     pub prompt_tokens: i64
     pub completion_tokens: i64
     pub created_ms: i64
+    pub stream: bool = false
+    pub head_received: bool = false
+    pub content_type: str = "application/json"
+    pub last_activity_ms: i64 = 0
 }
 
 pub struct TunnelBroker {
@@ -50,6 +56,20 @@ pub fn TunnelBroker.new() -> TunnelBroker {
     }
 }
 
+priv fn remove_job_from_queue(mut b: TunnelBroker, node_id: str, job_id: str) {
+    if b.queues.remove(node_id) is .Some(q) {
+        let kept: Vec<collective.core.TunnelJob> = []
+        for i in 0u64..q.len() {
+            if q[i].job_id != job_id {
+                kept.push(q[i].clone())
+            }
+        }
+        if !kept.is_empty() {
+            b.queues.insert(node_id.clone(), move kept)
+        }
+    }
+}
+
 pub fn TunnelBroker.enqueue(
     mut b: TunnelBroker,
     node_id: str,
@@ -59,6 +79,7 @@ pub fn TunnelBroker.enqueue(
 ) {
     let q = b.queues.remove(node_id) ?? []
     let jid = job.job_id.clone()
+    let is_stream = job.stream
     q.push(job.clone())
     b.queues.insert(node_id.clone(), move q)
     b.req_to_job.insert(request_id, jid.clone())
@@ -73,6 +94,10 @@ pub fn TunnelBroker.enqueue(
         prompt_tokens: 0,
         completion_tokens: 0,
         created_ms: now_ms,
+        stream: is_stream,
+        head_received: false,
+        content_type: "application/json",
+        last_activity_ms: now_ms,
     })
 }
 
@@ -90,16 +115,28 @@ pub fn TunnelBroker.poll_next(mut b: TunnelBroker, node_id: str) -> Option<colle
     .Some(first)
 }
 
-pub fn TunnelBroker.push_chunk(
+pub fn TunnelBroker.push_chunk_at(
     mut b: TunnelBroker,
     job_id: str,
     node_id: str,
     req: collective.core.TunnelChunkRequest,
+    now_ms: i64,
 ) -> bool {
     let fl = b.by_job.remove(job_id) ?? return false
     if fl.node_id != node_id {
         b.by_job.insert(job_id.clone(), move fl)
         return false
+    }
+    if now_ms > 0 {
+        fl.last_activity_ms = now_ms
+    }
+    if !req.content_type.is_empty() {
+        if req.is_head || !fl.head_received {
+            fl.content_type = req.content_type.clone()
+        }
+    }
+    if req.is_head || req.done || !req.error.is_empty() || !req.data.is_empty() {
+        fl.head_received = true
     }
     if !req.data.is_empty() {
         fl.chunks.push(req.data.clone())
@@ -124,6 +161,45 @@ pub fn TunnelBroker.push_chunk(
     true
 }
 
+pub fn TunnelBroker.push_chunk(
+    mut b: TunnelBroker,
+    job_id: str,
+    node_id: str,
+    req: collective.core.TunnelChunkRequest,
+) -> bool {
+    b.push_chunk_at(job_id, node_id, req, 0)
+}
+
+pub fn TunnelBroker.peek_head(b: TunnelBroker, job_id: str) -> Option<(bool, i64, str, bool, str)> {
+    if b.by_job.get_view(job_id) is .Some(fl) {
+        .Some((fl.head_received, fl.status_code, fl.content_type.clone(), fl.done, fl.error.clone()))
+    } else {
+        .None
+    }
+}
+
+pub fn TunnelBroker.take_completed(
+    mut b: TunnelBroker,
+    request_id: u64,
+) -> Option<(i64, str, str, i64, i64, str)> {
+    let jid = b.req_to_job.remove(request_id) ?? return .None
+    let fl = b.by_job.remove(jid) ?? return .None
+    remove_job_from_queue(mut b, fl.node_id, jid)
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..fl.chunks.len() {
+        buf.push_str(fl.chunks[i])
+    }
+    let body = buf.to_str() ?? ""
+    .Some((
+        fl.status_code,
+        fl.content_type.clone(),
+        body,
+        fl.prompt_tokens,
+        fl.completion_tokens,
+        fl.error.clone(),
+    ))
+}
+
 pub fn TunnelBroker.drain_for_request(
     mut b: TunnelBroker,
     request_id: u64,
@@ -139,7 +215,8 @@ pub fn TunnelBroker.drain_for_request(
     }
     fl.chunks.clear()
 
-    let timed_out = !fl.done && (now_ms - fl.created_ms) > timeout_ms
+    let last = if fl.last_activity_ms > 0 { fl.last_activity_ms } else { fl.created_ms }
+    let timed_out = !fl.done && (now_ms - last) > timeout_ms
     let status = fl.status_code
     let pt = fl.prompt_tokens
     let ct = fl.completion_tokens
@@ -148,6 +225,9 @@ pub fn TunnelBroker.drain_for_request(
 
     if is_done {
         let _ = b.req_to_job.remove(request_id)
+        if timed_out {
+            remove_job_from_queue(mut b, fl.node_id, jid)
+        }
         if !err.is_empty() && !wrote {
             let env = collective.core.OpenAiErrorEnvelope {
                 error: collective.core.OpenAiErrorDetail {
@@ -156,7 +236,14 @@ pub fn TunnelBroker.drain_for_request(
                     code: err.clone(),
                 }
             }
-            out.push_str(std.json.encode(env))
+            let encoded = std.json.encode(env)
+            if fl.stream {
+                out.push_str("data: ")
+                out.push_str(encoded)
+                out.push_str("\n\ndata: [DONE]\n\n")
+            } else {
+                out.push_str(encoded)
+            }
         }
         (.Done, status, pt, ct, err)
     } else {
@@ -169,8 +256,91 @@ pub fn TunnelBroker.drain_for_request(
     }
 }
 
+pub fn TunnelBroker.purge_node(mut b: TunnelBroker, node_id: str) {
+    let _ = b.queues.remove(node_id)
+    let affected: Vec<str> = []
+    let keys = b.by_job.keys_view()
+    for i in 0u64..keys.len() {
+        let jid = keys[i]
+        if b.by_job.get_view(jid) is .Some(fl) {
+            if fl.node_id == node_id {
+                affected.push(jid.clone())
+            }
+        }
+    }
+    for i in 0u64..affected.len() {
+        let jid = affected[i]
+        if b.by_job.remove(jid) is .Some(fl) {
+            fl.done = true
+            if fl.error.is_empty() {
+                fl.error = "node_deleted"
+            }
+            b.by_job.insert(jid.clone(), move fl)
+        }
+    }
+}
+
+pub fn TunnelBroker.reap_stale(mut b: TunnelBroker, now_ms: i64, max_idle_ms: i64) {
+    // 1. Reap flights in by_job whose idle duration exceeds max_idle_ms.
+    let stale_jobs: Vec<str> = []
+    let job_keys = b.by_job.keys_view()
+    for i in 0u64..job_keys.len() {
+        let jid = job_keys[i]
+        if b.by_job.get_view(jid) is .Some(fl) {
+            let last = if fl.last_activity_ms > 0 { fl.last_activity_ms } else { fl.created_ms }
+            if (now_ms - last) > max_idle_ms {
+                stale_jobs.push(jid.clone())
+            }
+        }
+    }
+    for i in 0u64..stale_jobs.len() {
+        let jid = stale_jobs[i]
+        if b.by_job.remove(jid) is .Some(fl) {
+            let _ = b.req_to_job.remove(fl.request_id)
+        }
+    }
+
+    // 2. Drop queued jobs whose flight is missing (including ones just reaped above).
+    let node_keys_raw = b.queues.keys_view()
+    let node_keys: Vec<str> = []
+    for i in 0u64..node_keys_raw.len() {
+        node_keys.push(node_keys_raw[i].clone())
+    }
+    for i in 0u64..node_keys.len() {
+        let nid = node_keys[i]
+        if b.queues.remove(nid) is .Some(q) {
+            let kept: Vec<collective.core.TunnelJob> = []
+            for j in 0u64..q.len() {
+                if b.by_job.get_view(q[j].job_id) is .Some(_) {
+                    kept.push(q[j].clone())
+                }
+            }
+            if !kept.is_empty() {
+                b.queues.insert(nid.clone(), move kept)
+            }
+        }
+    }
+
+    // 3. Clean any req_to_job entries pointing to missing by_job entries.
+    let orphan_reqs: Vec<u64> = []
+    let req_keys = b.req_to_job.keys_view()
+    for i in 0u64..req_keys.len() {
+        let rid = req_keys[i]
+        if b.req_to_job.lookup(rid) is .Some(jid) {
+            if b.by_job.get_view(jid) is .None {
+                orphan_reqs.push(rid)
+            }
+        }
+    }
+    for i in 0u64..orphan_reqs.len() {
+        let _ = b.req_to_job.remove(orphan_reqs[i])
+    }
+}
+
 pub fn TunnelBroker.cleanup_request(mut b: TunnelBroker, request_id: u64) {
     if b.req_to_job.remove(request_id) is .Some(jid) {
-        let _ = b.by_job.remove(jid)
+        if b.by_job.remove(jid) is .Some(fl) {
+            remove_job_from_queue(mut b, fl.node_id, jid)
+        }
     }
 }

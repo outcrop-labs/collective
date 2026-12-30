@@ -5,7 +5,11 @@ const THEME_KEY = 'collective_theme';
 const enc = new TextEncoder();
 const wasmDec = new TextDecoder();
 
+let wasmModule;
 let wasm = null;
+let lastRecovery = -Infinity;
+let streamGeneration = 0;
+let activeStream = null;
 let handle = 0n;
 let prevSig = {
   screen: '',
@@ -77,6 +81,23 @@ function formIdentity(form) {
 }
 
 function callWasm(fnName, inputObj) {
+  if (!wasm) return null;
+  try {
+    return invokeWasm(fnName, inputObj);
+  } catch (err) {
+    // A trapped Blood instance is retired, including its allocator.
+    wasm = null;
+    cancelStream();
+    showFault(err);
+    if (performance.now() - lastRecovery > 5000) {
+      lastRecovery = performance.now();
+      try { startInstance(); } catch (failure) { showFault(failure); }
+    }
+    return null;
+  }
+}
+
+function invokeWasm(fnName, inputObj) {
   const e = wasm.exports;
   let inPtr = 0;
   let inLen = 0;
@@ -112,6 +133,17 @@ function callWasm(fnName, inputObj) {
 
 // Keep non-secret edits while their tab panel is unmounted.
 const sectionDrafts = new Set(['update_profile|', 'playground_defaults|', 'update_instance|']);
+const editableForms = new Set([
+  'update_profile', 'update_instance', 'admin_update_user', 'update_key',
+  'update_node', 'edit_model', 'playground_defaults',
+]);
+
+function isDefaultField(el) {
+  if (el.type === 'checkbox' || el.type === 'radio') return el.checked === el.defaultChecked;
+  if (el.tagName !== 'SELECT') return el.value === el.defaultValue;
+  const option = el.options[el.selectedIndex];
+  return option?.defaultSelected || (el.selectedIndex === 0 && !el.querySelector('[selected]'));
+}
 
 function captureFormDrafts() {
   const next = new Map();
@@ -122,32 +154,23 @@ function captureFormDrafts() {
     const key = formIdentity(form);
     if (!key) continue;
     next.delete(key);
-    const fields = { ...(draftSnapshots.get(key) || {}) };
+    const fields = {};
+    const editing = editableForms.has(form.dataset.form);
     for (const el of form.querySelectorAll('input, textarea, select')) {
       if (el.type === 'hidden' || el.dataset.bind) continue;
       const name = el.getAttribute('name');
       if (!name) continue;
+      if (el.readOnly || (editing && isDefaultField(el))) continue;
+      if (el.type === 'password' && !form.contains(document.activeElement) && form.dataset.form !== 'update_node') continue;
       if (el.type === 'checkbox') {
         fields[name] = el.checked ? '1' : '0';
         continue;
       }
-      // Follow the latest server values unless the user has a local edit.
-      if (form.matches('[data-form="update_profile"], [data-form="update_instance"], [data-form="admin_update_user"], [data-form="update_key"]') && el.value === el.defaultValue) {
-        delete fields[name];
-        continue;
-      }
-      if (el.type === 'password' && !form.contains(document.activeElement)) continue;
       if (el.type === 'radio') {
         fields[name] = { checked: el.checked };
       } else {
         fields[name] = { value: el.value };
       }
-    }
-    for (const cb of form.querySelectorAll('input[type="checkbox"][name]')) {
-      if (cb.dataset && cb.dataset.bind) continue;
-      const name = cb.getAttribute('name');
-      if (!name) continue;
-      fields[name] = cb.checked ? '1' : '0';
     }
     if (Object.keys(fields).length > 0) {
       next.set(key, fields);
@@ -186,6 +209,9 @@ function restoreFormDrafts(snapshot, activeFormKey, activeFieldName, selStart, s
         el.value = entry.value;
       }
     }
+    if (form.dataset.form === 'update_node' && form.elements.clear_upstream_api_key) {
+      form.elements.upstream_api_key.disabled = form.elements.clear_upstream_api_key.checked;
+    }
     if (key === activeFormKey && activeFieldName) {
       const target = form.querySelector(`[name="${CSS.escape(activeFieldName)}"]`);
       if (target) {
@@ -217,7 +243,7 @@ function selectorForTrigger(el) {
 function getFocusableElements(container) {
   if (!container) return [];
   const list = [];
-  for (const el of container.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"])')) {
+  for (const el of container.querySelectorAll('summary, button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"])')) {
     if (el.offsetParent === null && el.getClientRects().length === 0) continue;
     list.push(el);
   }
@@ -246,7 +272,7 @@ function syncOverlayFocus(beforeSig, nextSig) {
   const topOverlay = modal || drawer;
   if (nextSig.modal && nextSig.modal !== beforeSig.modal) {
     const focusables = getFocusableElements(modal);
-    const preferred = modal.querySelector('input:not(:disabled), select:not(:disabled), textarea:not(:disabled), button.btn-primary:not(:disabled)') || focusables[0];
+    const preferred = modal.querySelector('input:not(:disabled):not([readonly]), select:not(:disabled), textarea:not(:disabled), button.btn-primary:not(:disabled)') || focusables[0];
     if (preferred) preferred.focus({ preventScroll: true });
     return;
   }
@@ -269,7 +295,7 @@ function syncOverlayFocus(beforeSig, nextSig) {
 
   if (topOverlay && !topOverlay.contains(document.activeElement)) {
     const focusables = getFocusableElements(topOverlay);
-    const preferred = topOverlay.querySelector('input:not(:disabled), select:not(:disabled), textarea:not(:disabled), button.btn-primary:not(:disabled)') || focusables[0];
+    const preferred = focusables.find(el => el.matches('input, select, textarea, button.btn-primary')) || focusables[0];
     if (preferred) preferred.focus({ preventScroll: true });
   }
 }
@@ -326,6 +352,13 @@ function triggerTransitions(nextSig) {
 }
 
 function applyFrame(frame, clearFormKey = '') {
+  if (!frame) return;
+  const disclosures = new Map();
+  for (const el of root.querySelectorAll('details[data-disclosure]')) {
+    disclosures.set(el.dataset.disclosure, {
+      open: el.open, focused: document.activeElement === el.querySelector('summary'),
+    });
+  }
   const prevWinY = window.scrollY;
   const scrollMap = {};
   const bottomStickMap = {};
@@ -355,6 +388,13 @@ function applyFrame(frame, clearFormKey = '') {
   root.style.setProperty('--anim-offset', `-${Math.floor(performance.now() % 24000)}ms`);
 
   root.innerHTML = frame.html;
+  for (const el of root.querySelectorAll('details[data-disclosure]')) {
+    const saved = disclosures.get(el.dataset.disclosure);
+    if (saved) {
+      el.open = saved.open;
+      if (saved.focused) el.querySelector('summary').focus({ preventScroll: true });
+    }
+  }
 
   window.scrollTo(0, prevWinY);
   const msgCountAfter = root.querySelectorAll('.msg').length;
@@ -411,13 +451,16 @@ function applyFrame(frame, clearFormKey = '') {
 }
 
 function sendEvent(ev) {
+  if (ev.kind === 'action' && ['clear_chat', 'stop_stream', 'logout'].includes(ev.name)) cancelStream();
   const frame = callWasm('ui_event', ev);
+  if (!frame) return;
   const acceptedChat =
     ev.kind === 'submit' &&
     ev.name === 'playground_send' &&
     Array.isArray(frame.cmds) &&
     frame.cmds.some((c) => c.kind === 'stream_chat');
-  applyFrame(frame, acceptedChat ? 'playground_send|' : '');
+  const savedDefaults = ev.name === 'playground_defaults' && frame.cmds.some(c => c.kind === 'save_pref');
+  applyFrame(frame, acceptedChat ? 'playground_send|' : savedDefaults ? 'playground_defaults|' : '');
 }
 
 function sendResponse(tag, status, body) {
@@ -425,6 +468,8 @@ function sendResponse(tag, status, body) {
   if (status >= 200 && status < 300) {
     if (['update_profile', 'change_password', 'update_instance'].includes(tag)) {
       clearKey = `${tag}|`;
+    } else if (tag === 'node_updated') {
+      clearKey = 'update_node|';
     } else if (tag === 'user_updated') {
       clearKey = 'admin_update_user|';
     } else if (tag === 'user_password_reset') {
@@ -437,11 +482,14 @@ function sendResponse(tag, status, body) {
 }
 
 async function runCommand(cmd) {
+  const instance = wasm;
   if (cmd.kind === 'save_token') {
+    cancelStream();
     safeStorageSet(TOKEN_KEY, cmd.text || '');
     return;
   }
   if (cmd.kind === 'clear_token') {
+    cancelStream();
     safeStorageRemove(TOKEN_KEY);
     draftSnapshots = new Map();
     return;
@@ -457,7 +505,7 @@ async function runCommand(cmd) {
   }
   if (cmd.kind === 'toast_timer') {
     const seq = cmd.tag || '';
-    setTimeout(() => sendEvent({ kind: 'action', name: 'clear_toast', arg: seq, value: '', fields: {} }), 3600);
+    setTimeout(() => instance === wasm && sendEvent({ kind: 'action', name: 'clear_toast', arg: seq, value: '', fields: {} }), 3600);
     return;
   }
   if (cmd.kind === 'copy') {
@@ -475,9 +523,10 @@ async function runCommand(cmd) {
         body: cmd.body ? cmd.body : undefined,
       });
       const text = await res.text();
-      if (tok && tok !== safeStorageGet(TOKEN_KEY)) return;
+      if (instance !== wasm || tok !== safeStorageGet(TOKEN_KEY)) return;
       sendResponse(cmd.tag, res.status, text);
     } catch (err) {
+      if (instance !== wasm || tok !== safeStorageGet(TOKEN_KEY)) return;
       sendResponse(cmd.tag, 0, JSON.stringify({ message: String(err) }));
     }
     return;
@@ -487,62 +536,90 @@ async function runCommand(cmd) {
   }
 }
 
+function cancelStream() {
+  streamGeneration++;
+  activeStream?.abort();
+  activeStream = null;
+}
+
+function chatError(data) {
+  const error = data?.error ?? data;
+  return typeof error === 'string' ? error : error?.message || 'Request failed';
+}
+
 async function runStreamChat(cmd) {
+  cancelStream();
+  const generation = streamGeneration;
+  const controller = new AbortController();
+  activeStream = controller;
+  const tok = safeStorageGet(TOKEN_KEY);
+  const current = () => generation === streamGeneration && tok === safeStorageGet(TOKEN_KEY);
   const headers = { 'Content-Type': 'application/json' };
-  const tok = safeStorageGet(TOKEN_KEY, '');
-  if (tok) headers['Authorization'] = `Bearer ${tok}`;
+  if (tok) headers.Authorization = `Bearer ${tok}`;
   const t0 = performance.now();
   try {
-    const res = await fetch(cmd.url, { method: 'POST', headers, body: cmd.body });
-    const nodeName = res.headers.get('X-Collective-Node') || '';
+    const res = await fetch(cmd.url, { method: 'POST', headers, body: cmd.body, signal: controller.signal });
+    if (!current()) return;
+    const node = res.headers.get('X-Collective-Node') || '';
     if (!res.ok) {
-      const errText = await res.text();
-      sendEvent({ kind: 'stream_error', value: `HTTP ${res.status}: ${errText}`, name: '', arg: '', fields: {} });
-      return;
+      let message = await res.text();
+      try { message = chatError(JSON.parse(message)); } catch (_) {}
+      throw new Error(`HTTP ${res.status}: ${message || res.statusText}`);
     }
-    const ct = res.headers.get('Content-Type') || '';
-    if (ct.includes('text/event-stream') && res.body) {
+
+    let received = false;
+    const emit = data => {
+      if (!current()) return;
+      if (data?.error) throw new Error(chatError(data));
+      const choice = data?.choices?.[0];
+      const part = choice?.delta ?? choice?.message;
+      const content = part?.content ?? choice?.text ?? '';
+      const reasoning = part?.reasoning_content ?? part?.reasoning ?? '';
+      const value = typeof content === 'string' ? content : '';
+      const trace = typeof reasoning === 'string' ? reasoning : '';
+      if (value || trace) {
+        received = true;
+        sendEvent({ kind: 'stream_chunk', arg: node, value, fields: { reasoning: trace } });
+      }
+    };
+
+    if (res.headers.get('Content-Type')?.includes('text/event-stream') && res.body) {
       const reader = res.body.getReader();
-      const streamDec = new TextDecoder();
-      let buf = '';
-      const processSseLine = (rawLine) => {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) return;
-        const payload = line.slice(5).trim();
-        if (payload === '[DONE]') return;
-        try {
-          const obj = JSON.parse(payload);
-          const delta = obj.choices?.[0]?.delta?.content || obj.choices?.[0]?.text || '';
-          if (delta) sendEvent({ kind: 'stream_chunk', name: '', arg: nodeName, value: delta, fields: {} });
-        } catch (_) {}
-      };
-      while (true) {
+      const decoder = new TextDecoder();
+      let buffer = '';
+      read: while (current()) {
         const { done, value } = await reader.read();
-        if (done) {
-          buf += streamDec.decode();
-          break;
+        if (!current()) return;
+        buffer += decoder.decode(value, { stream: !done });
+        const lines = buffer.split('\n');
+        buffer = done ? '' : lines.pop();
+        for (const raw of lines) {
+          const line = raw.trim();
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (payload === '[DONE]') {
+            reader.cancel().catch(() => {});
+            break read;
+          }
+          if (payload) emit(JSON.parse(payload));
         }
-        buf += streamDec.decode(value, { stream: true });
-        const lines = buf.split('\n');
-        buf = lines.pop() || '';
-        for (const rawLine of lines) {
-          processSseLine(rawLine);
-        }
+        if (done) break;
       }
-      if (buf.trim()) {
-        processSseLine(buf);
-      }
-      const elapsed = Math.round(performance.now() - t0);
-      sendEvent({ kind: 'stream_done', name: '', arg: nodeName, value: String(elapsed), fields: {} });
     } else {
-      const data = await res.json();
-      const content = data.choices?.[0]?.message?.content || data.choices?.[0]?.text || JSON.stringify(data);
+      emit(await res.json());
+    }
+    if (current()) {
+      if (!received) throw new Error('The model returned an empty response');
       const elapsed = Math.round(performance.now() - t0);
-      sendEvent({ kind: 'stream_chunk', name: '', arg: nodeName, value: content, fields: {} });
-      sendEvent({ kind: 'stream_done', name: '', arg: nodeName, value: String(elapsed), fields: {} });
+      sendEvent({ kind: 'stream_done', arg: node, value: String(elapsed) });
     }
   } catch (err) {
-    sendEvent({ kind: 'stream_error', name: '', arg: '', value: String(err), fields: {} });
+    if (current()) {
+      controller.abort();
+      sendEvent({ kind: 'stream_error', value: err.message || String(err) });
+    }
+  } finally {
+    if (activeStream === controller) activeStream = null;
   }
 }
 
@@ -589,6 +666,10 @@ root.addEventListener('input', (ev) => {
 });
 
 root.addEventListener('change', (ev) => {
+  if (ev.target.name === 'clear_upstream_api_key') {
+    ev.target.form.elements.upstream_api_key.disabled = ev.target.checked;
+    return;
+  }
   const el = ev.target && ev.target.closest ? ev.target.closest('[data-bind]') : null;
   // Replacing a focused text input can fire change during the input redraw.
   // Its value already went through the input handler above.
@@ -600,6 +681,11 @@ root.addEventListener('submit', (ev) => {
   const form = ev.target && ev.target.closest ? ev.target.closest('form[data-form]') : null;
   if (!form) return;
   ev.preventDefault();
+  if (form.dataset.form === 'playground_send') {
+    if (!form.querySelector('button[type="submit"]:enabled')) return;
+    const params = root.querySelector('.pg-params');
+    if (params && !params.reportValidity()) return;
+  }
   const fkey = formIdentity(form);
   const saved = draftSnapshots.get(fkey);
   const fields = {};
@@ -695,15 +781,24 @@ document.addEventListener('keydown', (ev) => {
   }
 });
 
-async function boot() {
-  const res = await fetch('/assets/collective_ui.wasm');
-  const bytes = await res.arrayBuffer();
-  const inst = await WebAssembly.instantiate(bytes, {});
-  wasm = inst.instance;
-  if (typeof wasm.exports.__wasm_call_ctors === 'function') {
-    wasm.exports.__wasm_call_ctors();
+function showFault(err) {
+  const screen = document.createElement('div');
+  screen.className = 'boot-screen';
+  const mark = document.createElement('div');
+  mark.className = 'boot-mark';
+  mark.textContent = `Relay fault · ${String(err)}`;
+  screen.append(mark);
+  root.replaceChildren(screen);
+}
+
+function startInstance() {
+  draftSnapshots.clear();
+  const instance = new WebAssembly.Instance(wasmModule, {});
+  if (typeof instance.exports.__wasm_call_ctors === 'function') {
+    instance.exports.__wasm_call_ctors();
   }
-  handle = wasm.exports.ui_create();
+  handle = instance.exports.ui_create();
+  wasm = instance;
   const savedToken = safeStorageGet(TOKEN_KEY, '');
   const advPref = safeStorageGet(PREF_PREFIX + 'advanced_mode', '0');
   sendEvent({
@@ -715,6 +810,18 @@ async function boot() {
   });
 }
 
-boot().catch((err) => {
-  root.innerHTML = `<div class="boot-screen"><div class="boot-plate"><div class="boot-mark">RELAY FAULT: ${String(err)}</div></div></div>`;
+async function boot() {
+  const res = await fetch('/assets/collective_ui.wasm');
+  if (!res.ok) throw new Error(`Could not load the UI (HTTP ${res.status})`);
+  wasmModule = await WebAssembly.compile(await res.arrayBuffer());
+  startInstance();
+}
+
+window.addEventListener('storage', ev => {
+  if ((ev.key === TOKEN_KEY || ev.key === null) && ev.storageArea === localStorage) {
+    cancelStream();
+    location.reload();
+  }
 });
+
+boot().catch(showFault);

@@ -112,7 +112,7 @@
             type="search"
             id="doc-search"
             class="search-input"
-            placeholder="Filter routes, scopes, config..."
+            placeholder="Search docs…"
             autocomplete="off"
             spellcheck="false"
             aria-label="Search sections, endpoints, scopes, and config keys"
@@ -215,7 +215,7 @@
               <span class="led led-err" aria-hidden="true"></span>
               <span>THE RELAY // SYSTEM SPECIFICATION</span>
             </span>
-            <span class="version-chip">RELEASE v0.2.0 · MITNC-1.0</span>
+            <span class="version-chip">RELEASE v0.2.1 · MITNC-1.0</span>
           </div>
 
           <h1 class="hero-title" id="hero-heading">SEIZE THE MEANS OF COMPUTE.</h1>
@@ -272,7 +272,7 @@
                 <span class="badge">crates/server</span>
               </div>
               <p>
-                Native Blood HTTP/1.1 + live SSE reverse-proxy (<code>pkg/http</code>, <code>PipeLane.Live</code>) hosting the OpenAI data plane, RBAC management REST API, outbound tunnel broker, embedded SQLite 3 (<code>bsqlite</code>) ledger, GCRA token-bucket limiters (<code>ratelimit</code>), and static WASM UI assets.
+                Native Blood HTTP/1.1 + live SSE reverse-proxy (<code>pkg/http</code>, <code>PipeLane.Live</code>) hosting the OpenAI data plane, RBAC management REST API, outbound tunnel broker, embedded SQLite 3 (<code>bsqlite</code> in <code>WAL</code> mode with <code>busy_timeout</code> and <code>foreign_keys</code>), GCRA token-bucket limiters (<code>ratelimit</code>), and static WASM UI assets.
               </p>
             </article>
 
@@ -282,7 +282,7 @@
                 <span class="badge">crates/agent</span>
               </div>
               <p>
-                Native Blood outbound NAT-piercing tunnel daemon. Connects outbound from home GPU rigs to the hub over HTTPS/HTTP without port forwarding, auto-discovers local models, streams inference payloads, and ships live <code>nvidia-smi</code> VRAM, utilization, and thermal stats.
+                Native Blood outbound NAT-piercing tunnel daemon. Connects outbound from home GPU rigs to the hub over HTTPS/HTTP without port forwarding, serves one or more local backends with optional bearer auth, streams SSE chunks incrementally, and ships live NVIDIA (<code>nvidia-smi</code>) and AMD ROCm (<code>amd-smi</code> / <code>rocm-smi</code>) VRAM, utilization, and thermal stats.
               </p>
             </article>
 
@@ -356,9 +356,9 @@
 
                 <rect x="276" y="164" width="248" height="54" fill="var(--paper)" stroke="var(--line)" stroke-width="1"/>
                 <rect x="276" y="164" width="4" height="54" fill="var(--ok)"/>
-                <text x="290" y="184" fill="var(--ok)" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600">SQLite 3 WAL (bsqlite)</text>
+                <text x="290" y="184" fill="var(--ok)" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600">SQLite 3 WAL · foreign_keys</text>
                 <text x="290" y="200" fill="var(--secondary)" font-family="IBM Plex Mono, monospace" font-size="10">users · keys · nodes · gpus · usage</text>
-                <text x="290" y="212" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">Argon2id · BLAKE2s-256 · Ed25519</text>
+                <text x="290" y="212" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">busy_timeout · Argon2id · Ed25519</text>
 
                 <!-- Backends & Federation Column -->
                 <rect x="600" y="18" width="224" height="84" fill="var(--paper)" stroke="var(--line)" stroke-width="1.5"/>
@@ -373,7 +373,7 @@
                 <text x="614" y="134" fill="var(--warn)" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600">OUTBOUND AGENT TUNNEL</text>
                 <text x="614" y="153" fill="var(--ink)" font-family="Tektur, sans-serif" font-size="13.5" font-weight="700">collective-agent (NAT)</text>
                 <text x="614" y="171" fill="var(--secondary)" font-family="IBM Plex Mono, monospace" font-size="10">/tunnel/v1/heartbeat · next</text>
-                <text x="614" y="188" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">nvidia-smi VRAM + local /v1</text>
+                <text x="614" y="188" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">NVIDIA / AMD ROCm + local /v1</text>
 
                 <rect x="600" y="218" width="224" height="78" fill="var(--paper)" stroke="var(--line)" stroke-width="1.5"/>
                 <rect x="600" y="218" width="4" height="78" fill="var(--signal)"/>
@@ -444,7 +444,7 @@ BLOOD_CC=clang-22 ./build.sh
               <button type="button" class="copy-btn" data-copy>Copy</button>
             </div>
             <pre><code>============================================================
-  COLLECTIVE v0.2.0 — SEIZE THE MEANS OF COMPUTE
+  COLLECTIVE v0.2.1 — SEIZE THE MEANS OF COMPUTE
 ------------------------------------------------------------
   LISTEN   : http://0.0.0.0:8080
   OPENAI   : http://localhost:8080/v1
@@ -457,12 +457,12 @@ BLOOD_CC=clang-22 ./build.sh
             For unattended or containerized deployments, set both <code>COLLECTIVE_ADMIN_USER</code> and <code>COLLECTIVE_ADMIN_PASS</code> before first boot. If the database has zero users, the server automatically hashes the password with Argon2id and creates the founder <code>admin</code> account without requiring interactive setup.
           </p>
 
-          <h3 id="configuration" data-section="configuration" data-search-item data-search-kind="Section" data-search-title="collective.toml & Environment Variables" data-search-keywords="collective.toml COLLECTIVE_PORT COLLECTIVE_DB COLLECTIVE_ASSETS_DIR COLLECTIVE_NAME COLLECTIVE_SLUG COLLECTIVE_PUBLIC_URL COLLECTIVE_SETUP_TOKEN COLLECTIVE_ADMIN_USER COLLECTIVE_ADMIN_PASS">
+          <h3 id="configuration" data-section="configuration" data-search-item data-search-kind="Section" data-search-title="collective.toml & Environment Variables" data-search-keywords="collective.toml COLLECTIVE_CONFIG COLLECTIVE_HOST COLLECTIVE_PORT COLLECTIVE_DB COLLECTIVE_ASSETS_DIR COLLECTIVE_NAME COLLECTIVE_SLUG COLLECTIVE_PUBLIC_URL COLLECTIVE_SETUP_TOKEN COLLECTIVE_ADMIN_USER COLLECTIVE_ADMIN_PASS COLLECTIVE_SESSION_TTL_HOURS COLLECTIVE_DEFAULT_STRATEGY COLLECTIVE_MAX_FALLBACKS COLLECTIVE_UPSTREAM_TIMEOUT_MS COLLECTIVE_STALE_NODE_SECONDS COLLECTIVE_TRUSTED_PROXIES COLLECTIVE_ALLOW_PRIVATE_NODES COLLECTIVE_BACKEND_KEY">
             <code>collective.toml</code> &amp; Environment Variables <a class="anchor-link" href="#configuration" aria-label="Permalink to Configuration">#</a>
           </h3>
 
           <p>
-            Copy <code>collective.toml.example</code> to <code>collective.toml</code> for file-based configuration, or pass <code>COLLECTIVE_*</code> environment variables directly to <code>collective-server</code> and <code>collective-agent</code>.
+            Copy <code>collective.toml.example</code> to <code>collective.toml</code> (or point <code>COLLECTIVE_CONFIG</code> at a custom file path) for file-based configuration. <strong>Precedence:</strong> <code>collective-server</code> loads built-in defaults first, applies <code>collective.toml</code> when present, and lets explicit <code>COLLECTIVE_*</code> environment variables override any file setting. The embedded SQLite database automatically configures <code>PRAGMA journal_mode=WAL</code>, <code>PRAGMA busy_timeout</code>, and <code>PRAGMA foreign_keys=ON</code> on startup.
           </p>
 
           <div class="code-frame">
@@ -479,18 +479,23 @@ public_url = <span class="tok-s">"http://localhost:8080"</span>
 host = <span class="tok-s">"0.0.0.0"</span>
 port = <span class="tok-n">8080</span>
 db_path = <span class="tok-s">"./collective.db"</span>
+assets_dir = <span class="tok-s">"./assets"</span>
+trusted_proxies = []
+allow_private_nodes = <span class="tok-k">true</span>
 
 <span class="tok-k">[security]</span>
 <span class="tok-c"># Optional headless founder bootstrap when DB has zero users.</span>
 <span class="tok-c"># If unset, a one-time founder setup token is printed to stdout.</span>
 <span class="tok-c"># admin_user = "founder"</span>
 <span class="tok-c"># admin_pass = "change-me"</span>
+<span class="tok-c"># setup_token = "COL-XXXX-XXXX-XXXX"</span>
 session_ttl_hours = <span class="tok-n">168</span>
 
 <span class="tok-k">[routing]</span>
 default_strategy = <span class="tok-s">"balanced"</span>
 max_fallbacks = <span class="tok-n">3</span>
-upstream_timeout_ms = <span class="tok-n">120000</span></code></pre>
+upstream_timeout_ms = <span class="tok-n">120000</span>
+stale_node_seconds = <span class="tok-n">60</span></code></pre>
           </div>
 
           <h4>Server &amp; Agent Environment Variables</h4>
@@ -505,59 +510,113 @@ upstream_timeout_ms = <span class="tok-n">120000</span></code></pre>
                 </tr>
               </thead>
               <tbody>
+                <tr id="cfg-config" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_CONFIG" data-search-keywords="collective.toml config file path precedence">
+                  <td class="nowrap"><code>COLLECTIVE_CONFIG</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">./collective.toml</td>
+                  <td>Path to the TOML configuration file loaded before <code>COLLECTIVE_*</code> environment variable overrides are applied.</td>
+                </tr>
+                <tr id="cfg-host" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_HOST" data-search-keywords="host bind address server 0.0.0.0">
+                  <td class="nowrap"><code>COLLECTIVE_HOST</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">0.0.0.0</td>
+                  <td>Bind address for the HTTP listener (corresponds to <code>[server].host</code> in <code>collective.toml</code>).</td>
+                </tr>
                 <tr id="cfg-port" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_PORT" data-search-keywords="port listen http server 8080">
                   <td class="nowrap"><code>COLLECTIVE_PORT</code></td>
                   <td><span class="badge">server</span></td>
                   <td class="mono">8080</td>
-                  <td>TCP port bound on <code>0.0.0.0</code> for HTTP/1.1 &amp; SSE traffic.</td>
+                  <td>TCP port bound for HTTP/1.1 &amp; SSE traffic (corresponds to <code>[server].port</code>).</td>
                 </tr>
-                <tr id="cfg-db" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_DB" data-search-keywords="db_path sqlite database file COLLECTIVE_DB_PATH">
+                <tr id="cfg-db" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_DB" data-search-keywords="db_path sqlite database file wal busy_timeout foreign_keys">
                   <td class="nowrap"><code>COLLECTIVE_DB</code></td>
                   <td><span class="badge">server</span></td>
                   <td class="mono">./collective.db</td>
-                  <td>Path to the embedded SQLite 3 database file (corresponds to <code>[server].db_path</code> in <code>collective.toml</code>). Set to <code>/data/collective.db</code> on persistent volumes.</td>
+                  <td>Path to the embedded SQLite 3 database file (<code>[server].db_path</code>), opened with <code>WAL</code>, <code>busy_timeout</code>, and <code>foreign_keys</code> enabled. Set to <code>/data/collective.db</code> on persistent volumes.</td>
                 </tr>
-                <tr id="cfg-assets" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_ASSETS_DIR" data-search-keywords="assets wasm ui directory">
+                <tr id="cfg-assets" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_ASSETS_DIR" data-search-keywords="assets wasm ui directory assets_dir">
                   <td class="nowrap"><code>COLLECTIVE_ASSETS_DIR</code></td>
                   <td><span class="badge">server</span></td>
                   <td class="mono">./assets</td>
-                  <td>Directory containing <code>index.html</code>, <code>style.css</code>, <code>boot.js</code>, and <code>collective_ui.wasm</code>.</td>
+                  <td>Directory containing <code>index.html</code>, <code>style.css</code>, <code>boot.js</code>, and <code>collective_ui.wasm</code> (<code>[server].assets_dir</code>).</td>
+                </tr>
+                <tr id="cfg-trusted-proxies" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_TRUSTED_PROXIES" data-search-keywords="trusted_proxies x-forwarded-for x-real-ip allowed_ips spoofing reverse proxy">
+                  <td class="nowrap"><code>COLLECTIVE_TRUSTED_PROXIES</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">(empty)</td>
+                  <td>Comma-separated socket peer IPs (or TOML list <code>[server].trusted_proxies</code>) trusted to supply <code>X-Forwarded-For</code> / <code>X-Real-IP</code> for <code>allowed_ips</code> evaluation. Untrusted peers are matched strictly by socket IP.</td>
+                </tr>
+                <tr id="cfg-allow-private-nodes" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_ALLOW_PRIVATE_NODES" data-search-keywords="allow_private_nodes ssrf rfc1918 loopback lan tailscale">
+                  <td class="nowrap"><code>COLLECTIVE_ALLOW_PRIVATE_NODES</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">true</td>
+                  <td>Controls whether direct node URLs may target loopback or RFC1918/private addresses (<code>[server].allow_private_nodes</code>). Set to <code>false</code> on public multi-tenant hubs.</td>
                 </tr>
                 <tr id="cfg-name" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_NAME" data-search-keywords="instance name display title">
                   <td class="nowrap"><code>COLLECTIVE_NAME</code></td>
                   <td><span class="badge">server</span></td>
                   <td class="mono">Collective</td>
-                  <td>Initial display name stored in <code>instance_config</code> on first boot (editable later via <code>PATCH /api/v1/instance</code>).</td>
+                  <td>Initial display name stored in <code>instance_config</code> on first boot (<code>[instance].name</code>; editable later via <code>PATCH /api/v1/instance</code>).</td>
                 </tr>
                 <tr id="cfg-slug" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_SLUG" data-search-keywords="federation slug identifier">
                   <td class="nowrap"><code>COLLECTIVE_SLUG</code></td>
                   <td><span class="badge">server</span></td>
                   <td class="mono">outcrop-labs</td>
-                  <td>Unique federation slug identifying this collective to peered instances.</td>
+                  <td>Unique federation slug identifying this collective to peered instances (<code>[instance].slug</code>).</td>
                 </tr>
                 <tr id="cfg-url" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_PUBLIC_URL" data-search-keywords="public_url base url https">
                   <td class="nowrap"><code>COLLECTIVE_PUBLIC_URL</code></td>
                   <td><span class="badge">server</span></td>
                   <td class="mono">http://localhost:$port</td>
-                  <td>Advertised external base URL (used for the <code>/v1</code> OpenAI endpoint display and federation peering).</td>
+                  <td>Advertised external base URL (<code>[instance].public_url</code>), used for the <code>/v1</code> OpenAI endpoint display and federation peering.</td>
                 </tr>
-                <tr id="cfg-setup-token" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_SETUP_TOKEN" data-search-keywords="founder setup token bootstrap COL">
+                <tr id="cfg-setup-token" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_SETUP_TOKEN" data-search-keywords="founder setup token bootstrap COL setup_token">
                   <td class="nowrap"><code>COLLECTIVE_SETUP_TOKEN</code></td>
                   <td><span class="badge">server</span></td>
                   <td class="mono">random COL-…</td>
-                  <td>Deterministic one-time founder setup token for first-boot registration via <code>/api/v1/auth/setup</code>.</td>
+                  <td>Deterministic one-time founder setup token (<code>[security].setup_token</code>) for first-boot registration via <code>/api/v1/auth/setup</code>.</td>
                 </tr>
-                <tr id="cfg-admin-user" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_ADMIN_USER" data-search-keywords="bootstrap admin username headless">
+                <tr id="cfg-admin-user" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_ADMIN_USER" data-search-keywords="bootstrap admin username headless admin_user">
                   <td class="nowrap"><code>COLLECTIVE_ADMIN_USER</code></td>
                   <td><span class="badge">server</span></td>
                   <td class="mono">(empty)</td>
-                  <td>Optional headless bootstrap admin username (requires <code>COLLECTIVE_ADMIN_PASS</code>; only runs when DB has 0 users).</td>
+                  <td>Optional headless bootstrap admin username (<code>[security].admin_user</code>; requires <code>COLLECTIVE_ADMIN_PASS</code>; only runs when DB has 0 users).</td>
                 </tr>
-                <tr id="cfg-admin-pass" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_ADMIN_PASS" data-search-keywords="bootstrap admin password headless">
+                <tr id="cfg-admin-pass" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_ADMIN_PASS" data-search-keywords="bootstrap admin password headless admin_pass">
                   <td class="nowrap"><code>COLLECTIVE_ADMIN_PASS</code></td>
                   <td><span class="badge">server</span></td>
                   <td class="mono">(empty)</td>
-                  <td>Password for the headless bootstrap founder account (Argon2id hashed; minimum 6 characters).</td>
+                  <td>Password for the headless bootstrap founder account (<code>[security].admin_pass</code>; Argon2id hashed; minimum 6 characters).</td>
+                </tr>
+                <tr id="cfg-session-ttl" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_SESSION_TTL_HOURS" data-search-keywords="session_ttl_hours session expiry bearer ttl">
+                  <td class="nowrap"><code>COLLECTIVE_SESSION_TTL_HOURS</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">168</td>
+                  <td>Session bearer token lifetime in hours (<code>[security].session_ttl_hours</code>; default 7 days).</td>
+                </tr>
+                <tr id="cfg-default-strategy" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_DEFAULT_STRATEGY" data-search-keywords="default_strategy balanced lowest_latency priority random routing">
+                  <td class="nowrap"><code>COLLECTIVE_DEFAULT_STRATEGY</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">balanced</td>
+                  <td>Cluster default candidate ranking strategy (<code>[routing].default_strategy</code>): <code>balanced</code>, <code>lowest_latency</code>, <code>priority</code>, or <code>random</code>.</td>
+                </tr>
+                <tr id="cfg-max-fallbacks" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_MAX_FALLBACKS" data-search-keywords="max_fallbacks failover retry attempts routing">
+                  <td class="nowrap"><code>COLLECTIVE_MAX_FALLBACKS</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">3</td>
+                  <td>Maximum candidate failover attempts per request on <code>429</code>/<code>5xx</code>/connection errors (<code>[routing].max_fallbacks</code>).</td>
+                </tr>
+                <tr id="cfg-upstream-timeout" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_UPSTREAM_TIMEOUT_MS" data-search-keywords="upstream_timeout_ms timeout milliseconds inference">
+                  <td class="nowrap"><code>COLLECTIVE_UPSTREAM_TIMEOUT_MS</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">120000</td>
+                  <td>Upstream inference request timeout in milliseconds (<code>[routing].upstream_timeout_ms</code>).</td>
+                </tr>
+                <tr id="cfg-stale-node" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_STALE_NODE_SECONDS" data-search-keywords="stale_node_seconds heartbeat offline threshold tunnel">
+                  <td class="nowrap"><code>COLLECTIVE_STALE_NODE_SECONDS</code></td>
+                  <td><span class="badge">server</span></td>
+                  <td class="mono">60</td>
+                  <td>Seconds without a heartbeat before a tunnel node is considered offline and excluded from routing (<code>[routing].stale_node_seconds</code>).</td>
                 </tr>
                 <tr id="cfg-hub" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_HUB" data-search-keywords="agent hub url --hub">
                   <td class="nowrap"><code>COLLECTIVE_HUB</code></td>
@@ -565,17 +624,23 @@ upstream_timeout_ms = <span class="tok-n">120000</span></code></pre>
                   <td class="mono">(required)</td>
                   <td>Target hub URL for <code>collective-agent</code> (overridden by <code>--hub</code>).</td>
                 </tr>
-                <tr id="cfg-agent-token" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_AGENT_TOKEN" data-search-keywords="agent token enrollment ntk agt-col --token">
+                <tr id="cfg-agent-token" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_AGENT_TOKEN" data-search-keywords="agent token enrollment agt-col- --token">
                   <td class="nowrap"><code>COLLECTIVE_AGENT_TOKEN</code></td>
                   <td><span class="badge">agent</span></td>
                   <td class="mono">(required)</td>
-                  <td>Node enrollment / tunnel bearer token (overridden by <code>--token</code>).</td>
+                  <td>Node enrollment / tunnel bearer token (<code>agt-col-…</code>; overridden by <code>--token</code>).</td>
                 </tr>
-                <tr id="cfg-backend" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_BACKEND" data-search-keywords="agent local backend ollama vllm --backend">
+                <tr id="cfg-backend" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_BACKEND" data-search-keywords="agent local backend ollama vllm --backend comma multi-backend /v1">
                   <td class="nowrap"><code>COLLECTIVE_BACKEND</code></td>
                   <td><span class="badge">agent</span></td>
                   <td class="mono">http://127.0.0.1:11434</td>
-                  <td>Local inference backend base URL probed and proxied by <code>collective-agent</code> (overridden by <code>--backend</code>).</td>
+                  <td>One or more comma-separated local inference backend URLs probed and proxied by <code>collective-agent</code> (overridden by repeatable <code>--backend</code>; trailing <code>/v1</code> suffixes are normalized automatically).</td>
+                </tr>
+                <tr id="cfg-backend-key" data-search-item data-search-kind="Config" data-search-title="COLLECTIVE_BACKEND_KEY" data-search-keywords="agent local backend key bearer auth --backend-key">
+                  <td class="nowrap"><code>COLLECTIVE_BACKEND_KEY</code></td>
+                  <td><span class="badge">agent</span></td>
+                  <td class="mono">(empty)</td>
+                  <td>Optional bearer API key sent to authenticated local backends during model discovery and inference proxying (overridden by <code>--backend-key</code>).</td>
                 </tr>
                 <tr id="cfg-build" data-search-item data-search-kind="Config" data-search-title="BLOOD / BLOOD_CC / BLOOD_WASM_LD" data-search-keywords="compiler clang-22 wasm-ld build.sh">
                   <td class="nowrap"><code>BLOOD_CC</code> / <code>BLOOD</code> / <code>BLOOD_WASM_LD</code></td>
@@ -588,22 +653,22 @@ upstream_timeout_ms = <span class="tok-n">120000</span></code></pre>
           </div>
 
           <div class="callout callout-warn">
-            <span class="callout-label"><span class="led led-warn" aria-hidden="true"></span> TLS TERMINATION NOTE</span>
+            <span class="callout-label"><span class="led led-warn" aria-hidden="true"></span> TLS TERMINATION &amp; TRUSTED PROXIES</span>
             <p>
-              Place <code>collective-server</code> behind Caddy, Nginx, Tailscale Serve, Cloudflare Tunnel, or Railway's managed HTTPS edge when exposing your collective to the public internet. Set <code>COLLECTIVE_PUBLIC_URL</code> to the external <code>https://</code> origin.
+              Place <code>collective-server</code> behind Caddy, Nginx, Tailscale Serve, Cloudflare Tunnel, or Railway's managed HTTPS edge when exposing your collective to the public internet. Set <code>COLLECTIVE_PUBLIC_URL</code> to the external <code>https://</code> origin, and add your reverse proxy's socket IP to <code>COLLECTIVE_TRUSTED_PROXIES</code> if you use API key <code>allowed_ips</code> rules.
             </p>
           </div>
         </section>
 
         <!-- SECTION 03: GPU NODES & AGENT TUNNEL -->
-        <section class="doc-section" id="nodes" data-section="nodes" data-search-item data-search-kind="Section" data-search-title="03 GPU Nodes & Agent Tunnel" data-search-keywords="nodes commissioning enrollment token ntk_ agt-col collective-agent tunnel ollama vllm llama.cpp tensorfold sglang">
+        <section class="doc-section" id="nodes" data-section="nodes" data-search-item data-search-kind="Section" data-search-title="03 GPU Nodes & Agent Tunnel" data-search-keywords="nodes commissioning enrollment token agt-col- collective-agent tunnel ollama vllm llama.cpp tensorfold sglang backend-key rocm amd-smi rocm-smi nvidia-smi">
           <div class="section-header">
             <span class="section-index">03 // Compute Fleet</span>
             <h2>GPU Nodes &amp; Agent Tunnel <a class="anchor-link" href="#nodes" aria-label="Permalink to GPU Nodes">#</a></h2>
           </div>
 
           <p>
-            Collective routes inference across any mix of directly reachable inference servers and home GPU rigs operating behind residential NAT or corporate firewalls. Nodes support two visibility scopes: <code>collective</code> (shared across all permitted members) and <code>private</code> (accessible exclusively to the node owner and admins).
+            Collective routes inference across any mix of directly reachable inference servers and home GPU rigs operating behind residential NAT or corporate firewalls. Nodes support two visibility scopes: <code>collective</code> (shared across all permitted members) and <code>private</code> (accessible exclusively to the node owner and admins). Open the <strong>Node</strong> or <strong>Model</strong> edit drawers in the Web Console to tune concurrency, priority, weight, visibility, aliases, context windows, and capabilities live.
           </p>
 
           <div class="card-grid">
@@ -613,7 +678,7 @@ upstream_timeout_ms = <span class="tok-n">120000</span></code></pre>
                 <span class="badge badge-ok">connection_mode: direct</span>
               </div>
               <p>
-                Use when the hub can reach the GPU host over LAN, Tailscale, WireGuard, or HTTPS. Supports optional upstream bearer authentication (<code>upstream_api_key</code>) and one-click model discovery via <code>POST /api/v1/nodes/{id}/discover</code>.
+                Use when the hub can reach the GPU host over LAN, Tailscale, WireGuard, or HTTPS. Supports optional upstream bearer authentication (<code>upstream_api_key</code>), rich model discovery via <code>POST /api/v1/nodes/{id}/discover</code>, automatic stale-model pruning, and private-network policy via <code>COLLECTIVE_ALLOW_PRIVATE_NODES</code>.
               </p>
             </article>
 
@@ -623,25 +688,25 @@ upstream_timeout_ms = <span class="tok-n">120000</span></code></pre>
                 <span class="badge badge-warn">connection_mode: tunnel</span>
               </div>
               <p>
-                Use when the GPU host sits behind NAT with no open inbound ports. Commissioning a tunnel node mints a one-time enrollment token (<code>ntk_…</code> / <code>agt-col-…</code>) stored solely as a BLAKE2s-256 hash.
+                Use when the GPU host sits behind NAT with no open inbound ports. Commissioning a tunnel node mints a one-time enrollment token (<code>agt-col-…</code>) stored solely as a BLAKE2s-256 hash.
               </p>
             </article>
           </div>
 
-          <h3 id="agent-tunnel" data-section="agent-tunnel" data-search-item data-search-kind="Section" data-search-title="Commissioning & collective-agent Reverse Tunnel" data-search-keywords="ntk_ agt-col enrollment token heartbeat /tunnel/v1/next /tunnel/v1/heartbeat nvidia-smi">
+          <h3 id="agent-tunnel" data-section="agent-tunnel" data-search-item data-search-kind="Section" data-search-title="Commissioning & collective-agent Reverse Tunnel" data-search-keywords="agt-col- enrollment token heartbeat /tunnel/v1/next /tunnel/v1/heartbeat nvidia-smi amd-smi rocm-smi backend-key sse include_usage install-agent.sh">
             Commissioning &amp; Outbound Reverse Tunnel <a class="anchor-link" href="#agent-tunnel" aria-label="Permalink to Agent Tunnel">#</a>
           </h3>
 
           <p>
-            Create a tunnel node in the Web UI (<strong>Nodes → Connect node</strong>) or via <code>POST /api/v1/nodes</code> with <code>"connection_mode": "tunnel"</code>. Copy the returned enrollment token immediately — it is shown only once.
+            Create a tunnel node in the Web UI (<strong>Nodes → Connect node</strong>) or via <code>POST /api/v1/nodes</code> with <code>"connection_mode": "tunnel"</code>. Copy the returned <code>agt-col-…</code> enrollment token immediately — it is shown only once.
           </p>
 
           <div class="code-frame">
             <div class="code-head">
-              <span class="code-lang">bash · commission tunnel node &amp; launch collective-agent</span>
+              <span class="code-lang">bash · commission tunnel node, run multi-backend agent, or install systemd service</span>
               <button type="button" class="copy-btn" data-copy>Copy</button>
             </div>
-            <pre><code><span class="tok-c"># 1. Commission a tunnel node on the hub (returns node + one-time token)</span>
+            <pre><code><span class="tok-c"># 1. Commission a tunnel node on the hub (returns node + one-time agt-col-... token)</span>
 curl -sS -X POST https://hub.example.com/api/v1/nodes \
   -H <span class="tok-s">"Authorization: Bearer $SESSION_TOKEN"</span> \
   -H <span class="tok-s">"Content-Type: application/json"</span> \
@@ -655,14 +720,25 @@ curl -sS -X POST https://hub.example.com/api/v1/nodes \
     "visibility": "collective"
   }'</span>
 
-<span class="tok-c"># 2. Run collective-agent on the GPU host (outbound-only reverse tunnel)</span>
+<span class="tok-c"># 2. Run collective-agent on the GPU host (repeatable --backend + optional --backend-key)</span>
 ./bin/collective-agent \
   --hub https://hub.example.com \
-  --token ntk_7f3c9b2e... \
+  --token agt-col-7f3c9b2e... \
   --backend http://127.0.0.1:11434 \
+  --backend http://127.0.0.1:8000/v1 \
+  --backend-key <span class="tok-s">"$LOCAL_BACKEND_KEY"</span> \
   --type ollama \
   --hostname rig-4090-home \
-  --poll-ms 150</code></pre>
+  --poll-ms 150
+
+<span class="tok-c"># 3. Or install as a persistent systemd user service (~/.config/collective/agent.env mode 0600)</span>
+./scripts/install-agent.sh \
+  --hub https://hub.example.com \
+  --token agt-col-7f3c9b2e... \
+  --backend http://127.0.0.1:11434 \
+  --backend-key <span class="tok-s">"$LOCAL_BACKEND_KEY"</span> \
+  --type ollama \
+  --bin ./bin/collective-agent</code></pre>
           </div>
 
           <p>
@@ -670,18 +746,31 @@ curl -sS -X POST https://hub.example.com/api/v1/nodes \
           </p>
 
           <ul>
-            <li><strong><code>POST /tunnel/v1/heartbeat</code> (every 15s):</strong> Probes the local backend (<code>/api/tags</code> or <code>/v1/models</code>) and runs <code>nvidia-smi</code> to publish live GPU index, model name, total/free VRAM (MB), utilization %, temperature (°C), and driver version.</li>
+            <li><strong><code>POST /tunnel/v1/heartbeat</code> (every 15s):</strong> Probes every configured local backend (normalizing trailing <code>/v1</code> suffixes automatically, sending <code>--backend-key</code> / <code>COLLECTIVE_BACKEND_KEY</code> when set, and pruning unloaded models) and performs multi-vendor GPU discovery: <code>nvidia-smi</code> (with UUID deduplication, float temperature parsing, and <code>[N/A]</code> tolerance) plus AMD ROCm (<code>amd-smi</code> / <code>rocm-smi</code>) to publish live GPU index, model name, total/free VRAM (MB), utilization %, temperature (°C), and driver version.</li>
             <li><strong><code>GET /tunnel/v1/next</code>:</strong> Pulls queued inference requests from the hub's <code>TunnelBroker</code> (returns <code>200 OK</code> with a <code>TunnelJob</code> payload, or <code>204 No Content</code> when idle).</li>
-            <li><strong><code>POST /tunnel/v1/jobs/{job_id}/chunk</code>:</strong> Forwards response payload chunks, HTTP status, content type, and extracted <code>prompt_tokens</code> / <code>completion_tokens</code> back into the hub's client SSE or JSON stream.</li>
+            <li><strong><code>POST /tunnel/v1/jobs/{job_id}/chunk</code>:</strong> Streams incremental SSE chunks as tokens arrive (or JSON payloads for non-streaming calls), propagating the upstream HTTP status and <code>Content-Type</code> and performing <code>stream_options.include_usage</code> token accounting for accurate <code>prompt_tokens</code> / <code>completion_tokens</code> billing.</li>
           </ul>
 
-          <h3 id="backends" data-section="backends" data-search-item data-search-kind="Section" data-search-title="Supported Local Backends" data-search-keywords="ollama vllm llama.cpp llama-server tensorfold sglang openai backend">
-            Supported Local Backends <a class="anchor-link" href="#backends" aria-label="Permalink to Local Backends">#</a>
+          <div class="callout">
+            <span class="callout-label">MULTI-BACKEND &amp; AUTHENTICATED LOCAL ENGINES</span>
+            <p>
+              Run Ollama, vLLM, and llama.cpp side by side under a single <code>collective-agent</code> process by repeating <code>--backend</code> (or setting comma-separated URLs in <code>COLLECTIVE_BACKEND</code>). Trailing <code>/v1</code> suffixes are normalized automatically, and <code>--backend-key</code> / <code>COLLECTIVE_BACKEND_KEY</code> attaches a bearer token to discovery and inference calls against protected local backends.
+            </p>
+          </div>
+
+          <h3 id="backends" data-section="backends" data-search-item data-search-kind="Section" data-search-title="Supported Local Backends & Rich Model Discovery" data-search-keywords="ollama vllm llama.cpp llama-server tensorfold sglang openai backend max_model_len context_length context_window /api/show capability routing stale pruning edit drawer">
+            Supported Local Backends &amp; Model Discovery <a class="anchor-link" href="#backends" aria-label="Permalink to Local Backends">#</a>
           </h3>
 
           <p>
             Any inference engine exposing an OpenAI-compatible <code>/v1</code> API works natively with both direct URL nodes and <code>collective-agent</code>. Collective automatically rewrites the outbound JSON <code>"model"</code> field from the cluster's <code>public_model_id</code> alias to each node's <code>upstream_model_id</code> while preserving all sampling parameters, tool definitions, and <code>response_format</code> fields verbatim.
           </p>
+
+          <ul>
+            <li><strong>Rich Context Window Discovery:</strong> Discovery inspects <code>max_model_len</code> (vLLM/SGLang), <code>context_length</code>, <code>capabilities.limits.context_window</code>, and Ollama's <code>POST /api/show</code> metadata to populate accurate model context limits automatically.</li>
+            <li><strong>Endpoint Capability Routing:</strong> Discovered and manually registered models declare supported endpoints (<code>chat</code>, <code>completions</code>, <code>embeddings</code>). The router filters candidates by requested endpoint so embedding checkpoints never receive chat completions and vice versa.</li>
+            <li><strong>Stale-Model Pruning &amp; Edit Drawers:</strong> Models removed or unloaded from an upstream backend are automatically pruned on subsequent discovery or agent heartbeats. Use the Web Console's <strong>Node</strong> and <strong>Model</strong> edit drawers to override context windows, aliases, concurrency caps, priority, weights, or endpoint capabilities at any time.</li>
+          </ul>
 
           <div class="table-wrap">
             <table class="doc-table">
@@ -761,7 +850,7 @@ curl -sS -X POST https://hub.example.com/api/v1/nodes \
             <li><strong>Overview &amp; Audit</strong> shows fleet metrics, quick actions and the searchable audit log.</li>
             <li><strong>Users &amp; Invites</strong> groups the user directory, permission editor and monthly quotas with <strong>Registration Invites</strong>. Select <strong>Mint invite</strong> to issue a code. Copy or revoke existing codes in the table.</li>
             <li><strong>Global Keys</strong> lets operators with <code>keys:manage_all</code> search keys across accounts, inspect scopes and quotas, and rotate secrets.</li>
-            <li><strong>Instance</strong> shows the public endpoint and Ed25519 fingerprint. Operators with <code>instance:manage</code> can save the name, federation slug and public URL.</li>
+            <li><strong>Instance</strong> shows the public endpoint and Ed25519 fingerprint. Operators with <code>instance:manage</code> can save the name, federation slug, and public URL, or download a consistent SQLite snapshot via <code>GET /api/v1/admin/backup</code>.</li>
           </ul>
           <p>
             Only the admin role includes <code>invites:manage</code> by default. To delegate it, open a user in <strong>Admin → Users &amp; Invites</strong> and enable <strong>Custom ACL</strong>. Select <code>invites:manage</code> along with every scope the user should retain. An invite-only operator can open Admin and manage codes. The user directory requires <code>users:manage</code> or <code>usage:read_all</code>.
@@ -903,12 +992,12 @@ curl -sS -X POST https://hub.example.com/api/v1/nodes \
                   <td class="col-center"><span class="grant-no">No</span></td>
                   <td>Read cluster-wide request, latency, TTFT, and token consumption ledgers across all accounts and API keys via <code>GET /api/v1/usage</code>.</td>
                 </tr>
-                <tr id="scope-instance-manage" data-search-item data-search-kind="Scope" data-search-title="instance:manage" data-search-keywords="rbac permission instance config admin summary audit logs">
+                <tr id="scope-instance-manage" data-search-item data-search-kind="Scope" data-search-title="instance:manage" data-search-keywords="rbac permission instance config admin summary audit logs backup sqlite snapshot">
                   <td class="nowrap"><code>instance:manage</code></td>
                   <td class="col-center"><span class="grant-yes">Yes</span></td>
                   <td class="col-center"><span class="grant-no">No</span></td>
                   <td class="col-center"><span class="grant-no">No</span></td>
-                  <td>Edit collective identity (<code>name</code>, <code>slug</code>, <code>public_url</code>) via <code>PATCH /api/v1/instance</code> and read governance audit streams in <code>GET /api/v1/admin/summary</code>.</td>
+                  <td>Edit collective identity (<code>name</code>, <code>slug</code>, <code>public_url</code>) via <code>PATCH /api/v1/instance</code>, download consistent SQLite snapshots via <code>GET /api/v1/admin/backup</code>, and read governance audit streams in <code>GET /api/v1/admin/summary</code>.</td>
                 </tr>
               </tbody>
             </table>
@@ -1060,14 +1149,21 @@ curl -sS https://hub.example.com/api/v1/admin/summary \
                   <td class="mono">0 / 0 (unlimited)</td>
                   <td>Hard cumulative token budgets over rolling/UTC daily and monthly windows. Reset counters on demand via <code>PATCH /api/v1/keys/{id}</code> with <code>"reset_usage": true</code>.</td>
                 </tr>
-                <tr data-search-item data-search-kind="Key Policy" data-search-title="allowed_ips" data-search-keywords="network ip allowlist wildcard firewall">
+                <tr data-search-item data-search-kind="Key Policy" data-search-title="allowed_ips" data-search-keywords="network ip allowlist wildcard firewall trusted_proxies x-forwarded-for spoofing">
                   <td class="nowrap"><code>allowed_ips</code></td>
                   <td class="mono">string[]</td>
                   <td class="mono">[] (any)</td>
-                  <td>Permitted source IP addresses or glob wildcard patterns (e.g. <code>["10.20.*", "203.0.113.42"]</code>). Requests from non-matching client IPs fail with <code>403</code>.</td>
+                  <td>Permitted source IP addresses or glob wildcard patterns (e.g. <code>["10.20.*", "203.0.113.42"]</code>). Evaluated directly against the TCP socket peer IP unless that peer matches <code>COLLECTIVE_TRUSTED_PROXIES</code>, preventing <code>X-Forwarded-For</code> spoofing. Non-matching IPs fail with <code>403</code>.</td>
                 </tr>
               </tbody>
             </table>
+          </div>
+
+          <div class="callout callout-warn">
+            <span class="callout-label"><span class="led led-warn" aria-hidden="true"></span> ALLOWED_IPS &amp; TRUSTED PROXY SEMANTICS</span>
+            <p>
+              To prevent <code>X-Forwarded-For</code> spoofing, Collective always matches <code>allowed_ips</code> against the direct TCP socket peer address by default. Forwarded client IP headers (<code>X-Forwarded-For</code> / <code>X-Real-IP</code>) are honored <strong>only</strong> when the direct socket peer matches an entry in <code>COLLECTIVE_TRUSTED_PROXIES</code> (<code>[server].trusted_proxies</code>).
+            </p>
           </div>
 
           <div class="callout callout-signal">
@@ -1281,7 +1377,14 @@ emb = client.embeddings.create(
             </div>
           </div>
 
-          <h3 id="management-api" data-section="management-api" data-search-item data-search-kind="Section" data-search-title="Management REST API (/api/v1)" data-search-keywords="rest api health auth sessions users admin summary keys nodes invites pools compute federation usage instance">
+          <div class="callout" id="playground-controls" data-search-item data-search-kind="Section" data-search-title="Built-In Playground Controls & Reasoning Traces" data-search-keywords="playground reasoning_content reasoning trace stop button max_tokens temperature reasoning_effort">
+            <span class="callout-label">BUILT-IN PLAYGROUND &amp; REASONING TRACES</span>
+            <p>
+              The Web Console's Playground talks directly to <code>/v1/chat/completions</code> with live SSE or buffered delivery, renders model reasoning traces (<code>reasoning_content</code>) in a dedicated collapsible panel separate from final assistant text, provides an instant <strong>Stop</strong> button to abort in-flight streams, and exposes <code>max_tokens</code>, <code>temperature</code>, and <code>reasoning_effort</code> controls per conversation.
+            </p>
+          </div>
+
+          <h3 id="management-api" data-section="management-api" data-search-item data-search-kind="Section" data-search-title="Management REST API (/api/v1)" data-search-keywords="rest api health auth sessions users admin summary backup sqlite keys nodes invites pools compute federation usage instance">
             Management REST API (<code>/api/v1</code>) <a class="anchor-link" href="#management-api" aria-label="Permalink to Management REST API">#</a>
           </h3>
 
@@ -1461,6 +1564,12 @@ emb = client.embeddings.create(
                   <td>Admin access</td>
                   <td>Returns governance metrics, fleet health totals, and chronological administrative audit log entries.</td>
                 </tr>
+                <tr id="endpoint-admin-backup" data-search-item data-search-kind="Endpoint" data-search-title="GET /api/v1/admin/backup" data-search-keywords="admin backup sqlite snapshot download wal database">
+                  <td><span class="method-badge method-get">GET</span></td>
+                  <td class="nowrap"><code>/api/v1/admin/backup</code></td>
+                  <td><code>instance:manage</code></td>
+                  <td>Streams a consistent SQLite database snapshot download (<code>application/octet-stream</code>) without interrupting live traffic.</td>
+                </tr>
                 <tr data-search-item data-search-kind="Endpoint" data-search-title="GET / POST / DELETE /api/v1/invites" data-search-keywords="invites mint revoke preset permissions">
                   <td><span class="method-badge method-post">CRUD</span></td>
                   <td class="nowrap"><code>/api/v1/invites</code> · <code>/api/v1/invites/{code}</code></td>
@@ -1546,10 +1655,10 @@ emb = client.embeddings.create(
             <article class="card">
               <div class="card-head">
                 <span class="card-title">Live Fleet Hardware Stats</span>
-                <span class="badge badge-ok">nvidia-smi</span>
+                <span class="badge badge-ok">NVIDIA · AMD ROCm</span>
               </div>
               <p>
-                Every tunnel agent reports per-GPU model name, total/free VRAM (MB), GPU utilization %, temperature (°C), driver version, and whether the device is marked <code>available_for_training</code>.
+                Every tunnel agent reports per-GPU model name, total/free VRAM (MB), GPU utilization %, temperature (°C), driver version, and <code>available_for_training</code> status via <code>nvidia-smi</code> (with UUID deduplication, float temperature parsing, and <code>[N/A]</code> tolerance) or AMD ROCm (<code>amd-smi</code> / <code>rocm-smi</code>).
               </p>
             </article>
             <article class="card">
@@ -1695,7 +1804,7 @@ curl -sS -X POST https://hub.example.com/api/v1/compute/jobs \
           </h3>
 
           <p>
-            Running the Collective hub on Railway requires a <strong>persistent Volume</strong> mounted at <code>/data</code> so your SQLite WAL database (<code>collective.db</code>, <code>-wal</code>, <code>-shm</code>) and Ed25519 instance identity survive redeploys and restarts.
+            Running the Collective hub on Railway or Docker requires a <strong>persistent Volume</strong> mounted at <code>/data</code> so your SQLite WAL database (<code>collective.db</code>, <code>-wal</code>, <code>-shm</code> — configured with <code>WAL</code>, <code>busy_timeout</code>, and <code>foreign_keys</code>) and Ed25519 instance identity survive redeploys and restarts. The repository root ships a minimal non-root <code>Dockerfile</code> packaging <code>bin/collective-server</code> and <code>assets/</code> with a built-in <code>HEALTHCHECK</code> against <code>/api/v1/health</code>.
           </p>
 
           <ol>
@@ -1731,9 +1840,9 @@ COLLECTIVE_SETUP_TOKEN=COL-XXXX-XXXX-XXXX
           </div>
 
           <div class="callout callout-ok">
-            <span class="callout-label"><span class="led led-ok" aria-hidden="true"></span> PERSISTENT VOLUME &amp; SINGLE REPLICA</span>
+            <span class="callout-label"><span class="led led-ok" aria-hidden="true"></span> PERSISTENT VOLUME, BACKUPS &amp; SINGLE REPLICA</span>
             <p>
-              Because Collective uses an embedded SQLite 3 WAL database, keep the Railway service at <strong>1 replica</strong> attached to the <code>/data</code> volume. Scale inference horizontally by adding GPU nodes and outbound <code>collective-agent</code> workers pointing at <code>https://relay.yourdomain.com</code>.
+              Because Collective uses an embedded SQLite 3 WAL database, keep the server at <strong>1 replica</strong> attached to the <code>/data</code> volume and schedule periodic consistent snapshots via <code>GET /api/v1/admin/backup</code> (<code>instance:manage</code>). Scale inference horizontally by adding GPU nodes and outbound <code>collective-agent</code> workers pointing at <code>https://relay.yourdomain.com</code>.
             </p>
           </div>
         </section>

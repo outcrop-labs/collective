@@ -1,131 +1,339 @@
 namespace collective.server
 
-priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
-    match std.sys.Env.var(name) {
-        .Some(v) => if v.trim().is_empty() { fallback.clone() } else { v },
-        .None => fallback.clone(),
-    }
-}
-
-priv fn env_u16(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
+priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
     match std.sys.Env.var(name) {
         .Some(v) => {
-            let n = (try std.num.parse_u64(v.trim())).ok() ?? fallback.to_u64()
-            if n > 65535 { fallback } else { n.to_u16() }
+            let t = v.trim()
+            if t.is_empty() { .None } else { .Some(t) }
         },
-        .None => fallback,
+        .None => .None,
     }
 }
 
-priv fn run_server() -> u8 needs { std.sys.Host } {
-    let port: u16 = env_u16("COLLECTIVE_PORT", 8080u16)
-    let db_path = env_or("COLLECTIVE_DB", "./collective.db")
-    let assets_dir = env_or("COLLECTIVE_ASSETS_DIR", "./assets")
-    let inst_name = env_or("COLLECTIVE_NAME", "Collective")
-    let inst_slug = env_or("COLLECTIVE_SLUG", "outcrop-labs")
-    let public_url = env_or("COLLECTIVE_PUBLIC_URL", "http://localhost:$port")
-    let admin_user = env_or("COLLECTIVE_ADMIN_USER", "")
-    let admin_pass = env_or("COLLECTIVE_ADMIN_PASS", "")
-    let setup_token = match std.sys.Env.var("COLLECTIVE_SETUP_TOKEN") {
-        .Some(v) => v.trim(),
-        .None => (try collective.core.generate_invite_code()).ok() ?? "COL-BOOT-0000-0000",
+priv fn parse_env_bool(raw: str) -> Option<bool> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "true" || low == "1" || low == "yes" {
+        return .Some(true)
+    }
+    if low == "false" || low == "0" || low == "no" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn parse_env_i64(raw: str) -> Option<i64> {
+    let cleaned = raw.trim().replace("_", "")
+    if cleaned.is_empty() { return .None }
+    (try std.num.parse_i64(cleaned)).ok()
+}
+
+pub fn parse_bind_ipv4(host: str) -> Option<u32> {
+    let h = host.trim()
+    if h == "0.0.0.0" {
+        return .Some(http.ANY_ADDR)
+    }
+    if h == "127.0.0.1" || std.text.ascii_lower_str(h) == "localhost" {
+        return .Some(http.LOOPBACK)
+    }
+    let parts = h.split(".")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..4u64 {
+        let p: [u8] = parts[i]
+        if p.is_empty() || p.len() > 3u64 {
+            return .None
+        }
+        if p.len() > 1u64 && p[0u64] == '0' {
+            return .None
+        }
+        let v: u64 = 0u64
+        for j in 0u64..p.len() {
+            let b = p[j]
+            if b < '0' || b > '9' {
+                return .None
+            }
+            v = v * 10u64 + (b - '0').to_u64()
+        }
+        if v > 255u64 {
+            return .None
+        }
+        acc = (acc << 8u32) | v.to_u32()
+    }
+    .Some(acc)
+}
+
+pub fn apply_env_overrides(mut cfg: collective.core.FileConfig) needs { std.sys.Env } {
+    if env_non_empty("COLLECTIVE_HOST") is .Some(v) {
+        cfg.host = v
+    }
+    if env_non_empty("COLLECTIVE_PORT") is .Some(v) {
+        if parse_env_i64(v) is .Some(p) {
+            if p >= 1 && p <= 65535 {
+                cfg.port = p.to_u16()
+            }
+        }
+    }
+    if env_non_empty("COLLECTIVE_DB") is .Some(v) {
+        cfg.db_path = v
+    }
+    if env_non_empty("COLLECTIVE_ASSETS_DIR") is .Some(v) {
+        cfg.assets_dir = v
+    }
+    if env_non_empty("COLLECTIVE_NAME") is .Some(v) {
+        cfg.instance_name = v
+    }
+    if env_non_empty("COLLECTIVE_SLUG") is .Some(v) {
+        cfg.instance_slug = v
+    }
+    if env_non_empty("COLLECTIVE_PUBLIC_URL") is .Some(v) {
+        cfg.public_url = v
+    }
+    if env_non_empty("COLLECTIVE_ADMIN_USER") is .Some(v) {
+        cfg.admin_user = v
+    }
+    if std.sys.Env.var("COLLECTIVE_ADMIN_PASS") is .Some(v) {
+        if !v.is_empty() {
+            cfg.admin_pass = v
+        }
+    }
+    if env_non_empty("COLLECTIVE_SETUP_TOKEN") is .Some(v) {
+        cfg.setup_token = v
+    }
+    if env_non_empty("COLLECTIVE_SESSION_TTL_HOURS") is .Some(v) {
+        if parse_env_i64(v) is .Some(h) {
+            if h > 0 {
+                cfg.session_ttl_hours = h
+            }
+        }
+    }
+    if std.sys.Env.var("COLLECTIVE_TRUSTED_PROXIES") is .Some(v) {
+        cfg.trusted_proxies = collective.core.parse_string_list(v)
+    }
+    if env_non_empty("COLLECTIVE_ALLOW_PRIVATE_NODES") is .Some(v) {
+        if parse_env_bool(v) is .Some(b) {
+            cfg.allow_private_nodes = b
+        }
+    }
+    if env_non_empty("COLLECTIVE_DEFAULT_STRATEGY") is .Some(v) {
+        let s = std.text.ascii_lower_str(v)
+        if s == "balanced" || s == "lowest_latency" || s == "priority" || s == "random" {
+            cfg.default_strategy = s
+        }
+    }
+    if env_non_empty("COLLECTIVE_MAX_FALLBACKS") is .Some(v) {
+        if parse_env_i64(v) is .Some(n) {
+            if n >= 0 {
+                cfg.max_fallbacks = n.to_u64()
+            }
+        }
+    }
+    if env_non_empty("COLLECTIVE_UPSTREAM_TIMEOUT_MS") is .Some(v) {
+        if parse_env_i64(v) is .Some(ms) {
+            if ms > 0 {
+                cfg.upstream_timeout_ms = ms
+            }
+        }
+    }
+    if env_non_empty("COLLECTIVE_STALE_NODE_SECONDS") is .Some(v) {
+        if parse_env_i64(v) is .Some(secs) {
+            if secs >= 0 {
+                cfg.stale_node_seconds = secs
+            }
+        }
+    }
+}
+
+priv fn load_file_config(toml_path: str) -> collective.core.FileConfig needs { std.sys.Fs } {
+    let path = toml_path.trim()
+    if path.is_empty() {
+        return collective.core.FileConfig {}
+    }
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) {
+        return collective.core.FileConfig {}
+    }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    match text_opt {
+        .Some(text) => collective.core.parse_collective_toml(text),
+        .None => collective.core.FileConfig {},
+    }
+}
+
+priv fn run_server() -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let config_path = env_non_empty("COLLECTIVE_CONFIG") ?? "./collective.toml"
+    let cfg = load_file_config(config_path)
+    apply_env_overrides(mut cfg)
+
+    let bind_host = if cfg.host.trim().is_empty() { "0.0.0.0" } else { cfg.host.trim() }
+    let bind_addr = match parse_bind_ipv4(bind_host) {
+        .Some(a) => a,
+        .None => {
+            std.sys.Stdio.eprintln("collective-server: invalid bind host '$bind_host'")
+            return 1u8
+        },
     }
 
+    let port: u16 = cfg.port
+    let public_url = if cfg.public_url.trim().is_empty() {
+        "http://localhost:$port"
+    } else {
+        cfg.public_url.trim()
+    }
+
+    let setup_token = if !cfg.setup_token.trim().is_empty() {
+        cfg.setup_token.trim()
+    } else {
+        match (try collective.core.generate_invite_code()) {
+            .Ok(code) => code,
+            .Err(_) => {
+                std.sys.Stdio.eprintln("collective-server: CSPRNG failure generating setup token")
+                return 1u8
+            },
+        }
+    }
+
+    let session_ttl_s = if cfg.session_ttl_hours > 0 { cfg.session_ttl_hours * 3600 } else { 604800 }
+    let allow_private_nodes = cfg.allow_private_nodes
+
     let launch_cfg = ServerLaunchConfig {
-        db_path: db_path.clone(),
-        assets_dir: assets_dir.clone(),
-        instance_name: inst_name.clone(),
-        instance_slug: inst_slug.clone(),
+        db_path: cfg.db_path.clone(),
+        assets_dir: cfg.assets_dir.clone(),
+        instance_name: cfg.instance_name.clone(),
+        instance_slug: cfg.instance_slug.clone(),
         public_url: public_url.clone(),
         setup_token: setup_token.clone(),
-        admin_user: admin_user.clone(),
-        admin_pass: admin_pass.clone(),
+        admin_user: cfg.admin_user.clone(),
+        admin_pass: cfg.admin_pass.clone(),
+        session_ttl_s,
+        max_fallbacks: cfg.max_fallbacks,
+        upstream_timeout_ms: cfg.upstream_timeout_ms,
+        listen_port: port,
+        trusted_proxies: cfg.trusted_proxies.clone(),
+        allow_private_nodes,
+        default_strategy: cfg.default_strategy.clone(),
+        stale_node_seconds: cfg.stale_node_seconds,
     }
+
+    let state = match (try open_runtime_state(launch_cfg)) {
+        .Ok(s) => s,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("collective-server: startup error")
+            return 1u8
+        },
+    }
+    defer close_runtime_state(move state)
+
+    let max_w = http.WorkerPool.max_workers()
+    let n_workers = std.num.min<u64>(max_w, 16u64)
+    let pool = match (try http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions {
+            max_in_flight: 128u64,
+            retry_after_secs: .Some(1u64),
+        },
+        workers: n_workers,
+        max_response_bytes: 16 * 1024 * 1024u64,
+    })) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("collective-server: worker pool startup error")
+            return 1u8
+        },
+    }
+    defer pool.release()
 
     let _ = try std.sys.Stdio.write_out("============================================================\n")
     let _ = try std.sys.Stdio.write_out("  OUTCROP LABS // COLLECTIVE v${collective.core.VERSION}\n")
     let _ = try std.sys.Stdio.write_out("  SEIZE THE MEANS OF COMPUTE\n")
     let _ = try std.sys.Stdio.write_out("------------------------------------------------------------\n")
-    let _ = try std.sys.Stdio.write_out("  LISTEN   : http://0.0.0.0:$port\n")
+    let _ = try std.sys.Stdio.write_out("  LISTEN   : http://$bind_host:$port\n")
     let _ = try std.sys.Stdio.write_out("  OPENAI   : $public_url/v1\n")
-    let _ = try std.sys.Stdio.write_out("  DATABASE : $db_path\n")
-    if admin_user.is_empty() {
+    let _ = try std.sys.Stdio.write_out("  DATABASE : ${cfg.db_path}\n")
+    if cfg.admin_user.is_empty() {
         let _ = try std.sys.Stdio.write_out("  FOUNDER SETUP TOKEN (first boot only): $setup_token\n")
     } else {
-        let _ = try std.sys.Stdio.write_out("  BOOTSTRAP ADMIN: $admin_user\n")
+        let _ = try std.sys.Stdio.write_out("  BOOTSTRAP ADMIN: ${cfg.admin_user}\n")
     }
     let _ = try std.sys.Stdio.write_out("============================================================\n")
 
-    let res: Result<(), collective.core.StoreError> = try {
-        provide {
-            tls.Unaudited,
-            http.DnsLookup,
-            http.ClientFetch(http.ClientFetchConfig {
-                allow_http: true,
-                allow_private_ips: true,
-            }),
-            http.Ticker.None,
-            http.SseHub.None,
-            http.WorkerLane.None,
-            http.PipeLane.Live(http.PipeConfig {
-                client: http.ClientReactorConfig {
-                    allow_http: true,
-                    allow_private_ips: true,
-                },
-            }),
-            CollectiveExchange(launch_cfg),
-        } {
-            let serve_res: Result<(), std.sys.IoError> = try {
-                let (server, handle) = http.BoundServer.bind(http.ServerConfig {
-                    addr: http.ANY_ADDR,
-                    port,
-                    tick_ms: .Some(25u64),
-                    drain_ms: 5000u64,
-                })?
-                defer http.ServerHandle.release(move handle)
+    provide {
+        tls.Unaudited,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig {
+            allow_http: true,
+            allow_private_ips: allow_private_nodes,
+        }),
+        http.SseHub.None,
+        CollectiveWorkerHandler(state),
+    } {
+        scope {
+            let t_pool = fork { pool.run() }
+            defer pool.close()
 
-                let sigs_opt: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Int, .Term])
-                match sigs_opt {
-                    .Some(sigs) => {
-                        defer { let _ = try sigs.close() }
-                        try {
-                            server.run_on_signals(sigs)?
-                        } catch {
-                            std.sys.IoError { .. } => fail std.sys.IoError { kind: .Other { code: 0 }, path: "" },
-                            _ => {
-                                std.sys.Stdio.eprintln("collective-server: route conflict")
-                            },
-                        }
+            let exit_code: u8 = provide {
+                http.WorkerLane.FromPool(pool),
+                http.PipeLane.Live(http.PipeConfig {
+                    client: http.ClientReactorConfig {
+                        allow_http: true,
+                        allow_private_ips: allow_private_nodes,
                     },
-                    .None => {
-                        try {
-                            server.run()?
-                        } catch {
-                            std.sys.IoError { .. } => fail std.sys.IoError { kind: .Other { code: 0 }, path: "" },
-                            _ => {
-                                std.sys.Stdio.eprintln("collective-server: route conflict")
-                            },
+                }),
+                CollectiveTicker(state),
+                CollectiveExchangeWithState(state),
+            } {
+                let serve_res: Result<(), std.sys.IoError> = try {
+                    let (server, handle) = http.BoundServer.bind(http.ServerConfig {
+                        addr: bind_addr,
+                        port,
+                        config: http.Config { max_body: 16 * 1024 * 1024u64 },
+                        tick_ms: .Some(25u64),
+                        drain_ms: 5000u64,
+                    })?
+                    defer http.ServerHandle.release(move handle)
+
+                    let sigs_opt: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Int, .Term])
+                    match sigs_opt {
+                        .Some(sigs) => {
+                            defer { let _ = try sigs.close() }
+                            try {
+                                server.run_on_signals(sigs)?
+                            } catch {
+                                std.sys.IoError { .. } => fail std.sys.IoError { kind: .Other { code: 0 }, path: "" },
+                                _ => {
+                                    std.sys.Stdio.eprintln("collective-server: route conflict")
+                                },
+                            }
+                        },
+                        .None => {
+                            try {
+                                server.run()?
+                            } catch {
+                                std.sys.IoError { .. } => fail std.sys.IoError { kind: .Other { code: 0 }, path: "" },
+                                _ => {
+                                    std.sys.Stdio.eprintln("collective-server: route conflict")
+                                },
+                            }
                         }
                     }
                 }
+                match serve_res {
+                    .Ok(_) => 0u8,
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("collective-server: serve error: $e")
+                        1u8
+                    },
+                }
             }
-            if serve_res is .Err(e) {
-                std.sys.Stdio.eprintln("collective-server: serve error: $e")
-                return 1u8
-            }
-        }
-    }
-    match res {
-        .Ok(_) => 0u8,
-        .Err(e) => {
-            std.sys.Stdio.eprintln("collective-server: startup error")
-            1u8
+
+            pool.close()
+            std.tasks.Task.join_ok<()>(move t_pool)
+            exit_code
         }
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         run_server()
     }
 }

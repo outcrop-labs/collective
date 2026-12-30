@@ -78,6 +78,12 @@ priv fn slugify(name: str) -> str {
     if s.is_empty() { "peer" } else { s }
 }
 
+priv fn path_segment(id: str) -> str {
+    let part = ""
+    std.url.encode_component(mut part, id)
+    part
+}
+
 priv fn fetch_cmd(tag: str, method: str, url: str, body: str = "") -> UiCommand {
     UiCommand {
         kind: "fetch",
@@ -227,6 +233,7 @@ priv struct AdminResetPasswordPayload {
 
 @derive(std.Json)
 priv struct NodePayload {
+    pub clear_upstream_api_key: bool = false
     pub name: str
     pub connection_mode: str
     pub endpoint_url: str
@@ -249,6 +256,13 @@ priv struct ModelPayload {
     pub public_model_id: str
     pub max_concurrency: i64
     pub context_length: i64
+    pub supports_streaming: bool
+    pub supports_tools: bool
+    pub supports_completions: bool
+    pub supports_embeddings: bool
+    pub supports_vision: bool
+    pub supports_reasoning: bool
+    pub enabled: bool
 }
 
 @derive(std.Json)
@@ -309,6 +323,7 @@ priv struct PoolPayload {
 
 @derive(std.Json)
 priv struct JobPayload {
+    pub pool_id: str
     pub name: str
     pub job_type: str
     pub base_model: str
@@ -344,16 +359,59 @@ priv struct ChatReqMsg {
     pub content: str
 }
 
-@derive(std.Json)
-priv struct ChatReqPayload {
-    pub model: str
-    pub stream: bool
-    pub messages: Vec<ChatReqMsg>
+priv fn chat_payload(s: UiState, messages: Vec<ChatReqMsg>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", s.pg_model)
+    w.field_bool("stream", s.pg_stream)
+    w.field("messages", messages)
+    if (try std.num.parse_i64(s.pg_max_tokens.trim())).ok() is .Some(max_tokens) && max_tokens > 0 {
+        w.field_i64("max_tokens", max_tokens)
+    }
+    if (try std.num.parse_f64(s.pg_temperature.trim())) is .Ok(temp) && temp >= 0.0 && temp <= 2.0 {
+        w.field_f64("temperature", temp)
+    }
+    let effort = s.pg_reasoning_effort
+    if effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" {
+        w.field_str("reasoning_effort", effort)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn finish_chat(mut s: UiState) {
+    s.pg_streaming = false
+    if s.pg_messages.is_empty() { return }
+    let idx = s.pg_messages.len() - 1
+    let last = s.pg_messages[idx]
+    if last.role == "assistant" && last.content.is_empty() && last.reasoning.is_empty() {
+        s.pg_messages.truncate(idx)
+    }
+}
+
+priv fn clear_reveals(mut s: UiState) {
+    s.revealed_secret_key = ""
+    s.revealed_secret_key_label = ""
+    s.revealed_agent_token = ""
+    s.revealed_agent_node_name = ""
+    s.revealed_invite_code = ""
 }
 
 priv fn reset_playground_params(mut s: UiState) {
     s.pg_stream = s.pg_defaults.stream
     s.pg_system = s.pg_defaults.system.clone()
+    s.pg_max_tokens = s.pg_defaults.max_tokens.clone()
+    s.pg_temperature = s.pg_defaults.temperature.clone()
+    s.pg_reasoning_effort = s.pg_defaults.reasoning_effort.clone()
+}
+
+priv fn managed_node(s: UiState, id: str) -> Option<Node> {
+    for i in 0u64..s.nodes.len() {
+        if s.nodes[i].id == id && user_can_manage_node(s, s.nodes[i]) {
+            return .Some(s.nodes[i].clone())
+        }
+    }
+    .None
 }
 
 priv fn clear_drawers(mut s: UiState) {
@@ -449,18 +507,26 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
             s.pg_model = ev.value.clone()
         } else if ev.name == "pg_stream" {
             s.pg_stream = ev.value != "0"
+        } else if ev.name == "pg_max_tokens" {
+            s.pg_max_tokens = ev.value.clone()
+        } else if ev.name == "pg_temperature" {
+            s.pg_temperature = ev.value.clone()
+        } else if ev.name == "pg_reasoning_effort" {
+            s.pg_reasoning_effort = ev.value.clone()
         } else if ev.name == "pg_system" {
             s.pg_system = ev.value.clone()
         }
         return cmds
     }
 
+    if !s.pg_streaming && ev.kind.starts_with("stream_") { return cmds }
     if ev.kind == "stream_chunk" {
         if !ev.arg.is_empty() { s.pg_last_node = ev.arg.clone() }
         if !s.pg_messages.is_empty() {
             let idx = s.pg_messages.len() - 1
             let last = s.pg_messages[idx].clone()
             last.content.push(ev.value)
+            last.reasoning.push(field_str(ev.fields, "reasoning"))
             if !s.pg_last_node.is_empty() { last.node_name = s.pg_last_node.clone() }
             s.pg_messages[idx] = last
         }
@@ -468,20 +534,32 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
     }
 
     if ev.kind == "stream_done" {
-        s.pg_streaming = false
+        finish_chat(mut s)
         s.pg_last_latency_ms = (try std.num.parse_i64(ev.value.trim())).ok() ?? 0
         if !ev.arg.is_empty() { s.pg_last_node = ev.arg.clone() }
+        if !s.pg_messages.is_empty() {
+            let idx = s.pg_messages.len() - 1
+            if s.pg_messages[idx].role == "assistant" {
+                s.pg_messages[idx].latency_ms = s.pg_last_latency_ms
+            }
+        }
         cmds.push(fetch_cmd("overview", "GET", "/api/v1/overview"))
         return cmds
     }
 
     if ev.kind == "stream_error" {
-        s.pg_streaming = false
+        finish_chat(mut s)
         set_toast(mut s, mut cmds, "err", if ev.value.is_empty() { "Request failed" } else { ev.value })
         return cmds
     }
 
     if ev.kind == "action" {
+        if (ev.name == "nav" && s.tab != ev.arg)
+            || (ev.name == "settings_subtab" && s.settings_subtab != ev.arg)
+            || (ev.name == "admin_subtab" && (s.tab != "admin" || s.admin_subtab != ev.arg))
+            || ev.name == "open_playground_model" {
+            clear_reveals(mut s)
+        }
         if ev.name == "nav" {
             s.tab = ev.arg.clone()
             clear_drawers(mut s)
@@ -512,10 +590,9 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
             s.modal_arg = ""
             s.show_form_advanced = false
         } else if ev.name == "open_modal_arg" {
-            let parts = ev.arg.split("|")
-            if parts.len() >= 2 {
-                s.modal = parts[0].clone()
-                s.modal_arg = parts[1].clone()
+            if (try std.text.split_once(ev.arg, "|")) is .Ok(parts) {
+                s.modal = parts.before.clone()
+                s.modal_arg = parts.after.clone()
                 s.show_form_advanced = false
             }
         } else if ev.name == "close_modal" {
@@ -573,71 +650,72 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
             clear_drawers(mut s)
             s.tab = "playground"
             cmds.push(fetch_cmd("catalog", "GET", "/api/v1/catalog"))
+        } else if ev.name == "stop_stream" && s.pg_streaming {
+            finish_chat(mut s)
         } else if ev.name == "clear_chat" {
+            s.pg_streaming = false
             s.pg_messages = []
             reset_playground_params(mut s)
             s.pg_last_node = ""
             s.pg_last_latency_ms = 0
         } else if ev.name == "discover_node" {
-            cmds.push(fetch_cmd("mut_ok", "POST", "/api/v1/nodes/${ev.arg}/discover"))
+            cmds.push(fetch_cmd("mut_ok", "POST", "/api/v1/nodes/${path_segment(ev.arg)}/discover"))
         } else if ev.name == "toggle_node" {
             let parts = ev.arg.split("|")
             if parts.len() == 2 {
                 let en = parts[1] == "1"
-                cmds.push(fetch_cmd("mut_ok", "PATCH", "/api/v1/nodes/${parts[0]}", std.json.encode(NodeTogglePayload { enabled: en })))
+                cmds.push(fetch_cmd("mut_ok", "PATCH", "/api/v1/nodes/${path_segment(parts[0])}", std.json.encode(NodeTogglePayload { enabled: en })))
             }
         } else if ev.name == "delete_model" {
-            let parts = ev.arg.split("|")
-            if parts.len() == 2 {
-                cmds.push(fetch_cmd("mut_ok", "DELETE", "/api/v1/nodes/${parts[0]}/models/${parts[1]}"))
+            if (try std.text.split_once(ev.arg, "|")) is .Ok(parts) {
+                cmds.push(fetch_cmd("mut_ok", "DELETE", "/api/v1/nodes/${path_segment(parts.before)}/models/${path_segment(parts.after)}"))
             }
         } else if ev.name == "toggle_key" {
             let parts = ev.arg.split("|")
             if parts.len() == 2 {
                 let rev = parts[1] == "1"
-                cmds.push(fetch_cmd("key_updated", "PATCH", "/api/v1/keys/${parts[0]}", std.json.encode(KeyTogglePayload { revoked: rev })))
+                cmds.push(fetch_cmd("key_updated", "PATCH", "/api/v1/keys/${path_segment(parts[0])}", std.json.encode(KeyTogglePayload { revoked: rev })))
             }
         } else if ev.name == "reset_key_usage" {
             s.busy = true
-            cmds.push(fetch_cmd("key_updated", "PATCH", "/api/v1/keys/${ev.arg}", std.json.encode(ResetUsagePayload { reset_usage: true })))
+            cmds.push(fetch_cmd("key_updated", "PATCH", "/api/v1/keys/${path_segment(ev.arg)}", std.json.encode(ResetUsagePayload { reset_usage: true })))
         } else if ev.name == "rotate_key" {
             s.busy = true
-            cmds.push(fetch_cmd("key_rotated", "POST", "/api/v1/keys/${ev.arg}/rotate"))
+            cmds.push(fetch_cmd("key_rotated", "POST", "/api/v1/keys/${path_segment(ev.arg)}/rotate"))
         } else if ev.name == "reset_user_usage" {
             s.busy = true
-            cmds.push(fetch_cmd("user_updated", "PATCH", "/api/v1/users/${ev.arg}", std.json.encode(ResetUsagePayload { reset_usage: true })))
+            cmds.push(fetch_cmd("user_updated", "PATCH", "/api/v1/users/${path_segment(ev.arg)}", std.json.encode(ResetUsagePayload { reset_usage: true })))
         } else if ev.name == "revoke_user_sessions" {
             s.busy = true
-            cmds.push(fetch_cmd("user_sessions_revoked", "POST", "/api/v1/users/${ev.arg}/revoke-sessions"))
+            cmds.push(fetch_cmd("user_sessions_revoked", "POST", "/api/v1/users/${path_segment(ev.arg)}/revoke-sessions"))
         } else if ev.name == "cancel_job" {
-            cmds.push(fetch_cmd("mut_ok", "PATCH", "/api/v1/compute/jobs/${ev.arg}", std.json.encode(JobStatusPayload { status: "cancelled" })))
+            cmds.push(fetch_cmd("mut_ok", "PATCH", "/api/v1/compute/jobs/${path_segment(ev.arg)}", std.json.encode(JobStatusPayload { status: "cancelled" })))
         } else if ev.name == "set_peer_status" {
             let parts = ev.arg.split("|")
             if parts.len() == 2 {
-                cmds.push(fetch_cmd("mut_ok", "PATCH", "/api/v1/federation/peers/${parts[0]}", std.json.encode(PeerStatusPayload { status: parts[1].clone() })))
+                cmds.push(fetch_cmd("mut_ok", "PATCH", "/api/v1/federation/peers/${path_segment(parts[0])}", std.json.encode(PeerStatusPayload { status: parts[1].clone() })))
             }
         } else if ev.name == "confirm_delete" {
             s.modal = "confirm_delete"
             s.modal_arg = ev.arg.clone()
         } else if ev.name == "execute_confirmed_delete" {
-            let parts = s.modal_arg.split("|")
-            if parts.len() >= 2 {
-                let kind = parts[0]
-                let id = parts[1]
+            if removal_target(s.modal_arg) is .Some(target) {
+                let kind = target.kind
+                let id = target.id
                 s.busy = true
                 if kind == "delete_node" {
                     s.selected_node_id = ""
-                    cmds.push(fetch_cmd("mut_ok", "DELETE", "/api/v1/nodes/$id"))
+                    cmds.push(fetch_cmd("mut_ok", "DELETE", "/api/v1/nodes/${path_segment(id)}"))
                 } else if kind == "delete_key" {
                     if s.selected_key_id == id { s.selected_key_id = "" }
-                    cmds.push(fetch_cmd("key_deleted", "DELETE", "/api/v1/keys/$id"))
+                    cmds.push(fetch_cmd("key_deleted", "DELETE", "/api/v1/keys/${path_segment(id)}"))
                 } else if kind == "delete_user" {
                     if s.selected_user_id == id { s.selected_user_id = "" }
-                    cmds.push(fetch_cmd("user_deleted", "DELETE", "/api/v1/users/$id"))
+                    cmds.push(fetch_cmd("user_deleted", "DELETE", "/api/v1/users/${path_segment(id)}"))
                 } else if kind == "revoke_invite" {
-                    cmds.push(fetch_cmd("mut_ok", "DELETE", "/api/v1/invites/$id"))
+                    cmds.push(fetch_cmd("mut_ok", "DELETE", "/api/v1/invites/${path_segment(id)}"))
                 } else if kind == "delete_peer" {
-                    cmds.push(fetch_cmd("mut_ok", "DELETE", "/api/v1/federation/peers/$id"))
+                    cmds.push(fetch_cmd("mut_ok", "DELETE", "/api/v1/federation/peers/${path_segment(id)}"))
                 }
             }
         }
@@ -695,6 +773,9 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
             s.pg_defaults = PlaygroundDefaults {
                 stream: field_str(ev.fields, "stream") != "0",
                 system: field_str(ev.fields, "system"),
+                max_tokens: field_str(ev.fields, "max_tokens"),
+                temperature: field_str(ev.fields, "temperature"),
+                reasoning_effort: ev.fields.lookup("reasoning_effort") ?? "default",
             }
             if s.pg_messages.is_empty() { reset_playground_params(mut s) }
             cmds.push(UiCommand { kind: "save_pref", tag: "playground_${user.id}", text: std.json.encode(s.pg_defaults) })
@@ -738,36 +819,57 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
                 permissions: perms,
                 monthly_token_limit: field_i64(ev.fields, "monthly_token_limit", 0),
             })
-            cmds.push(fetch_cmd("user_updated", "PATCH", "/api/v1/users/${ev.arg}", body))
+            cmds.push(fetch_cmd("user_updated", "PATCH", "/api/v1/users/${path_segment(ev.arg)}", body))
         } else if ev.name == "admin_reset_password" {
             s.busy = true
             let body = std.json.encode(AdminResetPasswordPayload {
                 new_password: field_str(ev.fields, "new_password"),
             })
-            cmds.push(fetch_cmd("user_password_reset", "POST", "/api/v1/users/${ev.arg}/reset-password", body))
-        } else if ev.name == "create_node" {
+            cmds.push(fetch_cmd("user_password_reset", "POST", "/api/v1/users/${path_segment(ev.arg)}/reset-password", body))
+        } else if ev.name == "create_node" || ev.name == "update_node" {
+            let editing = ev.name == "update_node"
+            let mode = s.new_node_mode.clone()
+            if editing {
+                let node = managed_node(s, ev.arg) ?? return cmds
+                mode = node.connection_mode.clone()
+            }
             s.busy = true
+            let clear_key = editing && mode == "direct" && field_bool(ev.fields, "clear_upstream_api_key", false)
             let vis_raw = field_str(ev.fields, "visibility")
             let body = std.json.encode(NodePayload {
                 name: field_str(ev.fields, "name"),
-                connection_mode: s.new_node_mode.clone(),
-                endpoint_url: if s.new_node_mode == "direct" { field_str(ev.fields, "endpoint_url") } else { "" },
+                connection_mode: mode.clone(),
+                endpoint_url: if mode == "direct" { field_str(ev.fields, "endpoint_url") } else { "" },
                 backend_type: field_str(ev.fields, "backend_type"),
-                upstream_api_key: field_str(ev.fields, "upstream_api_key"),
+                upstream_api_key: if mode == "direct" && !clear_key { field_str(ev.fields, "upstream_api_key") } else { "" },
+                clear_upstream_api_key: clear_key,
+                weight: field_i64(ev.fields, "weight", 100),
                 max_concurrency: field_i64(ev.fields, "max_concurrency", 4),
                 priority: field_i64(ev.fields, "priority", 100),
                 visibility: if vis_raw.is_empty() { "collective" } else { vis_raw },
             })
-            cmds.push(fetch_cmd("node_created", "POST", "/api/v1/nodes", body))
-        } else if ev.name == "add_model" {
+            if editing {
+                cmds.push(fetch_cmd("node_updated", "PATCH", "/api/v1/nodes/${path_segment(ev.arg)}", body))
+            } else {
+                cmds.push(fetch_cmd("node_created", "POST", "/api/v1/nodes", body))
+            }
+        } else if ev.name == "add_model" || ev.name == "edit_model" {
+            if ev.name == "edit_model" && managed_node(s, ev.arg) is .None { return cmds }
             s.busy = true
             let body = std.json.encode(ModelPayload {
                 upstream_model_id: field_str(ev.fields, "upstream_model_id"),
                 public_model_id: field_str(ev.fields, "public_model_id"),
                 max_concurrency: field_i64(ev.fields, "max_concurrency", 2),
                 context_length: field_i64(ev.fields, "context_length", 32768),
+                supports_streaming: field_bool(ev.fields, "supports_streaming", true),
+                supports_tools: field_bool(ev.fields, "supports_tools", true),
+                supports_completions: field_bool(ev.fields, "supports_completions", true),
+                supports_embeddings: field_bool(ev.fields, "supports_embeddings", false),
+                supports_vision: field_bool(ev.fields, "supports_vision", false),
+                supports_reasoning: field_bool(ev.fields, "supports_reasoning", false),
+                enabled: field_bool(ev.fields, "enabled", true),
             })
-            cmds.push(fetch_cmd("mut_ok", "POST", "/api/v1/nodes/${ev.arg}/models", body))
+            cmds.push(fetch_cmd("mut_ok", "POST", "/api/v1/nodes/${path_segment(ev.arg)}/models", body))
         } else if ev.name == "create_key" {
             s.busy = true
             let strat_raw = field_str(ev.fields, "routing_strategy")
@@ -816,7 +918,7 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
                 expires_at: field_i64(ev.fields, "expires_at", 0),
                 revoked: field_bool(ev.fields, "revoked", false),
             })
-            cmds.push(fetch_cmd("key_updated", "PATCH", "/api/v1/keys/${ev.arg}", body))
+            cmds.push(fetch_cmd("key_updated", "PATCH", "/api/v1/keys/${path_segment(ev.arg)}", body))
         } else if ev.name == "create_pool" {
             s.busy = true
             let body = std.json.encode(PoolPayload {
@@ -827,6 +929,7 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
         } else if ev.name == "create_job" {
             s.busy = true
             let body = std.json.encode(JobPayload {
+                pool_id: field_str(ev.fields, "pool_id"),
                 name: field_str(ev.fields, "name"),
                 job_type: field_str(ev.fields, "job_type"),
                 base_model: field_str(ev.fields, "base_model"),
@@ -859,32 +962,29 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
                 return cmds
             }
             let prompt = field_str(ev.fields, "prompt")
-            let model = if !s.pg_model.is_empty() {
-                s.pg_model.clone()
-            } else if !s.catalog.is_empty() {
-                s.catalog[0].id.clone()
-            } else {
-                ""
-            }
+            let model = online_model(s)
             if model.is_empty() || prompt.trim().is_empty() {
                 set_toast(mut s, mut cmds, "err", "Select an online model and enter a message")
                 return cmds
             }
             s.pg_model = model.clone()
             s.pg_streaming = true
+            s.pg_last_latency_ms = 0
+            s.pg_last_node = ""
             s.pg_messages.push(ChatMessage { role: "user", content: prompt.clone() })
             let req_msgs: Vec<ChatReqMsg> = []
             if !s.pg_system.trim().is_empty() {
                 req_msgs.push(ChatReqMsg { role: "system", content: s.pg_system.trim() })
             }
             for i in 0u64..s.pg_messages.len() {
+                if s.pg_messages[i].role == "assistant" && s.pg_messages[i].content.is_empty() { continue }
                 req_msgs.push(ChatReqMsg {
                     role: s.pg_messages[i].role.clone(),
                     content: s.pg_messages[i].content.clone(),
                 })
             }
             s.pg_messages.push(ChatMessage { role: "assistant", content: "" })
-            let payload = std.json.encode(ChatReqPayload { model, stream: s.pg_stream, messages: req_msgs })
+            let payload = chat_payload(s, req_msgs)
             cmds.push(UiCommand {
                 kind: "stream_chat",
                 tag: "playground",
@@ -972,8 +1072,8 @@ pub fn apply_response(mut s: UiState, resp: UiApiResponse) -> Vec<UiCommand> {
         }
     } else if resp.tag == "catalog" {
         if (try std.json.decode<Vec<CatalogModel>>(resp.body)) is .Ok(c) {
-            if s.pg_model.is_empty() && !c.is_empty() { s.pg_model = c[0].id.clone() }
             s.catalog = c
+            s.pg_model = online_model(s)
         }
     } else if resp.tag == "nodes" {
         if (try std.json.decode<Vec<Node>>(resp.body)) is .Ok(ns) { s.nodes = ns }
@@ -995,6 +1095,7 @@ pub fn apply_response(mut s: UiState, resp: UiApiResponse) -> Vec<UiCommand> {
         if (try std.json.decode<NodeCreated>(resp.body)) is .Ok(nc) {
             s.modal = ""
             s.show_form_advanced = false
+            if s.tab != "nodes" { clear_reveals(mut s) }
             s.tab = "nodes"
             if !nc.agent_token.is_empty() {
                 s.revealed_agent_token = nc.agent_token
@@ -1046,6 +1147,7 @@ pub fn apply_response(mut s: UiState, resp: UiApiResponse) -> Vec<UiCommand> {
             s.show_form_advanced = false
             upsert_key_in_state(mut s, kc.api_key.clone())
             if s.tab != "admin" {
+                if s.tab != "keys" { clear_reveals(mut s) }
                 s.tab = "keys"
             }
             s.revealed_secret_key = kc.secret_key
@@ -1084,7 +1186,7 @@ pub fn apply_response(mut s: UiState, resp: UiApiResponse) -> Vec<UiCommand> {
         if me_has_admin_access(s) {
             cmds.push(fetch_cmd("admin_summary", "GET", "/api/v1/admin/summary"))
         }
-    } else if resp.tag == "mut_ok" {
+    } else if resp.tag == "mut_ok" || resp.tag == "node_updated" {
         if s.modal_arg == "revoke_invite|${s.revealed_invite_code}|${s.revealed_invite_code}" {
             s.revealed_invite_code = ""
         }
