@@ -338,10 +338,15 @@ pub fn get_instance_info(mut db: bsqlite.Database) -> InstanceInfo needs { std.s
     }
 }
 
-pub fn update_instance_name(mut db: bsqlite.Database, name: str) needs { std.sys.Fs } fails { StoreError } {
-    if name.trim().is_empty() { return }
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(name.trim())]
-    let _ = exec_p(mut db, "UPDATE instance_config SET name = ? WHERE id = 1", params.view_of())?
+pub fn update_instance(mut db: bsqlite.Database, req: UpdateInstanceRequest) -> InstanceInfo needs { std.sys.Fs } fails { StoreError } {
+    let info = get_instance_info(mut db)?
+    if !req.name.trim().is_empty() { info.name = req.name.trim() }
+    if !req.slug.trim().is_empty() { info.slug = req.slug.trim() }
+    if !req.public_url.trim().is_empty() { info.public_url = req.public_url.trim() }
+    let _ = exec_p(mut db, "UPDATE instance_config SET name = ?, slug = ?, public_url = ? WHERE id = 1", [
+        bsqlite.OwnedVal.text(info.name), bsqlite.OwnedVal.text(info.slug), bsqlite.OwnedVal.text(info.public_url),
+    ])?
+    info
 }
 
 // --- Users, Invites, Sessions ---
@@ -407,6 +412,28 @@ pub fn get_user_by_id(mut db: bsqlite.Database, id: str) -> Option<User> needs {
     let rows = query_p(mut db, "SELECT id, username, display_name, role, invited_by, disabled, created_at FROM users WHERE id = ?", [bsqlite.OwnedVal.text(id)])?
     if rows.len() == 0 { return .None }
     .Some(user_from_row(rows, 0))
+}
+
+pub fn update_profile(mut db: bsqlite.Database, id: str, req: UpdateProfileRequest) -> User needs { std.sys.Fs } fails { StoreError } {
+    let username = req.username.trim()
+    if username.is_empty() { fail StoreError.BadInput { detail: "Username is required" } }
+    let user = get_user_by_id(mut db, id)? ?? fail StoreError.NotFound { entity: "user" }
+    if user.username != username {
+        let taken = query_p(mut db, "SELECT id FROM users WHERE username = ?", [bsqlite.OwnedVal.text(username)])?
+        if taken.len() > 0 { fail StoreError.Conflict { detail: "Username already taken" } }
+    }
+    user.username = username
+    user.display_name = if req.display_name.trim().is_empty() { user.username.clone() } else { req.display_name.trim() }
+    let _ = exec_p(mut db, "UPDATE users SET username = ?, display_name = ? WHERE id = ?", [
+        bsqlite.OwnedVal.text(user.username), bsqlite.OwnedVal.text(user.display_name), bsqlite.OwnedVal.text(id),
+    ])?
+    user
+}
+
+pub fn get_password_hash(mut db: bsqlite.Database, id: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_p(mut db, "SELECT password_hash FROM users WHERE id = ? AND disabled = 0", [bsqlite.OwnedVal.text(id)])?
+    if rows.len() == 0 { fail StoreError.Unauthorized { detail: "Account unavailable" } }
+    cell_str(rows, 0, 0)
 }
 
 pub fn get_user_auth(mut db: bsqlite.Database, username: str) -> Option<(User, str)> needs { std.sys.Fs } fails { StoreError } {
@@ -525,6 +552,33 @@ pub fn get_session_user(mut db: bsqlite.Database, token_hash: str, now: i64) -> 
 
 pub fn delete_session(mut db: bsqlite.Database, token_hash: str) needs { std.sys.Fs } fails { StoreError } {
     let _ = exec_p(mut db, "DELETE FROM sessions WHERE token_hash = ?", [bsqlite.OwnedVal.text(token_hash)])?
+}
+
+pub fn session_status(mut db: bsqlite.Database, user_id: str, now: i64) -> SessionStatus needs { std.sys.Fs } fails { StoreError } {
+    let rows = query_p(mut db, "SELECT COUNT(*) FROM sessions WHERE user_id = ? AND expires_at > ?", [
+        bsqlite.OwnedVal.text(user_id), bsqlite.OwnedVal.Int(now),
+    ])?
+    SessionStatus { active_sessions: cell_i64(rows, 0, 0) }
+}
+
+pub fn revoke_other_sessions(mut db: bsqlite.Database, user_id: str, token_hash: str) needs { std.sys.Fs } fails { StoreError } {
+    let _ = exec_p(mut db, "DELETE FROM sessions WHERE user_id = ? AND token_hash != ?", [
+        bsqlite.OwnedVal.text(user_id), bsqlite.OwnedVal.text(token_hash),
+    ])?
+}
+
+pub fn change_password(
+    mut db: bsqlite.Database, user_id: str, token_hash: str, verified_hash: str, new_hash: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    // Hashing runs outside the server lock. Reject a concurrent password change.
+    exec_sql(mut db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try exec_sql(mut db, "ROLLBACK") }
+    let changed = exec_p(mut db, "UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ? AND disabled = 0", [
+        bsqlite.OwnedVal.text(new_hash), bsqlite.OwnedVal.text(user_id), bsqlite.OwnedVal.text(verified_hash),
+    ])?
+    if changed != 1 { fail StoreError.Conflict { detail: "Password has already changed" } }
+    revoke_other_sessions(mut db, user_id, token_hash)?
+    exec_sql(mut db, "COMMIT")?
 }
 
 // --- Nodes, Models, GPUs ---

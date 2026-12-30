@@ -5,7 +5,7 @@ namespace collective.web
 @derive(std.Json)
 pub struct InstanceInfo {
     pub instance_id: str = ""
-    pub name: str = "Outcrop Labs Collective"
+    pub name: str = "Collective"
     pub slug: str = "outcrop-labs"
     pub public_url: str = ""
     pub ed25519_pub_hex: str = ""
@@ -41,6 +41,17 @@ pub struct Invite {
 pub struct AuthResponse {
     pub token: str = ""
     pub user: User = User {}
+}
+
+@derive(std.Json)
+pub struct SessionStatus {
+    pub active_sessions: i64
+}
+
+@derive(std.Json)
+pub struct PlaygroundDefaults {
+    pub stream: bool = true
+    pub system: str = ""
 }
 
 @derive(std.Json)
@@ -238,7 +249,7 @@ pub struct ChatMessage {
 
 @derive(std.Json)
 pub struct UiCommand {
-    /// "fetch" | "stream_chat" | "save_token" | "clear_token" | "save_pref" | "copy" | "toast_timer"
+    /// "fetch" | "stream_chat" | "save_token" | "clear_token" | "load_playground" | "save_pref" | "copy" | "toast_timer"
     pub kind: str
     pub tag: str = ""
     pub method: str = "GET"
@@ -293,6 +304,7 @@ pub struct UiState {
 
     pub instance: InstanceInfo
     pub me: Option<User>
+    pub active_sessions: Option<i64>
     pub overview: ClusterOverview
     pub catalog: Vec<CatalogModel>
     pub nodes: Vec<Node>
@@ -311,6 +323,7 @@ pub struct UiState {
     pub revealed_agent_node_name: str
 
     pub pg_model: str
+    pub pg_defaults: PlaygroundDefaults
     pub pg_system: str
     pub pg_stream: bool
     pub pg_show_params: bool
@@ -318,6 +331,7 @@ pub struct UiState {
     pub pg_streaming: bool
     pub pg_last_node: str
     pub pg_last_latency_ms: i64
+    pub cached_frame: str
 }
 
 pub fn UiState.new() -> UiState {
@@ -339,6 +353,7 @@ pub fn UiState.new() -> UiState {
         selected_model_id: "",
         instance: InstanceInfo {},
         me: .None,
+        active_sessions: .None,
         overview: ClusterOverview {},
         catalog: [],
         nodes: [],
@@ -355,6 +370,7 @@ pub fn UiState.new() -> UiState {
         revealed_agent_token: "",
         revealed_agent_node_name: "",
         pg_model: "",
+        pg_defaults: PlaygroundDefaults {},
         pg_system: "",
         pg_stream: true,
         pg_show_params: false,
@@ -362,5 +378,6 @@ pub fn UiState.new() -> UiState {
         pg_streaming: false,
         pg_last_node: "",
         pg_last_latency_ms: 0,
+        cached_frame: "",
     }
 }

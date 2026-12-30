@@ -73,6 +73,8 @@ priv fn queue_sync_for_tab(tab: str, mut cmds: Vec<UiCommand>) {
         cmds.push(fetch_cmd("jobs", "GET", "/api/v1/compute/jobs"))
     } else if tab == "federation" {
         cmds.push(fetch_cmd("peers", "GET", "/api/v1/federation/peers"))
+    } else if tab == "settings" {
+        cmds.push(fetch_cmd("sessions", "GET", "/api/v1/auth/sessions"))
     }
 }
 
@@ -90,6 +92,25 @@ priv struct SetupPayload {
 priv struct LoginPayload {
     pub username: str
     pub password: str
+}
+
+@derive(std.Json)
+priv struct ProfilePayload {
+    pub username: str
+    pub display_name: str
+}
+
+@derive(std.Json)
+priv struct PasswordPayload {
+    pub current_password: str
+    pub new_password: str
+}
+
+@derive(std.Json)
+priv struct InstancePayload {
+    pub name: str
+    pub slug: str
+    pub public_url: str
 }
 
 @derive(std.Json)
@@ -200,6 +221,21 @@ priv struct ChatReqPayload {
     pub messages: Vec<ChatReqMsg>
 }
 
+priv fn reset_playground_params(mut s: UiState) {
+    s.pg_stream = s.pg_defaults.stream
+    s.pg_system = s.pg_defaults.system.clone()
+}
+
+priv fn clear_account(mut s: UiState, mut cmds: Vec<UiCommand>) {
+    let fresh = UiState.new()
+    fresh.origin = s.origin.clone()
+    fresh.instance = s.instance.clone()
+    fresh.advanced_mode = s.advanced_mode
+    fresh.toast_seq = s.toast_seq
+    s = fresh
+    cmds.push(UiCommand { kind: "clear_token" })
+}
+
 pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
     let cmds: Vec<UiCommand> = []
 
@@ -215,6 +251,12 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
             queue_sync_for_tab(s.tab, mut cmds)
             cmds.push(fetch_cmd("catalog", "GET", "/api/v1/catalog"))
         }
+        return cmds
+    }
+
+    if ev.kind == "load_playground" {
+        s.pg_defaults = (try std.json.decode<PlaygroundDefaults>(ev.value)).ok() ?? PlaygroundDefaults {}
+        reset_playground_params(mut s)
         return cmds
     }
 
@@ -325,13 +367,12 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
             }
         } else if ev.name == "logout" {
             cmds.push(fetch_cmd("logout", "POST", "/api/v1/auth/logout"))
-            cmds.push(UiCommand { kind: "clear_token" })
-            s.token = ""
-            s.me = .None
-            s.modal = ""
-            s.selected_node_id = ""
-            s.selected_model_id = ""
+            clear_account(mut s, mut cmds)
             set_toast(mut s, mut cmds, "ok", "Signed out")
+        } else if ev.name == "revoke_others" {
+            cmds.push(fetch_cmd("revoke_others", "POST", "/api/v1/auth/sessions/revoke_others"))
+        } else if ev.name == "refresh_sessions" {
+            cmds.push(fetch_cmd("sessions", "GET", "/api/v1/auth/sessions"))
         } else if ev.name == "open_playground_model" {
             s.pg_model = ev.arg.clone()
             s.selected_model_id = ""
@@ -339,6 +380,7 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
             cmds.push(fetch_cmd("catalog", "GET", "/api/v1/catalog"))
         } else if ev.name == "clear_chat" {
             s.pg_messages = []
+            reset_playground_params(mut s)
             s.pg_last_node = ""
             s.pg_last_latency_ms = 0
         } else if ev.name == "discover_node" {
@@ -418,6 +460,34 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
                 password: field_str(ev.fields, "password"),
             })
             cmds.push(fetch_cmd("auth", "POST", "/api/v1/auth/register", body))
+        } else if ev.name == "update_profile" {
+            let body = std.json.encode(ProfilePayload {
+                username: field_str(ev.fields, "username"),
+                display_name: field_str(ev.fields, "display_name"),
+            })
+            cmds.push(fetch_cmd("update_profile", "PATCH", "/api/v1/auth/me", body))
+        } else if ev.name == "change_password" {
+            let body = std.json.encode(PasswordPayload {
+                current_password: field_str(ev.fields, "current_password"),
+                new_password: field_str(ev.fields, "new_password"),
+            })
+            cmds.push(fetch_cmd("change_password", "POST", "/api/v1/auth/password", body))
+        } else if ev.name == "update_instance" {
+            let body = std.json.encode(InstancePayload {
+                name: field_str(ev.fields, "name"),
+                slug: field_str(ev.fields, "slug"),
+                public_url: field_str(ev.fields, "public_url"),
+            })
+            cmds.push(fetch_cmd("update_instance", "PATCH", "/api/v1/instance", body))
+        } else if ev.name == "playground_defaults" {
+            let user = s.me ?? return cmds
+            s.pg_defaults = PlaygroundDefaults {
+                stream: field_str(ev.fields, "stream") != "0",
+                system: field_str(ev.fields, "system"),
+            }
+            if s.pg_messages.is_empty() { reset_playground_params(mut s) }
+            cmds.push(UiCommand { kind: "save_pref", tag: "playground_${user.id}", text: std.json.encode(s.pg_defaults) })
+            set_toast(mut s, mut cmds, "ok", "Playground defaults saved")
         } else if ev.name == "create_invite" {
             s.busy = true
             let body = std.json.encode(InvitePayload {
@@ -496,6 +566,9 @@ pub fn apply_event(mut s: UiState, ev: UiEvent) -> Vec<UiCommand> {
             })
             cmds.push(fetch_cmd("mut_ok", "POST", "/api/v1/federation/peers", body))
         } else if ev.name == "playground_send" {
+            if s.pg_streaming {
+                return cmds
+            }
             let prompt = field_str(ev.fields, "prompt")
             let model = if !s.pg_model.is_empty() {
                 s.pg_model.clone()
@@ -550,9 +623,12 @@ pub fn apply_response(mut s: UiState, resp: UiApiResponse) -> Vec<UiCommand> {
     s.busy = false
 
     if resp.status == 401 && resp.tag != "auth" {
-        s.token = ""
-        s.me = .None
-        cmds.push(UiCommand { kind: "clear_token" })
+        let err = std.json.Cursor.new(resp.body)
+        if resp.tag == "change_password" && (try err.opt_str("code")).ok() == .Some(.Some("incorrect_password")) {
+            set_toast(mut s, mut cmds, "err", extract_err_msg(resp.body, resp.status))
+            return cmds
+        }
+        clear_account(mut s, mut cmds)
         return cmds
     }
     if resp.status < 200 || resp.status >= 300 {
@@ -560,19 +636,39 @@ pub fn apply_response(mut s: UiState, resp: UiApiResponse) -> Vec<UiCommand> {
         return cmds
     }
 
-    if resp.tag == "instance" {
+    if resp.tag == "instance" || resp.tag == "update_instance" {
         if (try std.json.decode<InstanceInfo>(resp.body)) is .Ok(info) {
             s.instance = info
             if s.instance.setup_required { s.auth_mode = "setup" }
+            if resp.tag == "update_instance" {
+                s.overview.instance = s.instance.clone()
+                set_toast(mut s, mut cmds, "ok", "Collective settings saved")
+            }
         }
-    } else if resp.tag == "me" {
-        if (try std.json.decode<User>(resp.body)) is .Ok(u) { s.me = .Some(u) }
+    } else if resp.tag == "me" || resp.tag == "update_profile" {
+        if (try std.json.decode<User>(resp.body)) is .Ok(u) {
+            if resp.tag == "me" {
+                cmds.push(UiCommand { kind: "load_playground", tag: "playground_${u.id}" })
+            } else {
+                set_toast(mut s, mut cmds, "ok", "Profile saved")
+            }
+            s.me = .Some(u)
+        }
+    } else if resp.tag == "sessions" {
+        if (try std.json.decode<SessionStatus>(resp.body)) is .Ok(status) {
+            s.active_sessions = .Some(status.active_sessions)
+        }
+    } else if resp.tag == "change_password" || resp.tag == "revoke_others" {
+        let msg = if resp.tag == "change_password" { "Password changed. Other sessions signed out." } else { "Other sessions signed out" }
+        set_toast(mut s, mut cmds, "ok", msg)
+        cmds.push(fetch_cmd("sessions", "GET", "/api/v1/auth/sessions"))
     } else if resp.tag == "auth" {
         if (try std.json.decode<AuthResponse>(resp.body)) is .Ok(a) {
             s.token = a.token.clone()
-            s.me = .Some(a.user)
             s.instance.setup_required = false
             cmds.push(UiCommand { kind: "save_token", text: a.token })
+            cmds.push(UiCommand { kind: "load_playground", tag: "playground_${a.user.id}" })
+            s.me = .Some(a.user)
             queue_sync_for_tab(s.tab, mut cmds)
             cmds.push(fetch_cmd("catalog", "GET", "/api/v1/catalog"))
         }
@@ -635,8 +731,7 @@ pub fn apply_response(mut s: UiState, resp: UiApiResponse) -> Vec<UiCommand> {
     cmds
 }
 
-priv fn write_frame_to_buf(frame: UiFrame, mut out: [u8]) -> u32 {
-    let encoded = std.json.encode(frame)
+priv fn write_str_to_buf(encoded: str, mut out: [u8]) -> u32 {
     let raw: [u8] = encoded
     let n = raw.len()
     if n <= out.len() {
@@ -657,30 +752,44 @@ pub fn ui_destroy(handle: u64) {
     let _ = std.hot.try_box_drop<UiState>(handle)
 }
 
+@export("ui_read_cached")
+pub fn ui_read_cached(handle: u64, mut out: [u8]) -> u32 {
+    let encoded = std.hot.try_with_box<UiState, str>(handle) { s =>
+        s.cached_frame.clone()
+    } ?? ""
+    write_str_to_buf(encoded, mut out)
+}
+
 @export("ui_render")
 pub fn ui_render(handle: u64, mut out: [u8]) -> u32 {
-    let frame = std.hot.try_with_box<UiState, UiFrame>(handle) { s =>
-        UiFrame { html: render_app(s), cmds: [] }
-    } ?? UiFrame { html: "", cmds: [] }
-    write_frame_to_buf(frame, mut out)
+    let encoded = std.hot.try_with_box_mut<UiState, str>(handle) { mut s =>
+        let enc = std.json.encode(UiFrame { html: render_app(s), cmds: [] })
+        s.cached_frame = enc.clone()
+        enc
+    } ?? std.json.encode(UiFrame { html: "", cmds: [] })
+    write_str_to_buf(encoded, mut out)
 }
 
 @export("ui_event")
 pub fn ui_event(handle: u64, payload: [u8], mut out: [u8]) -> u32 {
     let ev = (try std.json.decode_bytes<UiEvent>(payload)).ok() ?? UiEvent { kind: "noop" }
-    let frame = std.hot.try_with_box_mut<UiState, UiFrame>(handle) { mut s =>
+    let encoded = std.hot.try_with_box_mut<UiState, str>(handle) { mut s =>
         let cmds = apply_event(mut s, ev)
-        UiFrame { html: render_app(s), cmds }
-    } ?? UiFrame { html: "", cmds: [] }
-    write_frame_to_buf(frame, mut out)
+        let enc = std.json.encode(UiFrame { html: render_app(s), cmds })
+        s.cached_frame = enc.clone()
+        enc
+    } ?? std.json.encode(UiFrame { html: "", cmds: [] })
+    write_str_to_buf(encoded, mut out)
 }
 
 @export("ui_response")
 pub fn ui_response(handle: u64, payload: [u8], mut out: [u8]) -> u32 {
     let resp = (try std.json.decode_bytes<UiApiResponse>(payload)).ok() ?? UiApiResponse { tag: "", status: 0, body: "" }
-    let frame = std.hot.try_with_box_mut<UiState, UiFrame>(handle) { mut s =>
+    let encoded = std.hot.try_with_box_mut<UiState, str>(handle) { mut s =>
         let cmds = apply_response(mut s, resp)
-        UiFrame { html: render_app(s), cmds }
-    } ?? UiFrame { html: "", cmds: [] }
-    write_frame_to_buf(frame, mut out)
+        let enc = std.json.encode(UiFrame { html: render_app(s), cmds })
+        s.cached_frame = enc.clone()
+        enc
+    } ?? std.json.encode(UiFrame { html: "", cmds: [] })
+    write_str_to_buf(encoded, mut out)
 }

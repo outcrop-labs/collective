@@ -6,7 +6,7 @@
 
 - **Server (`collective-server`)**: Native Blood HTTP/1.1 + SSE reverse-proxy (`pkg/http`, `PipeLane.Live`) with embedded SQLite 3 (`pkg/bsqlite`), Argon2id + BLAKE2s + Ed25519 crypto (`std.crypto`), and GCRA token-bucket rate limits (`pkg/ratelimit`).
 - **Worker Daemon (`collective-agent`)**: Native Blood outbound NAT-piercing tunnel agent so friends behind home routers can share Ollama / vLLM / llama.cpp models and GPU VRAM without port forwarding.
-- **Web UI (`collective_ui.wasm`)**: Pure Blood compiled directly to freestanding `wasm32-unknown-unknown` WebAssembly, served right out of `collective-server` — zero Node.js, zero JS framework build step. Styled in Soviet Constructivist Cyberpunk with **Russo One**, **Geist**, and **Geist Mono**.
+- **Web UI (`collective_ui.wasm`)**: Pure Blood compiled directly to freestanding `wasm32-unknown-unknown` WebAssembly, served right out of `collective-server` — zero Node.js, zero JS framework build step. Styled in Soviet Constructivist Cyberpunk ("The Relay") with **Tektur**, **Barlow Semi Condensed**, and **IBM Plex Mono**, dual **Night Shift** (dark) and **People's Press** (light) themes, and original Constructivist SVG artwork.
 
 ## Features (v0.1)
 
@@ -31,6 +31,14 @@ chmod +x build.sh
 
 Open **`http://localhost:8080`** in your browser and enter the Founder Setup Token printed in stdout.
 
+### Settings
+
+Open **Settings** from the sidebar or the gear in the mobile header. You can edit your profile, change your password, and sign out other sessions. Changing your password keeps this session signed in and signs out the rest.
+
+Theme (`Shift+T`) and telemetry density (`Shift+A`) are browser preferences. Playground delivery mode and system prompt defaults are saved per account in this browser and applied to new chats.
+
+Admins can rename the collective and edit its federation slug and public URL. These values are stored in the database after first setup. **About** shows the public OpenAI-compatible endpoint and the SHA-256 fingerprint of the instance’s Ed25519 public key.
+
 ### Environment Variables (`collective-server`)
 
 | Variable | Default | Purpose |
@@ -38,7 +46,7 @@ Open **`http://localhost:8080`** in your browser and enter the Founder Setup Tok
 | `COLLECTIVE_PORT` | `8080` | HTTP listen port |
 | `COLLECTIVE_DB` | `./collective.db` | Embedded SQLite 3 database path |
 | `COLLECTIVE_ASSETS_DIR` | `./assets` | Static & WASM UI asset directory |
-| `COLLECTIVE_NAME` | `Outcrop Labs Collective` | Instance display name |
+| `COLLECTIVE_NAME` | `Collective` | Instance display name |
 | `COLLECTIVE_SLUG` | `outcrop-labs` | Federation slug |
 | `COLLECTIVE_PUBLIC_URL` | `http://localhost:8080` | Advertised public base URL |
 | `COLLECTIVE_SETUP_TOKEN` | random | One-time first-boot founder token |

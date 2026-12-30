@@ -173,3 +173,89 @@ test "end-to-end exchange: setup, invite, node, api key, openai chat with failov
         assert r_next.status == 204
     }
 }
+
+test "account settings, session revocation and admin instance updates" {
+    provide {
+        std.sys.Host,
+        http.Client.Stub(.empty()),
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        CollectiveExchange(ServerLaunchConfig { db_path: ":memory:" }),
+    } {
+        let srv = http.TestServer.new()?
+        let me = "/api/v1/auth/me"
+        let password = "/api/v1/auth/password"
+        let sessions = "/api/v1/auth/sessions"
+        let revoke = "/api/v1/auth/sessions/revoke_others"
+        let instance = "/api/v1/instance"
+        let login = "/api/v1/auth/login"
+        assert srv.call(http.TestReq.patch(me)).status == 401
+        assert srv.call(http.TestReq.post(password)).status == 401
+        assert srv.get(sessions).status == 401
+        assert srv.call(http.TestReq.post(revoke)).status == 401
+        assert srv.call(http.TestReq.patch(instance)).status == 401
+
+        let setup = srv.post_json("/api/v1/auth/setup", collective.core.SetupRequest { username: "owner", password: "founder-pass" })
+        let admin = setup.json<collective.core.AuthResponse>()?
+        let invite = srv.call(http.TestReq.post("/api/v1/invites").bearer(admin.token).json(collective.core.CreateInviteRequest {}))
+        let code = invite.json<collective.core.Invite>()?.code
+        let registered = srv.post_json("/api/v1/auth/register", collective.core.RegisterRequest {
+            invite_code: code, username: "member", password: "member-pass",
+        })
+        let member = registered.json<collective.core.AuthResponse>()?
+        assert srv.call(http.TestReq.patch(me).bearer(member.token).body_json(r#"{"username":"  "}"#)).status == 400
+        assert srv.call(http.TestReq.patch(me).bearer(member.token).body_json(r#"{"username":" owner "}"#)).status == 409
+        let edited = srv.call(http.TestReq.patch(me).bearer(member.token).json(collective.core.UpdateProfileRequest {
+            username: " alex ", display_name: " Alex S. ",
+        }))
+        assert edited.status == 200
+        let profile = edited.json<collective.core.User>()?
+        assert profile.username == "alex"
+        assert profile.display_name == "Alex S."
+        assert profile.id == member.user.id
+        assert profile.role == "member"
+        assert profile.invited_by == admin.user.username
+        let again = srv.call(http.TestReq.patch(me).bearer(member.token).body_json(r#"{"username":"alex","display_name":"Alex"}"#))
+        assert again.status == 200
+        assert srv.call(http.TestReq.get(me).bearer(member.token)).json<collective.core.User>()?.display_name == "Alex"
+
+        let before = srv.get(instance).json<collective.core.InstanceInfo>()?
+        assert before.name == "Collective"
+        assert srv.call(http.TestReq.patch(instance).bearer(member.token).body_json(r#"{"name":"No"}"#)).status == 403
+        let saved = srv.call(http.TestReq.patch(instance).bearer(admin.token).json(collective.core.UpdateInstanceRequest {
+            name: " West ", slug: " west ", public_url: " https://west.example ",
+        }))
+        assert saved.status == 200
+        let info = saved.json<collective.core.InstanceInfo>()?
+        assert info.name == "West"
+        assert info.slug == "west"
+        assert info.public_url == "https://west.example"
+        assert info.ed25519_pub_hex == before.ed25519_pub_hex
+        assert info.org == "Outcrop Labs"
+        assert srv.call(http.TestReq.patch(instance).bearer(admin.token).body_json(r#"{"slug":"  "}"#)).status == 200
+        assert srv.get(instance).json<collective.core.InstanceInfo>()? == info
+
+        let credentials = collective.core.LoginRequest { username: "alex", password: "member-pass" }
+        let second = srv.post_json(login, credentials).json<collective.core.AuthResponse>()?
+        let active = srv.call(http.TestReq.get(sessions).bearer(member.token))
+        assert active.status == 200
+        assert active.json<collective.core.SessionStatus>()?.active_sessions == 2
+        assert srv.call(http.TestReq.post(revoke).bearer(member.token)).status == 200
+        assert srv.call(http.TestReq.get(me).bearer(second.token)).status == 401
+        let third = srv.post_json(login, credentials).json<collective.core.AuthResponse>()?
+        assert srv.call(http.TestReq.post(password).bearer(member.token).body_json(r#"{"current_password":"wrong","new_password":"new-pass"}"#)).status == 401
+        assert srv.call(http.TestReq.post(password).bearer(member.token).body_json(r#"{"current_password":"member-pass","new_password":"short"}"#)).status == 400
+        assert srv.call(http.TestReq.get(me).bearer(third.token)).status == 200
+        let changed = srv.call(http.TestReq.post(password).bearer(member.token).json(collective.core.ChangePasswordRequest {
+            current_password: "member-pass", new_password: "new-pass",
+        }))
+        assert changed.status == 200
+        assert changed.json<collective.core.GenericOk>()?.ok
+        assert srv.call(http.TestReq.get(me).bearer(third.token)).status == 401
+        assert srv.call(http.TestReq.get(sessions).bearer(member.token)).json<collective.core.SessionStatus>()?.active_sessions == 1
+        assert srv.call(http.TestReq.get(me).bearer(admin.token)).status == 200
+        assert srv.post_json(login, credentials).status == 401
+        assert srv.post_json(login, collective.core.LoginRequest { username: "alex", password: "new-pass" }).status == 200
+    }
+}

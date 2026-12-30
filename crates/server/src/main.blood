@@ -21,7 +21,7 @@ priv fn run_server() -> u8 needs { std.sys.Host } {
     let port: u16 = env_u16("COLLECTIVE_PORT", 8080u16)
     let db_path = env_or("COLLECTIVE_DB", "./collective.db")
     let assets_dir = env_or("COLLECTIVE_ASSETS_DIR", "./assets")
-    let inst_name = env_or("COLLECTIVE_NAME", "Outcrop Labs Collective")
+    let inst_name = env_or("COLLECTIVE_NAME", "Collective")
     let inst_slug = env_or("COLLECTIVE_SLUG", "outcrop-labs")
     let public_url = env_or("COLLECTIVE_PUBLIC_URL", "http://localhost:$port")
     let admin_user = env_or("COLLECTIVE_ADMIN_USER", "")

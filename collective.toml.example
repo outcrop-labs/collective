@@ -2,7 +2,7 @@
 # Copy to collective.toml or configure via COLLECTIVE_* environment variables.
 
 [instance]
-name = "Outcrop Labs Collective"
+name = "Collective"
 slug = "outcrop-labs"
 public_url = "http://localhost:8080"
 

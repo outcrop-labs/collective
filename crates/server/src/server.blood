@@ -3,7 +3,7 @@ namespace collective.server
 pub struct ServerLaunchConfig {
     pub db_path: str = ":memory:"
     pub assets_dir: str = "./assets"
-    pub instance_name: str = "Outcrop Labs Collective"
+    pub instance_name: str = "Collective"
     pub instance_slug: str = "outcrop-labs"
     pub public_url: str = "http://localhost:8080"
     pub setup_token: str = ""
@@ -70,11 +70,16 @@ priv fn open_runtime_state(cfg: ServerLaunchConfig) -> Shared<Mutex<RuntimeState
 // Route IDs
 priv const R_HEALTH: u32 = 1u32
 priv const R_INSTANCE: u32 = 2u32
+priv const R_INSTANCE_UPDATE: u32 = 3u32
 priv const R_AUTH_SETUP: u32 = 10u32
 priv const R_AUTH_LOGIN: u32 = 11u32
 priv const R_AUTH_REGISTER: u32 = 12u32
 priv const R_AUTH_LOGOUT: u32 = 13u32
 priv const R_AUTH_ME: u32 = 14u32
+priv const R_AUTH_PROFILE: u32 = 15u32
+priv const R_AUTH_PASSWORD: u32 = 16u32
+priv const R_AUTH_SESSIONS: u32 = 17u32
+priv const R_AUTH_REVOKE_OTHERS: u32 = 18u32
 
 priv const R_OVERVIEW: u32 = 20u32
 priv const R_CATALOG: u32 = 21u32
@@ -141,6 +146,12 @@ priv fn serve_static_asset(assets_dir: str, filename: str) -> http.Response need
         "application/wasm"
     } else if filename.ends_with(".svg") {
         "image/svg+xml"
+    } else if filename.ends_with(".png") {
+        "image/png"
+    } else if filename.ends_with(".webp") {
+        "image/webp"
+    } else if filename.ends_with(".woff2") {
+        "font/woff2"
     } else {
         "application/octet-stream"
     }
@@ -608,12 +619,17 @@ pub layer CollectiveExchange(cfg: ServerLaunchConfig): http.Exchange
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/api/v1/health", R_HEALTH)?
         b.add(.Get, "/api/v1/instance", R_INSTANCE)?
+        b.add(.Patch, "/api/v1/instance", R_INSTANCE_UPDATE)?
 
         b.add(.Post, "/api/v1/auth/setup", R_AUTH_SETUP)?
         b.add(.Post, "/api/v1/auth/login", R_AUTH_LOGIN)?
         b.add(.Post, "/api/v1/auth/register", R_AUTH_REGISTER)?
         b.add(.Post, "/api/v1/auth/logout", R_AUTH_LOGOUT)?
         b.add(.Get, "/api/v1/auth/me", R_AUTH_ME)?
+        b.add(.Patch, "/api/v1/auth/me", R_AUTH_PROFILE)?
+        b.add(.Post, "/api/v1/auth/password", R_AUTH_PASSWORD)?
+        b.add(.Get, "/api/v1/auth/sessions", R_AUTH_SESSIONS)?
+        b.add(.Post, "/api/v1/auth/sessions/revoke_others", R_AUTH_REVOKE_OTHERS)?
 
         b.add(.Get, "/api/v1/overview", R_OVERVIEW)?
         b.add(.Get, "/api/v1/catalog", R_CATALOG)?
@@ -805,7 +821,7 @@ pub layer CollectiveExchange(cfg: ServerLaunchConfig): http.Exchange
                             fail collective.core.StoreError.Unauthorized { detail: "invalid founder setup token" }
                         }
                         if !body.instance_name.trim().is_empty() {
-                            collective.core.update_instance_name(mut st.db, body.instance_name)?
+                            let _ = collective.core.update_instance(mut st.db, collective.core.UpdateInstanceRequest { name: body.instance_name.clone() })?
                         }
                         let user = collective.core.create_user(mut st.db, uid, body.username, body.display_name, "admin", pw_hash, "", now)?
                         collective.core.create_session(mut st.db, sess_hash, user.id, now + st.session_ttl_s, now)?
@@ -841,6 +857,10 @@ pub layer CollectiveExchange(cfg: ServerLaunchConfig): http.Exchange
                 let now = collective.core.now_epoch_s()
                 let saved: Result<(), collective.core.StoreError> = try {
                     Shared.with_mutex(state) { mut st =>
+                        // A password change may have completed while Argon2 was running.
+                        if collective.core.get_password_hash(mut st.db, user.id)? != stored_hash {
+                            fail collective.core.StoreError.Unauthorized { detail: "Invalid username or password" }
+                        }
                         collective.core.create_session(mut st.db, sess_hash, user.id, now + st.session_ttl_s, now)?
                     }
                 }
@@ -893,6 +913,88 @@ pub layer CollectiveExchange(cfg: ServerLaunchConfig): http.Exchange
                 match auth_session(state, req) {
                     .Ok(u) => .Reply(http.Response.json(200, u)),
                     .Err(r) => .Reply(r),
+                }
+            },
+
+            R_AUTH_PROFILE => {
+                let user = match auth_session(state, req) { .Ok(u) => u, .Err(r) => return .Reply(r) }
+                let body = match decode_body<collective.core.UpdateProfileRequest>(req) { .Ok(v) => v, .Err(r) => return .Reply(r) }
+                let res: Result<collective.core.User, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st => collective.core.update_profile(mut st.db, user.id, body)? }
+                }
+                match res {
+                    .Ok(updated) => .Reply(http.Response.json(200, updated)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_AUTH_PASSWORD => {
+                let user = match auth_session(state, req) { .Ok(u) => u, .Err(r) => return .Reply(r) }
+                let body = match decode_body<collective.core.ChangePasswordRequest>(req) { .Ok(v) => v, .Err(r) => return .Reply(r) }
+                let found: Result<str, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st => collective.core.get_password_hash(mut st.db, user.id)? }
+                }
+                let stored = match found { .Ok(hash) => hash, .Err(e) => return .Reply(store_err_response(e)) }
+                if !collective.core.verify_password(body.current_password, stored) {
+                    return .Reply(http.Response.error_json(401, "incorrect_password", "Current password is incorrect"))
+                }
+                if body.new_password.len() < 6 {
+                    return .Reply(http.Response.error_json(400, "weak_password", "Password must be at least 6 characters"))
+                }
+                let pw_opt: Option<str> = try collective.core.hash_password(body.new_password)
+                let new_hash = pw_opt ?? return .Reply(http.Response.error_json(500, "crypto_error", "Failed to hash password"))
+                let thash = collective.core.hash_token(req.bearer() ?? "")
+                let res: Result<(), collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        if collective.core.get_session_user(mut st.db, thash, collective.core.now_epoch_s())? is .None {
+                            fail collective.core.StoreError.Unauthorized { detail: "Invalid or expired session" }
+                        }
+                        collective.core.change_password(mut st.db, user.id, thash, stored, new_hash)?
+                    }
+                }
+                match res {
+                    .Ok(_) => .Reply(http.Response.json(200, collective.core.GenericOk {})),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_AUTH_SESSIONS => {
+                let user = match auth_session(state, req) { .Ok(u) => u, .Err(r) => return .Reply(r) }
+                let res: Result<collective.core.SessionStatus, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st =>
+                        collective.core.session_status(mut st.db, user.id, collective.core.now_epoch_s())?
+                    }
+                }
+                match res {
+                    .Ok(status) => .Reply(http.Response.json(200, status)),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_AUTH_REVOKE_OTHERS => {
+                let user = match auth_session(state, req) { .Ok(u) => u, .Err(r) => return .Reply(r) }
+                let thash = collective.core.hash_token(req.bearer() ?? "")
+                let res: Result<(), collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st => collective.core.revoke_other_sessions(mut st.db, user.id, thash)? }
+                }
+                match res {
+                    .Ok(_) => .Reply(http.Response.json(200, collective.core.GenericOk {})),
+                    .Err(e) => .Reply(store_err_response(e)),
+                }
+            },
+
+            R_INSTANCE_UPDATE => {
+                let user = match auth_session(state, req) { .Ok(u) => u, .Err(r) => return .Reply(r) }
+                if user.role != "admin" {
+                    return .Reply(http.Response.error_json(403, "forbidden", "Only admins can update the collective"))
+                }
+                let body = match decode_body<collective.core.UpdateInstanceRequest>(req) { .Ok(v) => v, .Err(r) => return .Reply(r) }
+                let res: Result<collective.core.InstanceInfo, collective.core.StoreError> = try {
+                    Shared.with_mutex(state) { mut st => collective.core.update_instance(mut st.db, body)? }
+                }
+                match res {
+                    .Ok(info) => .Reply(http.Response.json(200, info)),
+                    .Err(e) => .Reply(store_err_response(e)),
                 }
             },
 

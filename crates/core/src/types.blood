@@ -242,6 +242,30 @@ pub struct LoginRequest {
 }
 
 @derive(std.Json)
+pub struct UpdateProfileRequest {
+    pub username: str = ""
+    pub display_name: str = ""
+}
+
+@derive(std.Json)
+pub struct ChangePasswordRequest {
+    pub current_password: str
+    pub new_password: str
+}
+
+@derive(std.Json)
+pub struct SessionStatus {
+    pub active_sessions: i64
+}
+
+@derive(std.Json)
+pub struct UpdateInstanceRequest {
+    pub name: str = ""
+    pub slug: str = ""
+    pub public_url: str = ""
+}
+
+@derive(std.Json)
 pub struct RegisterRequest {
     pub invite_code: str
     pub username: str

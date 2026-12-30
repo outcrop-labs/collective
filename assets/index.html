@@ -3,17 +3,35 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Collective — Outcrop Labs</title>
+  <title>Collective</title>
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg" />
+  <script>
+    (function () {
+      var theme = 'dark';
+      try {
+        var saved = localStorage.getItem('collective_theme');
+        if (saved === 'light' || saved === 'dark') {
+          theme = saved;
+        } else if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+          theme = 'light';
+        }
+      } catch (_) {}
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.style.colorScheme = theme;
+    })();
+  </script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Geist:wght@400;500;600&family=Russo+One&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Semi+Condensed:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Tektur:wdth,wght@75..100,600..900&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/assets/style.css" />
 </head>
 <body>
   <div id="app">
     <div class="boot-screen">
-      <div class="boot-mark">COLLECTIVE</div>
+      <div class="boot-plate">
+        <div class="boot-mark">COLLECTIVE</div>
+        <div class="boot-sub">Initializing relay…</div>
+      </div>
     </div>
   </div>
   <script type="module" src="/assets/boot.js"></script>

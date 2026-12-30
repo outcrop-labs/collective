@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100%" height="100%">
+  <title>Seize the means of compute</title>
+  <desc>A cantilevered optical relay projects a vermilion beam against a rising sun.</desc>
+  <style>
+    .broadside { display: none }
+    @media (min-aspect-ratio: 3/2) {
+      .poster { display: none }
+      .broadside { display: inline }
+    }
+  </style>
+  <defs>
+    <pattern id="screen" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(25)">
+      <circle cx="2.5" cy="2.5" r="1.38" fill="#161719"/>
+    </pattern>
+    <pattern id="perforation" width="11" height="20" patternUnits="userSpaceOnUse">
+      <path d="M0 0H6V15H0Z" fill="#efe6ce"/>
+    </pattern>
+
+    <!-- Condensed stencil lettering, cut on a 52-unit cap height. -->
+    <path id="S" d="M7 0H26L32 6V17H19V11H13V20L32 28V46L26 52H6L0 46V34H13V41H19V32L0 24V7Z"/>
+    <path id="E" d="M0 0H30V11H13V20H28V31H13V41H30V52H0Z"/>
+    <path id="I" d="M0 0H13V52H0Z"/>
+    <path id="Z" d="M0 0H32V10L14 41H32V52H0V42L18 11H0Z"/>
+    <path id="T" d="M0 0H32V11H23V52H9V11H0Z"/>
+    <path id="H" d="M0 0H13V20H21V0H34V52H21V31H13V52H0Z"/>
+    <path id="M" d="M0 0H16L21 22L26 0H42V52H30V24L25 44H17L12 24V52H0Z"/>
+    <path id="A" fill-rule="evenodd" d="M0 52L8 0H28L36 52H23L22 43H14L13 52ZM15 33H21L18 10Z"/>
+    <path id="N" d="M0 0H13L22 26V0H34V52H21L12 27V52H0Z"/>
+    <path id="O" fill-rule="evenodd" d="M7 0H27L34 7V45L27 52H7L0 45V7ZM13 11V41H21V11Z"/>
+    <path id="F" d="M0 0H28V11H13V21H27V32H13V52H0Z"/>
+    <path id="C" d="M7 0H26L32 6V20H19V11H13V41H19V32H32V46L26 52H7L0 45V7Z"/>
+    <path id="P" fill-rule="evenodd" d="M0 0H25L32 7V27L25 34H13V52H0ZM13 11V23H20V11Z"/>
+    <path id="U" d="M0 0H13V41H21V0H34V45L27 52H7L0 45Z"/>
+    <g id="slogan" fill="#151719">
+      <use xlink:href="#S"/><use xlink:href="#E" x="36"/><use xlink:href="#I" x="70"/><use xlink:href="#Z" x="87"/>
+      <use xlink:href="#E" x="123"/><use xlink:href="#T" x="168"/><use xlink:href="#H" x="204"/><use xlink:href="#E" x="242"/>
+      <g transform="translate(0 58) scale(.996 1)">
+        <use xlink:href="#M"/><use xlink:href="#E" x="46"/><use xlink:href="#A" x="79"/><use xlink:href="#N" x="119"/>
+        <use xlink:href="#S" x="157"/><use xlink:href="#O" x="204"/><use xlink:href="#F" x="242"/>
+      </g>
+      <g transform="translate(0 116) scale(1.046 1)" fill="#ca261a">
+        <use xlink:href="#C"/><use xlink:href="#O" x="36"/><use xlink:href="#M" x="74"/><use xlink:href="#P" x="120"/>
+        <use xlink:href="#U" x="156"/><use xlink:href="#T" x="194"/><use xlink:href="#E" x="230"/>
+      </g>
+    </g>
+
+    <g id="relay" fill="#151719">
+      <!-- Solar dial and suspension wires. -->
+      <circle cx="451" cy="301" r="139" fill="#e73521"/>
+      <g fill="none" stroke="#151719">
+        <circle cx="451" cy="301" r="153"/>
+        <path d="M451 130V162M604 301H620M530 165L536 155M587 222L597 216M372 165L366 155" stroke-width="2"/>
+        <path d="M410 84L685 543M410 126L650 604M410 84L307 283M410 84L372 237"/>
+        <path d="M534 345L730 512M534 352L730 519" stroke-width="2"/>
+      </g>
+      <!-- Aerial and signal cabin. -->
+      <path d="M407 31H411V172H407ZM400 106H418V181H400ZM443 100H446V206H443ZM382 136H386V211H382Z"/>
+      <path d="M407 31H411V61H407Z" fill="#e73521"/>
+      <path d="M397 74H422M397 82H422M397 90H422M397 98H422" fill="none" stroke="#151719" stroke-width="3"/>
+      <path d="M391 173L428 161L451 169V225H391Z"/>
+      <path d="M394 179L425 169V218H394Z" fill="#efe6ce"/>
+      <path d="M394 179L425 169V218H394Z" fill="url(#screen)"/>
+      <path d="M361 201L441 176L478 189V200L392 228L361 214Z"/>
+      <path d="M361 209L441 184V190L361 215Z" fill="#efe6ce"/>
+      <path d="M376 214L444 193L467 202V243H376Z"/>
+      <path d="M384 216L433 201V213L384 228Z" fill="#efe6ce"/>
+      <path d="M396 209V228M408 204V223M420 201V219" stroke="#151719" stroke-width="3"/>
+
+      <!-- Signal cone and screen-printed distant plane. -->
+      <path d="M247 363L-420 511V1055Z" fill="#e73521"/>
+      <path d="M247 363L-420 489" stroke="#151719" stroke-width="2"/>
+      <path d="M-380 959L367 386V843H-380Z" fill="url(#screen)"/>
+
+      <!-- Tapered shaft. The front face is a continuous open steel bay. -->
+      <path d="M347 356L454 320L490 359L552 860H207Z"/>
+      <path d="M369 382L435 358L428 840H271Z" fill="#efe6ce"/>
+      <path d="M347 526L438 383M367 412L436 484M302 740L437 574M319 625L430 712" fill="none" stroke="#151719" stroke-width="10"/>
+      <path d="M328 503L438 454M300 670L437 605" fill="none" stroke="#151719" stroke-width="6"/>
+      <path d="M463 395L480 408L511 770L469 793Z" fill="#efe6ce"/>
+      <path d="M463 395L480 408L511 770L469 793Z" fill="url(#screen)"/>
+      <path d="M441 444H449L452 733H439Z" fill="url(#perforation)"/>
+      <path d="M235 397L367 395L338 532Z"/>
+      <path d="M275 420L353 416L334 499Z" fill="#efe6ce"/>
+      <path d="M277 420L353 416L334 499Z" fill="url(#screen)"/>
+      <path d="M262 555L504 451L561 481V513L309 634L262 602Z"/>
+      <path d="M262 555L504 451V473L262 580Z" fill="#e73521"/>
+      <path d="M262 589L504 481V488L262 598Z" fill="#efe6ce"/>
+      <path d="M267 555V533L504 431V453M286 526V548M310 516V538M334 505V527M358 495V517M382 485V507M406 474V496M430 464V486M454 454V476M478 443V465" fill="none" stroke="#151719" stroke-width="2.5"/>
+
+      <!-- Projecting lens carriage, glazing and exposed soffit. -->
+      <path d="M211 298L487 210L542 234V344L272 441L211 395Z"/>
+      <path d="M211 302L487 215V313L211 398Z" fill="#efe6ce"/>
+      <path d="M211 302L487 215V313L211 398Z" fill="url(#screen)"/>
+      <path d="M211 312L487 225V253L211 341ZM211 350L487 263V272L211 359Z"/>
+      <path d="M318 289L475 239" fill="none" stroke="#efe6ce" stroke-width="11" stroke-dasharray="14 5"/>
+      <path d="M496 231L532 247V269L496 255Z" fill="url(#screen)" stroke="#efe6ce" stroke-width="2"/>
+      <path d="M316 387L498 329" stroke="#efe6ce" stroke-width="7" stroke-dasharray="3 6"/>
+      <path d="M211 291L487 204L544 228V237L487 214L211 301Z"/>
+      <path d="M210 293V274L354 229V246M234 267V286M258 259V278M282 252V271M306 244V263M330 237V256" fill="none" stroke="#151719" stroke-width="2.5"/>
+
+      <!-- Optic. -->
+      <circle cx="247" cy="363" r="82"/>
+      <circle cx="247" cy="363" r="70" fill="none" stroke="#efe6ce" stroke-width="2"/>
+      <circle cx="247" cy="363" r="58" fill="#efe6ce"/>
+      <circle cx="247" cy="363" r="43"/>
+      <circle cx="247" cy="363" r="23" fill="#e73521"/>
+      <circle cx="257" cy="352" r="7" fill="#efe6ce"/>
+      <path d="M247 286V301M170 363H185M247 425V440M309 363H324" stroke="#efe6ce" stroke-width="4"/>
+
+      <!-- Lower viaduct. -->
+      <path d="M-40 645L273 585L264 630L-40 708ZM78 660L100 655L89 787H68Z"/>
+      <path d="M-30 655L253 599M-30 667L245 611" fill="none" stroke="#efe6ce" stroke-width="4"/>
+      <path d="M-30 628L269 570M19 617V640M52 611V634M85 605V628M118 599V622M151 592V615M184 586V609M217 580V603M250 573V596" fill="none" stroke="#151719" stroke-width="2"/>
+      <path d="M198 629L273 607L224 783H162ZM525 621L776 465V850H446Z"/>
+      <path d="M528 632L738 497V530L530 679Z" fill="#e73521"/>
+    </g>
+  </defs>
+
+  <rect width="100%" height="100%" fill="#efe6ce"/>
+  <svg class="poster" viewBox="0 0 600 706" preserveAspectRatio="xMinYMin slice">
+    <use xlink:href="#relay"/>
+    <use xlink:href="#slogan" x="40" y="42"/>
+  </svg>
+  <svg class="broadside" viewBox="0 0 900 450" preserveAspectRatio="xMidYMid slice">
+    <use xlink:href="#relay" transform="translate(310 -43) scale(.96)"/>
+    <use xlink:href="#slogan" transform="translate(50 65) scale(1.24)"/>
+  </svg>
+</svg>

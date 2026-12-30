@@ -212,3 +212,25 @@ test "router scoring, concurrency slots, fallbacks and rate limits" {
     assert rl.check_rpm("k1", 2, 1_000_000_000) is .None
     assert rl.check_rpm("k1", 2, 1_000_000_000) is .Some(_)
 }
+
+test "session counts exclude expired tokens and password changes are atomic" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+        let _ = create_user(mut db, "u1", "one", "", "admin", "old", "", 1)?
+        create_session(mut db, "current", "u1", 500, 1)?
+        create_session(mut db, "other", "u1", 300, 1)?
+        create_session(mut db, "expired", "u1", 100, 1)?
+        create_session(mut db, "unrelated", "u2", 500, 1)?
+        assert session_status(mut db, "u1", 100)?.active_sessions == 2
+        let stale = try change_password(mut db, "u1", "current", "stale", "invalid")
+        assert stale is .Err(_)
+        assert get_password_hash(mut db, "u1")? == "old"
+        assert session_status(mut db, "u1", 100)?.active_sessions == 2
+        change_password(mut db, "u1", "current", "old", "new")?
+        assert get_password_hash(mut db, "u1")? == "new"
+        assert get_session_user(mut db, "current", 100)? is .Some(_)
+        assert session_status(mut db, "u1", 100)?.active_sessions == 1
+        assert session_status(mut db, "u2", 100)?.active_sessions == 1
+    }
+}

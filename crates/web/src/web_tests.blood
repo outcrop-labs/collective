@@ -15,6 +15,16 @@ test "ui renders headerless toolbars, standard vs advanced disclosure, modals, a
     assert auth_html.contains("Initialize Node")
     assert auth_html.contains("Outcrop &lt;West&gt;")
     assert auth_html.contains("SEIZE THE MEANS OF COMPUTE")
+    assert auth_html.contains("data-screen=\"auth\"")
+    assert auth_html.contains("data-theme-choice=\"dark\"")
+    assert auth_html.contains("data-theme-choice=\"light\"")
+    assert auth_html.contains("/assets/agitprop-tower.svg")
+    assert auth_html.contains("aria-label=\"Night Shift\"")
+    assert auth_html.contains("aria-label=\"People&#39;s Press\"")
+    assert auth_html.contains("COLLECTIVE")
+    assert !auth_html.contains("OUTCROP LABS")
+    assert !auth_html.contains("Outcrop Labs")
+    assert !auth_html.contains("MITNC-1.0")
     assert !auth_html.contains("WASM")
 
     let _ = apply_response(mut s, UiApiResponse {
@@ -28,23 +38,256 @@ test "ui renders headerless toolbars, standard vs advanced disclosure, modals, a
     let _ = apply_event(mut s, UiEvent { kind: "action", name: "open_modal", arg: "create_key" })
     let key_simple = render_app(s)
     assert key_simple.contains("Create API key")
+    assert key_simple.contains("data-modal=\"create_key\"")
+    assert key_simple.contains("aria-expanded=\"false\"")
+    assert key_simple.contains("class=\"shell\" inert")
+    assert key_simple.contains("data-scroll-id=\"modal-create_key\"")
     assert !key_simple.contains("Routing strategy")
 
     let _ = apply_event(mut s, UiEvent { kind: "action", name: "toggle_form_advanced" })
     let key_adv = render_app(s)
     assert key_adv.contains("Routing strategy")
+    assert key_adv.contains("aria-expanded=\"true\"")
 
-    // Close modal and verify all 7 tabs render cleanly with zero redundant <h1> tags
+    // Close modal and verify all tabs render cleanly with zero redundant <h1> tags
     let _ = apply_event(mut s, UiEvent { kind: "action", name: "close_modal" })
-    let tabs: Vec<str> = ["overview", "models", "playground", "keys", "nodes", "compute", "federation"]
+    let tabs: Vec<str> = ["overview", "models", "playground", "keys", "nodes", "compute", "federation", "settings"]
     for i in 0u64..tabs.len() {
         let _ = apply_event(mut s, UiEvent { kind: "action", name: "nav", arg: tabs[i].clone() })
         let html = render_app(s)
         assert html.contains("COLLECTIVE")
+        assert !html.contains("OUTCROP LABS")
+        assert html.contains("data-action=\"nav\" data-arg=\"settings\"")
+        assert html.contains("data-screen=\"app\"")
+        assert html.contains("data-tab=\"${tabs[i]}\"")
+        assert html.contains("data-theme-choice=\"dark\"")
+        assert html.contains("data-theme-choice=\"light\"")
+        assert html.contains("aria-current=\"page\"")
+        assert html.contains("aria-pressed=")
+        assert html.contains("data-scroll-id=\"sidebar-rail\"")
+        assert html.contains("aria-label=\"Sign out\" title=\"Sign out\"")
+        if tabs[i] != "settings" {
+            assert !html.contains("Outcrop Labs")
+            assert !html.contains("MITNC-1.0")
+        }
+        if tabs[i] == "overview" {
+            assert html.contains("aria-label=\"Copy API endpoint\"")
+            assert html.contains("aria-label=\"Refresh overview\"")
+            assert html.contains("class=\"plate\"")
+            assert html.contains("data-plate=\"relay\"")
+            assert html.contains("class=\"relay-wave\"")
+        } else if tabs[i] == "models" {
+            assert html.contains("aria-label=\"Filter models\"")
+            assert html.contains("data-scroll-id=\"tbl-models\"")
+            assert html.contains("data-plate=\"optic\"")
+            assert html.contains("class=\"optic-reticle\"")
+        } else if tabs[i] == "playground" {
+            assert html.contains("class=\"optic-reticle\"")
+            assert html.contains("aria-label=\"Target model\"")
+            assert html.contains("aria-label=\"Prompt message\"")
+            assert html.contains("aria-label=\"Parameters\"")
+            assert html.contains("aria-label=\"Send prompt\"")
+            assert html.contains("aria-expanded=\"false\"")
+        } else if tabs[i] == "keys" {
+            assert html.contains("data-plate=\"cipher\"")
+            assert html.contains("class=\"cipher-track\"")
+        } else if tabs[i] == "nodes" {
+            assert html.contains("class=\"relay-wave\"")
+        } else if tabs[i] == "compute" {
+            assert html.contains("data-plate=\"rack\"")
+            assert html.contains("class=\"rack-led\"")
+        } else if tabs[i] == "federation" {
+            assert html.contains("data-plate=\"federation\"")
+            assert html.contains("class=\"federation-link\"")
+        } else if tabs[i] == "settings" {
+            assert html.contains("aria-label=\"Settings\" title=\"Settings\" aria-current=\"page\"")
+            assert html.contains("data-form=\"update_profile\"")
+            assert html.contains("data-form=\"change_password\"")
+            assert html.contains("data-action=\"revoke_others\"")
+            assert html.contains("data-form=\"playground_defaults\"")
+            assert html.contains("data-form=\"update_instance\"")
+            assert html.contains("Built by Outcrop Labs")
+            assert html.contains("MIT + NO CLAUDE (MITNC-1.0)")
+            assert html.contains("SEIZE THE MEANS OF COMPUTE")
+            assert html.contains("Shift+T")
+            assert html.contains("Shift+A")
+        }
         assert !html.contains("<h1")
         assert !html.contains("WASM")
     }
 
+    // Drawer carries dialog semantics and marks background shell inert
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "nav", arg: "models" })
+    let _ = apply_response(mut s, UiApiResponse {
+        tag: "catalog",
+        status: 200,
+        body: r#"[{"id":"qwen-32b","total_concurrency":4,"active_slots":0,"online_nodes":1,"avg_latency_ms":120,"max_context_length":32768,"providers":["local"]}]"#,
+    })
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "select_model", arg: "qwen-32b" })
+    let drawer_html = render_app(s)
+    assert drawer_html.contains("class=\"shell\" inert")
+    assert drawer_html.contains("class=\"drawer\" role=\"dialog\" aria-modal=\"true\" aria-labelledby=\"drawer-heading\"")
+    assert drawer_html.contains("id=\"drawer-heading\"")
+    assert drawer_html.contains("aria-label=\"Copy cURL command\"")
+    assert drawer_html.contains("aria-label=\"Inspect model\"")
+    assert drawer_html.contains("aria-label=\"Try in Playground\"")
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "close_drawer" })
+
+    // Duplicate playground_send while streaming is ignored
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "nav", arg: "playground" })
+    let pg_fields: Map<str, str> = Map.new()
+    pg_fields.insert("prompt", "ping")
+    let send_cmds_1 = apply_event(mut s, UiEvent { kind: "submit", name: "playground_send", fields: pg_fields })
+    assert send_cmds_1.len() == 1
+    assert s.pg_streaming
+    assert s.pg_messages.len() == 2
+    let pg_fields_2: Map<str, str> = Map.new()
+    pg_fields_2.insert("prompt", "duplicate")
+    let send_cmds_2 = apply_event(mut s, UiEvent { kind: "submit", name: "playground_send", fields: pg_fields_2 })
+    assert send_cmds_2.is_empty()
+    assert s.pg_messages.len() == 2
+    let streaming_html = render_app(s)
+    assert streaming_html.contains("data-streaming=\"1\"")
+    assert streaming_html.contains("stream-cursor")
+
+    // ui_read_cached returns the exact encoded bytes for oversized mutating ui_event
+    let h = ui_create()
+    let ev_json = std.json.encode(UiEvent { kind: "action", name: "open_modal", arg: "create_key" })
+    let ev_bytes: [u8] = ev_json
+    let small_buf: Vec<u8> = []
+    for _i in 0u64..16 {
+        small_buf.push(0u8)
+    }
+    let needed = ui_event(h, ev_bytes, mut small_buf.slice_mut(0, 16))
+    assert needed > 16u32
+    let full_buf: Vec<u8> = []
+    for _i in 0u64..65536 {
+        full_buf.push(0u8)
+    }
+    let read_len = ui_read_cached(h, mut full_buf.slice_mut(0, 65536))
+    assert read_len == needed
+    let cached_frame = std.json.decode_bytes<UiFrame>(full_buf.view_of()[0..read_len.to_u64()])?
+    assert cached_frame.html.contains("data-modal=\"create_key\"")
+    ui_destroy(h)
+
+    // Also verify ui_event with commands caches cmds cleanly without replay
+    let h2 = ui_create()
+    let boot_json = std.json.encode(UiEvent { kind: "boot", arg: "http://localhost:8080", value: "" })
+    let boot_bytes: [u8] = boot_json
+    let tiny_boot: Vec<u8> = []
+    for _i in 0u64..16 {
+        tiny_boot.push(0u8)
+    }
+    let boot_needed = ui_event(h2, boot_bytes, mut tiny_boot.slice_mut(0, 16))
+    assert boot_needed > 16u32
+    let boot_full: Vec<u8> = []
+    for _i in 0u64..65536 {
+        boot_full.push(0u8)
+    }
+    let boot_read = ui_read_cached(h2, mut boot_full.slice_mut(0, 65536))
+    assert boot_read == boot_needed
+    let boot_frame = std.json.decode_bytes<UiFrame>(boot_full.view_of()[0..boot_read.to_u64()])?
+    assert boot_frame.cmds.len() == 1
+    assert boot_frame.cmds[0].url == "/api/v1/instance"
+    ui_destroy(h2)
+
     let _ = apply_event(mut s, UiEvent { kind: "action", name: "set_mode", arg: "1" })
     assert s.advanced_mode
+}
+
+test "settings edit the current account and keep password errors separate from expired sessions" {
+    let s = UiState.new()
+    let _ = apply_event(mut s, UiEvent { kind: "boot", value: "active" })
+    let prefs = apply_response(mut s, UiApiResponse {
+        tag: "me", status: 200,
+        body: r#"{"id":"member","username":"alex","invited_by":"A <B>","role":"member"}"#,
+    })
+    assert prefs[0].kind == "load_playground"
+    assert prefs[0].tag == "playground_member"
+    let nav = apply_event(mut s, UiEvent { kind: "action", name: "nav", arg: "settings" })
+    assert nav[nav.len() - 1].url == "/api/v1/auth/sessions"
+    let _ = apply_response(mut s, UiApiResponse { tag: "sessions", status: 200, body: r#"{"active_sessions":2}"# })
+    let html = render_app(s)
+    assert html.contains("2 active sessions")
+    assert html.contains("A &lt;B&gt;")
+    assert !html.contains("data-form=\"update_instance\"")
+    let revoke = apply_event(mut s, UiEvent { kind: "action", name: "revoke_others" })
+    assert revoke[0].method == "POST"
+    assert revoke[0].url == "/api/v1/auth/sessions/revoke_others"
+
+    let profile: Map<str, str> = Map.new()
+    profile.insert("username", "sam")
+    profile.insert("display_name", "Sam")
+    let patch = apply_event(mut s, UiEvent { kind: "submit", name: "update_profile", fields: profile })
+    assert patch[0].method == "PATCH"
+    assert patch[0].url == "/api/v1/auth/me"
+    let _ = apply_response(mut s, UiApiResponse {
+        tag: patch[0].tag.clone(), status: 200,
+        body: r#"{"id":"member","username":"sam","display_name":"Sam & Co."}"#,
+    })
+    assert render_app(s).contains("Sam &amp; Co.")
+    assert s.toast_msg == "Profile saved"
+
+    let fields: Map<str, str> = Map.new()
+    fields.insert("current_password", "current-password-value")
+    fields.insert("new_password", "new-password-value")
+    let password = apply_event(mut s, UiEvent { kind: "submit", name: "change_password", fields })
+    assert password[0].url == "/api/v1/auth/password"
+    assert !render_app(s).contains("new-password-value")
+    let _ = apply_response(mut s, UiApiResponse {
+        tag: password[0].tag.clone(), status: 401,
+        body: r#"{"code":"incorrect_password","message":"Current password is incorrect"}"#,
+    })
+    assert s.me is .Some(_)
+    assert s.toast_kind == "err"
+    let updated = apply_response(mut s, UiApiResponse { tag: "change_password", status: 200, body: r#"{"ok":true}"# })
+    assert updated[updated.len() - 1].tag == "sessions"
+    let _ = apply_response(mut s, UiApiResponse { tag: "change_password", status: 401, body: r#"{"code":"unauthorized"}"# })
+    assert s.me is .None
+    assert s.active_sessions is .None
+    assert s.token.is_empty()
+}
+
+test "instance updates refresh About and defaults apply to new playground chats" {
+    let s = UiState.new()
+    s.me = .Some(User { id: "owner", role: "admin" })
+    s.tab = "settings"
+    let fields: Map<str, str> = Map.new()
+    fields.insert("name", "New collective")
+    fields.insert("slug", "new")
+    fields.insert("public_url", "https://new.example/")
+    let save = apply_event(mut s, UiEvent { kind: "submit", name: "update_instance", fields })
+    assert save[0].method == "PATCH"
+    assert save[0].url == "/api/v1/instance"
+    let _ = apply_response(mut s, UiApiResponse {
+        tag: save[0].tag.clone(), status: 200,
+        body: r#"{"name":"New collective","slug":"new","public_url":"https://new.example/","ed25519_pub_hex":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
+    })
+    let html = render_app(s)
+    assert s.instance.name == "New collective"
+    assert html.contains("data-arg=\"https://new.example/v1\"")
+    assert html.contains("Copy Ed25519 fingerprint")
+    assert html.contains("data-arg=\"66687aadf862bd776c8fc18b8e9f8e20089714856ee233b3902a591d0d5f2925\"")
+
+    let defaults: Map<str, str> = Map.new()
+    defaults.insert("stream", "0")
+    defaults.insert("system", "Hello <world>")
+    let pref = apply_event(mut s, UiEvent { kind: "submit", name: "playground_defaults", fields: defaults })
+    assert pref[0].kind == "save_pref"
+    assert pref[0].tag == "playground_owner"
+    assert !s.pg_stream
+    assert render_app(s).contains("Hello &lt;world&gt;")
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "logout" })
+    assert s.pg_system.is_empty()
+    let _ = apply_event(mut s, UiEvent { kind: "load_playground", value: pref[0].text.clone() })
+    let _ = apply_event(mut s, UiEvent { kind: "change", name: "pg_stream", value: "1" })
+    assert s.pg_stream
+    let _ = apply_event(mut s, UiEvent { kind: "action", name: "clear_chat" })
+    assert !s.pg_stream
+    s.pg_model = "test"
+    let chat: Map<str, str> = Map.new()
+    chat.insert("prompt", "ping")
+    let send = apply_event(mut s, UiEvent { kind: "submit", name: "playground_send", fields: chat })
+    assert send[0].body.contains("\"stream\":false")
+    assert send[0].body.contains("Hello <world>")
 }
