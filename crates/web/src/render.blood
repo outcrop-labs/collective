@@ -140,14 +140,8 @@ priv fn led(kind: str) -> str {
     "<span class=\"led led-$kind\" aria-hidden=\"true\"></span>"
 }
 
-// The same cut corners and signal wedge are used in the favicon.
-priv fn brand_mark_svg(px: u64) -> str {
-    """
-    <svg class="brand-mark" viewBox="4 4 33 32" width="$px" height="$px" aria-hidden="true">
-      <path fill="currentColor" d="M11 4H32V12H15L12 15V25L15 28H32V36H11L4 29V11Z"/>
-      <path fill="var(--signal)" d="M16 20L37 13V27Z"/>
-    </svg>
-    """
+priv fn brand_lockup() -> str {
+    r#"<img class="brand-lockup" src="/assets/collective.svg" width="176" height="28" alt="COLLECTIVE" />"#
 }
 
 // Solid silhouettes on a 20-unit grid. Interior cutouts use the even-odd rule.
@@ -241,86 +235,98 @@ priv fn render_theme_switch(labeled: bool = false) -> str {
     """
 }
 
-// Small two-ink engravings. The paper color follows the surface behind the plate.
+// Small two-ink engravings. All feet and ground shadows meet the rule at y = 132.
 priv fn plate_svg(kind: str) -> str {
     let body = if kind == "optic" {
         """
         <circle cx="146" cy="63" r="47" fill="var(--signal)"/>
-        <path d="M24 109L150 34V105L62 131Z" fill="url(#dots-optic)"/>
-        <path d="M81 51L139 34L173 52V104L106 124L81 108Z"/>
-        <path d="M91 54L140 39V92L91 108Z" fill="var(--paper)"/>
-        <path d="M125 51L138 47M130 58L138 56M134 65L138 64M112 96L138 88" stroke="currentColor" stroke-width="3"/>
-        <path d="M147 49L166 59V63L147 54ZM147 59L166 69V73L147 64Z" fill="var(--paper)"/>
-        <circle cx="91" cy="88" r="41"/>
-        <circle cx="91" cy="88" r="35" fill="none" stroke="var(--paper)"/>
-        <circle cx="91" cy="88" r="28" fill="var(--paper)"/>
-        <circle cx="91" cy="88" r="21"/>
-        <circle cx="91" cy="88" r="11" fill="var(--signal)"/>
-        <circle cx="96" cy="83" r="3.5" fill="var(--paper)"/>
-        <path class="optic-reticle" d="M91 49V57M52 88H60M122 88H130M91 119V127" stroke="var(--paper)" stroke-width="2"/>
+        <path d="M22 112L80 87L91 132H72Z" fill="url(#dots-optic)"/>
+        <path d="M80 52L140 34L176 52V105L105 128L80 112Z"/>
+        <path d="M86 56L139 40V95L86 111Z" fill="var(--paper)"/>
+        <path d="M111 56L134 49M111 64L134 57M111 72L134 65" stroke="currentColor" stroke-width="3"/>
+        <path d="M148 47L169 57.5V63L148 52.5ZM148 58L169 68.5V74L148 63.5Z" fill="var(--paper)"/>
+        <circle cx="91" cy="90" r="42"/>
+        <circle cx="91" cy="90" r="35" fill="none" stroke="var(--paper)" stroke-width="1.5"/>
+        <circle cx="91" cy="90" r="28" fill="var(--paper)"/>
+        <circle cx="91" cy="90" r="21"/>
+        <circle cx="91" cy="90" r="11" fill="var(--signal)"/>
+        <circle cx="96" cy="85" r="3" fill="var(--paper)"/>
+        <path class="optic-reticle" d="M91 50V60M51 90H61M121 90H131M91 120V130" stroke="var(--paper)" stroke-width="2.5"/>
         """
     } else if kind == "cipher" {
         """
         <circle cx="80" cy="64" r="44" fill="var(--signal)"/>
-        <path d="M47 123L182 80L216 101L100 131Z" fill="url(#dots-cipher)"/>
-        <g transform="matrix(1 -.25 0 1 56 58)">
-          <path d="M0 0H109L128 19V76H0Z"/>
-          <path d="M5 5H106L123 22V66H5Z" fill="var(--paper)"/>
-          <path class="cipher-track" d="M12 10H102M12 60H116" stroke="currentColor" stroke-width="4" stroke-dasharray="4 4"/>
-          <path d="M14 19H46V51H14Z"/>
-          <path d="M25 46L27 36A6 6 0 1 1 33 36L35 46Z" fill="var(--paper)"/>
-          <path d="M54 20H60V39H54ZM64 20H70V30H64ZM64 39H70V50H64ZM74 27H80V44H74ZM94 20H100V29H94ZM94 38H100V50H94ZM104 28H110V43H104Z"/>
-          <path d="M84 20H90V50H84Z" fill="var(--signal)"/>
+        <path d="M56 132L180 96L217 106L113 132Z" fill="url(#dots-cipher)"/>
+        <g transform="matrix(1 -.25 0 1 56 56)">
+          <path d="M0 0H108L128 20V76H0Z"/>
+          <path d="M5 5H106L123 22V67H5Z" fill="var(--paper)"/>
+          <path class="cipher-track" d="M12 11H104M12 61H116" stroke="currentColor" stroke-width="4" stroke-dasharray="4 4"/>
+          <path d="M13 19H47V53H13Z"/>
+          <path d="M24 47L27 37A6.5 6.5 0 1 1 33 37L36 47Z" fill="var(--paper)"/>
+          <path d="M55 20H61V40H55ZM65 20H71V31H65ZM65 40H71V52H65ZM75 28H81V45H75ZM95 20H101V31H95ZM95 39H101V52H95ZM105 28H111V45H105Z"/>
+          <path d="M85 20H91V52H85Z" fill="var(--signal)"/>
         </g>
         """
     } else if kind == "rack" {
         """
         <circle cx="145" cy="64" r="48" fill="var(--signal)"/>
-        <path d="M23 114L96 86L153 109L90 132Z" fill="url(#dots-rack)"/>
-        <path d="M62 50L117 28L180 43V107L125 130L62 115Z"/>
-        <path d="M68 50L117 31L173 44L125 63Z" fill="var(--paper)"/>
-        <path d="M68 50L117 31L173 44L125 63Z" fill="url(#dots-rack)"/>
-        <path d="M130 69L175 51V105L130 123Z" fill="var(--paper)"/>
-        <path d="M135 70L171 56V101L135 116Z" fill="url(#dots-rack)"/>
-        <path d="M126 84L179 63M126 106L179 84" stroke="currentColor" stroke-width="5"/>
-        <g transform="matrix(1 .235 0 1 67 56)">
-          <path d="M0 0H53V14H0ZM0 20H53V34H0ZM0 40H53V54H0Z" fill="var(--paper)"/>
-          <path d="M5 4H33V10H5ZM5 24H33V30H5ZM5 44H33V50H5Z"/>
+        <path d="M22 116L77 94L144 113L124 132H86Z" fill="url(#dots-rack)"/>
+        <path d="M60 50L115 28L179 44V110L124 132L60 116Z"/>
+        <defs>
+          <path id="rack-vents" d="M71 49.25L115 31.65L168 44.9L124 62.5ZM129 69L174 51V66L129 84ZM129 89L174 71V86L129 104ZM129 109L174 91V106L129 124Z"/>
+        </defs>
+        <use href="#rack-vents" fill="var(--paper)"/>
+        <use href="#rack-vents" fill="url(#dots-rack)"/>
+        <g transform="matrix(1 .25 0 1 60 50)">
+          <path d="M5 5H59V20H5ZM5 25H59V40H5ZM5 45H59V60H5Z" fill="var(--paper)"/>
+          <path d="M10 9H39V16H10ZM10 29H39V36H10ZM10 49H39V56H10Z"/>
           <g fill="var(--signal)">
-            <path class="rack-led" d="M42 4H48V10H42Z"/>
-            <path class="rack-led" d="M42 24H48V30H42Z"/>
-            <path class="rack-led" d="M42 44H48V50H42Z"/>
+            <path class="rack-led" d="M48 9H55V16H48Z"/>
+            <path class="rack-led" d="M48 29H55V36H48Z"/>
+            <path class="rack-led" d="M48 49H55V56H48Z"/>
           </g>
         </g>
         """
     } else if kind == "federation" {
         """
-        <circle cx="120" cy="67" r="46" fill="var(--signal)"/>
-        <path d="M18 130L77 99L140 130ZM137 130L191 109L222 130Z" fill="url(#dots-federation)"/>
-        <path d="M62 60L23 130M178 60L217 130" fill="none" stroke="currentColor"/>
-        <g fill="#fff6e6">
-          <path class="federation-link" d="M97 51H134V45L147 54L134 63V57H97Z"/>
-          <path class="federation-link" d="M143 69H106V63L93 72L106 81V75H143Z"/>
+        <g transform="translate(120 68)">
+          <circle r="46" fill="var(--signal)"/>
+          <g class="federation-link" fill="#fff6e6">
+            <path id="exchange-arrow" d="M-26 -16H11V-23L26 -12L11 -1V-8H-26Z"/>
+            <use href="#exchange-arrow" transform="rotate(180)"/>
+          </g>
         </g>
-        <path d="M40 130L58 61H66L83 130H73L62 79L50 130ZM157 130L174 61H182L200 130H190L178 79L167 130Z"/>
-        <path d="M45 130L69 102H55L66 81M78 130L55 102M162 130L185 102H171L182 81M195 130L171 102" fill="none" stroke="currentColor" stroke-width="3"/>
-        <path d="M49 51L75 44V62L49 69ZM191 51L165 44V62L191 69ZM60 25H64V52H60ZM176 25H180V52H176Z"/>
-        <path d="M54 56L70 52M170 52L186 56" stroke="var(--paper)" stroke-width="4"/>
+        <g id="radio-tower">
+          <path d="M41 132L69 114L108 132Z" fill="url(#dots-federation)"/>
+          <path d="M20 130L50 61" stroke="currentColor" stroke-width="1.25"/>
+          <path d="M16 128H24V132H16ZM32 127H46V132H32ZM66 127H80V132H66Z"/>
+          <path d="M34 131L52 59H60L78 131H69L56 77L43 131Z"/>
+          <path d="M47 99H65M48 99L73 129M64 99L39 129" fill="none" stroke="currentColor" stroke-width="3.5"/>
+          <path d="M54 24H58V55H54ZM49 31H63V34H49ZM49 37H63V40H49Z"/>
+          <path d="M42 51L70 44V62L42 69Z"/>
+          <path d="M47 56L65 51.5V57L47 61.5Z" fill="var(--paper)"/>
+        </g>
+        <use href="#radio-tower" transform="translate(240 0) scale(-1 1)"/>
         """
     } else {
         """
-        <circle cx="148" cy="69" r="47" fill="var(--signal)"/>
-        <path d="M21 130L96 86L80 130ZM145 83L215 130H154Z" fill="url(#dots-relay)"/>
-        <path d="M37 130L128 32L211 130M48 130L128 40L198 130" stroke="currentColor" stroke-width=".9" fill="none"/>
-        <path d="M126 8H129V43H126ZM119 26H136V32H119ZM114 36L140 30V47L114 52Z"/>
-        <path d="M118 16H137M118 21H137" stroke="currentColor" stroke-width="2"/>
-        <path class="relay-wave" d="M114 10Q107 17 114 24M141 10Q148 17 141 24" fill="none" stroke="currentColor" stroke-width="2" opacity=".65"/>
-        <path d="M75 131L110 61H139L158 131H144L131 69H117L90 131Z"/>
-        <path d="M111 73L148 127M82 128L135 69M96 102L144 90" fill="none" stroke="currentColor" stroke-width="4"/>
-        <path d="M67 57L155 32L173 40V54L85 80L67 73Z"/>
-        <path d="M72 61L154 38V48L72 71Z" fill="var(--paper)"/>
-        <path d="M77 64L148 44" stroke="currentColor" stroke-dasharray="5 3" stroke-width="4"/>
-        <path d="M92 78L111 73L102 90Z"/>
+        <path d="M32 132L95 103L81 132ZM149 115L208 132H154Z" fill="url(#dots-relay)"/>
+        <circle cx="151" cy="69" r="44" fill="var(--signal)"/>
+        <path d="M32 131L128 28L208 131" stroke="currentColor" stroke-width="1.25" fill="none"/>
+        <path d="M27 128H37V132H27ZM203 128H213V132H203Z"/>
+        <path d="M126 8H130V44H126ZM122 26H134V44H122ZM113 35L139 27V47L113 54Z"/>
+        <path d="M118 16H138M118 21H138" stroke="currentColor" stroke-width="2"/>
+        <path class="relay-wave" d="M114 10Q107 17 114 24M142 10Q149 17 142 24" fill="none" stroke="currentColor" stroke-width="2" opacity=".65"/>
+        <path d="M74 131L108 64H140L159 131H145L130 66H118L88 131Z"/>
+        <path d="M104 86L149 128M85 128L135 77M101 87L138 77" fill="none" stroke="currentColor" stroke-width="4"/>
+        <path d="M71 127H94V132H71ZM141 127H162V132H141Z"/>
+        <path d="M85 78L110 71L98 93Z"/>
+        <path d="M66 58L154 30.5L174 39.5V56L86 83.5L66 74Z"/>
+        <g transform="matrix(1 -.3125 0 1 66 58)">
+          <path d="M5 4H83V14H5Z" fill="var(--paper)"/>
+          <path d="M9 9H78" stroke="currentColor" stroke-dasharray="5 3" stroke-width="4.5"/>
+        </g>
+        <path d="M159 38L169 42.5V48L159 43.5Z" fill="var(--paper)"/>
         """
     }
     """
@@ -330,8 +336,8 @@ priv fn plate_svg(kind: str) -> str {
           <circle cx="1.75" cy="1.75" r=".95"/>
         </pattern>
       </defs>
-      <path d="M18 25H30M24 19V31M210 25H222M216 19V31M14 131H226" fill="none" stroke="currentColor" opacity=".55"/>
       $body
+      <path d="M18 25H30M24 19V31M210 25H222M216 19V31M14 132H226" fill="none" stroke="currentColor" opacity=".55"/>
     </svg>
     """
 }
@@ -461,8 +467,7 @@ priv fn render_auth_gate(s: UiState, mut out: std.bytes.Bytes) {
         </div>
         <section class="auth-ledger">
           <div class="auth-brand">
-            ${brand_mark_svg(40)}
-            <div class="wordmark">COLLECTIVE</div>
+            ${brand_lockup()}
             ${render_theme_switch()}
           </div>
     """)
@@ -2671,14 +2676,12 @@ priv fn render_about(s: UiState, mut out: std.bytes.Bytes) {
       <section class="settings-card settings-about">
         <h2 class="section-stamp">About Collective</h2>
         <div class="about-imprint">
-          ${brand_mark_svg(36)}
-          <div>
-            <div class="wordmark">COLLECTIVE <span class="mono muted">v${esc(s.instance.version)}</span></div>
-            <p class="about-credit muted">
-              <span>Built by ${esc(s.instance.org)}</span>
-              <span class="mono muted">MIT + NO CLAUDE (MITNC-1.0)</span>
-            </p>
-          </div>
+          ${brand_lockup()}
+          <span class="mono muted">v${esc(s.instance.version)}</span>
+          <p class="about-credit muted">
+            <span>Built by ${esc(s.instance.org)}</span>
+            <span class="mono muted">MIT + NO CLAUDE (MITNC-1.0)</span>
+          </p>
         </div>
         <p class="eyebrow">SEIZE THE MEANS OF COMPUTE</p>
     """)
@@ -2742,8 +2745,8 @@ pub fn render_app(s: UiState) -> str {
             out.push_str("<aside class=\"sidebar\" data-scroll-id=\"sidebar-rail\">")
             out.push_str("<div class=\"sidebar-inner\">")
             out.push_str("<div class=\"sidebar-brand\">")
-            out.push_str(brand_mark_svg(32))
-            out.push_str("<div class=\"brand-meta\"><div class=\"wordmark\">COLLECTIVE</div><span class=\"mobile-tab eyebrow\">$main_lbl</span></div>")
+            out.push_str(brand_lockup())
+            out.push_str("<span class=\"mobile-tab eyebrow\">$main_lbl</span>")
             out.push_str("</div>")
 
             out.push_str("<nav class=\"sidebar-nav\" aria-label=\"Departments\" data-scroll-id=\"sidebar-nav\">")

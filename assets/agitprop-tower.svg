@@ -12,8 +12,9 @@
     <pattern id="screen" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(25)">
       <circle cx="2.5" cy="2.5" r="1.38" fill="#161719"/>
     </pattern>
-    <pattern id="perforation" width="11" height="20" patternUnits="userSpaceOnUse">
-      <path d="M0 0H6V15H0Z" fill="#efe6ce"/>
+    <pattern id="mesh" xlink:href="#screen">
+      <rect width="5" height="5" fill="#efe6ce"/>
+      <circle cx="2.5" cy="2.5" r="1.38" fill="#151719"/>
     </pattern>
 
     <!-- Condensed stencil lettering, cut on a 52-unit cap height. -->
@@ -45,58 +46,78 @@
     </g>
 
     <g id="relay" fill="#151719">
-      <!-- Solar dial and suspension wires. -->
-      <circle cx="451" cy="301" r="139" fill="#e73521"/>
-      <g fill="none" stroke="#151719">
-        <circle cx="451" cy="301" r="153"/>
-        <path d="M451 130V162M604 301H620M530 165L536 155M587 222L597 216M372 165L366 155" stroke-width="2"/>
-        <path d="M410 84L685 543M410 126L650 604M410 84L307 283M410 84L372 237"/>
-        <path d="M534 345L730 512M534 352L730 519" stroke-width="2"/>
+      <!-- The dial ticks start on the rim. The stays terminate inside the roof and bridge. -->
+      <g transform="translate(451 301)">
+        <circle r="139" fill="#e73521"/>
+        <g fill="none" stroke="#151719">
+          <circle r="153" stroke-width="1.25"/>
+          <g stroke-width="2">
+            <path d="M0 -153V-163" transform="rotate(30)"/>
+            <path d="M0 -153V-163" transform="rotate(60)"/>
+            <path d="M0 -153V-169" transform="rotate(90)"/>
+          </g>
+        </g>
       </g>
+      <g fill="none" stroke="#151719" stroke-width="1.5">
+        <path d="M329 261L410 94L516 230M498 326L670 570"/>
+        <path d="M524 315L752 502M524 324L752 511" stroke-width="2.5"/>
+      </g>
+
+      <!-- Signal cone, distant plane and far viaduct. -->
+      <path d="M247 363L-520 533V1160Z" fill="#e73521"/>
+      <path d="M247 363L-520 508" stroke="#151719" stroke-width="2"/>
+      <path d="M-380 959L367 386V960H-380Z" fill="url(#screen)"/>
+      <path d="M488 646L808 446V960H488Z"/>
+      <path d="M488 658L808 458V492L488 692Z" fill="#e73521"/>
+
+      <!-- The lower bridge meets the balcony behind its fascia. -->
+      <path d="M68 675L103 668L71 960H24ZM190 640L226 633L173 960H124Z"/>
+      <g transform="matrix(1 -.2 0 1 0 639)">
+        <path d="M-80 -18H280M16 -18V2M48 -18V2M80 -18V2M112 -18V2M144 -18V2M176 -18V2M208 -18V2M240 -18V2" fill="none" stroke="#151719" stroke-width="2"/>
+        <path d="M-80 0H304V42L-80 66Z"/>
+        <path d="M-80 7.3H280" fill="none" stroke="#efe6ce" stroke-width="7"/>
+      </g>
+
+      <!-- Each brace runs into both chords. The decks mask their ends. -->
+      <path d="M347 356L454 320L490 359L564 960H180Z"/>
+      <path d="M369 382L435 358L426 960H245Z" fill="#efe6ce"/>
+      <path d="M355 398L439 468M322 526L441 374M306 597L440 736M276 762L442 552M280 758L435 710M280 757L436 924M241 949L437 711" fill="none" stroke="#151719" stroke-width="11"/>
+      <path d="M463 390L480 404L539 960H471Z" fill="url(#mesh)"/>
+      <path d="M447 386L438 960" fill="none" stroke="#efe6ce" stroke-width="6" stroke-dasharray="14 8"/>
+      <path d="M241 398L365 392L336 534Z"/>
+      <path d="M272 410L345 404L329 494Z" fill="url(#mesh)"/>
+
+      <!-- The balustrade and the red band share a pitch of 7 in 16. -->
+      <g fill="none" stroke="#151719" stroke-width="2.5">
+        <path transform="matrix(1 -.4375 0 1 264 557)" d="M24 -22V2M48 -22V2M72 -22V2M96 -22V2M120 -22V2M144 -22V2M168 -22V2M192 -22V2M216 -22V2M240 -22V2"/>
+        <path d="M264 557V535L504 430L558 457V480M532 444V468"/>
+      </g>
+      <path d="M264 557L504 452L560 480V514L310 634L264 602Z"/>
+      <path d="M264 557L504 452V474L264 579Z" fill="#e73521"/>
+      <path d="M264 590L504 485V492L264 597Z" fill="#efe6ce"/>
+
       <!-- Aerial and signal cabin. -->
-      <path d="M407 31H411V172H407ZM400 106H418V181H400ZM443 100H446V206H443ZM382 136H386V211H382Z"/>
-      <path d="M407 31H411V61H407Z" fill="#e73521"/>
-      <path d="M397 74H422M397 82H422M397 90H422M397 98H422" fill="none" stroke="#151719" stroke-width="3"/>
-      <path d="M391 173L428 161L451 169V225H391Z"/>
-      <path d="M394 179L425 169V218H394Z" fill="#efe6ce"/>
-      <path d="M394 179L425 169V218H394Z" fill="url(#screen)"/>
-      <path d="M361 201L441 176L478 189V200L392 228L361 214Z"/>
-      <path d="M361 209L441 184V190L361 215Z" fill="#efe6ce"/>
-      <path d="M376 214L444 193L467 202V243H376Z"/>
-      <path d="M384 216L433 201V213L384 228Z" fill="#efe6ce"/>
-      <path d="M396 209V228M408 204V223M420 201V219" stroke="#151719" stroke-width="3"/>
+      <path d="M408 30H412V120H408ZM401 106H419V181H401ZM431 132H435V181H431ZM389 150H393V211H389Z"/>
+      <path d="M408 30H412V61H408Z" fill="#e73521"/>
+      <path d="M397 74H423M397 82H423M397 90H423M397 98H423" fill="none" stroke="#151719" stroke-width="3"/>
+      <path d="M390 173L428 161L452 170V222H390Z"/>
+      <path d="M395 178L424 169V208H395Z" fill="url(#mesh)"/>
+      <path d="M360 201L440 176L478 192V202L392 228L360 214Z"/>
+      <path d="M360 208L440 183V189L360 214Z" fill="#efe6ce"/>
+      <path d="M376 213L440 193L468 205V252H376Z"/>
+      <path d="M0 0H48" stroke="#efe6ce" stroke-width="12" stroke-dasharray="9 4" transform="matrix(1 -.3125 0 1 384 222)"/>
 
-      <!-- Signal cone and screen-printed distant plane. -->
-      <path d="M247 363L-420 511V1055Z" fill="#e73521"/>
-      <path d="M247 363L-420 489" stroke="#151719" stroke-width="2"/>
-      <path d="M-380 959L367 386V843H-380Z" fill="url(#screen)"/>
-
-      <!-- Tapered shaft. The front face is a continuous open steel bay. -->
-      <path d="M347 356L454 320L490 359L552 860H207Z"/>
-      <path d="M369 382L435 358L428 840H271Z" fill="#efe6ce"/>
-      <path d="M347 526L438 383M367 412L436 484M302 740L437 574M319 625L430 712" fill="none" stroke="#151719" stroke-width="10"/>
-      <path d="M328 503L438 454M300 670L437 605" fill="none" stroke="#151719" stroke-width="6"/>
-      <path d="M463 395L480 408L511 770L469 793Z" fill="#efe6ce"/>
-      <path d="M463 395L480 408L511 770L469 793Z" fill="url(#screen)"/>
-      <path d="M441 444H449L452 733H439Z" fill="url(#perforation)"/>
-      <path d="M235 397L367 395L338 532Z"/>
-      <path d="M275 420L353 416L334 499Z" fill="#efe6ce"/>
-      <path d="M277 420L353 416L334 499Z" fill="url(#screen)"/>
-      <path d="M262 555L504 451L561 481V513L309 634L262 602Z"/>
-      <path d="M262 555L504 451V473L262 580Z" fill="#e73521"/>
-      <path d="M262 589L504 481V488L262 598Z" fill="#efe6ce"/>
-      <path d="M267 555V533L504 431V453M286 526V548M310 516V538M334 505V527M358 495V517M382 485V507M406 474V496M430 464V486M454 454V476M478 443V465" fill="none" stroke="#151719" stroke-width="2.5"/>
-
-      <!-- Projecting lens carriage, glazing and exposed soffit. -->
-      <path d="M211 298L487 210L542 234V344L272 441L211 395Z"/>
-      <path d="M211 302L487 215V313L211 398Z" fill="#efe6ce"/>
-      <path d="M211 302L487 215V313L211 398Z" fill="url(#screen)"/>
-      <path d="M211 312L487 225V253L211 341ZM211 350L487 263V272L211 359Z"/>
-      <path d="M318 289L475 239" fill="none" stroke="#efe6ce" stroke-width="11" stroke-dasharray="14 5"/>
-      <path d="M496 231L532 247V269L496 255Z" fill="url(#screen)" stroke="#efe6ce" stroke-width="2"/>
-      <path d="M316 387L498 329" stroke="#efe6ce" stroke-width="7" stroke-dasharray="3 6"/>
-      <path d="M211 291L487 204L544 228V237L487 214L211 301Z"/>
-      <path d="M210 293V274L354 229V246M234 267V286M258 259V278M282 252V271M306 244V263M330 237V256" fill="none" stroke="#151719" stroke-width="2.5"/>
+      <!-- Lens carriage. The roof rail, glazing and perforations rise 5 in 16. -->
+      <path d="M212 294L484 209L542 234V344L270 441L212 397Z"/>
+      <path d="M212 300L484 215V315L212 400Z" fill="url(#mesh)"/>
+      <g transform="matrix(1 -.3125 0 1 212 300)">
+        <path d="M0 -6V-27H144V-6M24 -27V-6M48 -27V-6M72 -27V-6M96 -27V-6M120 -27V-6" fill="none" stroke="#151719" stroke-width="2.5"/>
+        <path d="M0 11H272V39H0ZM0 49H272V58H0Z"/>
+        <path d="M108 25H262" stroke="#efe6ce" stroke-width="11" stroke-dasharray="14 6"/>
+        <path d="M124 120H262" stroke="#efe6ce" stroke-width="7" stroke-dasharray="3 6"/>
+      </g>
+      <path d="M496 232L531 247V270L496 255Z" fill="none" stroke="#efe6ce" stroke-width="2"/>
+      <path d="M212 292L484 207L544 232V241L484 216L212 301Z"/>
 
       <!-- Optic. -->
       <circle cx="247" cy="363" r="82"/>
@@ -106,23 +127,16 @@
       <circle cx="247" cy="363" r="23" fill="#e73521"/>
       <circle cx="257" cy="352" r="7" fill="#efe6ce"/>
       <path d="M247 286V301M170 363H185M247 425V440M309 363H324" stroke="#efe6ce" stroke-width="4"/>
-
-      <!-- Lower viaduct. -->
-      <path d="M-40 645L273 585L264 630L-40 708ZM78 660L100 655L89 787H68Z"/>
-      <path d="M-30 655L253 599M-30 667L245 611" fill="none" stroke="#efe6ce" stroke-width="4"/>
-      <path d="M-30 628L269 570M19 617V640M52 611V634M85 605V628M118 599V622M151 592V615M184 586V609M217 580V603M250 573V596" fill="none" stroke="#151719" stroke-width="2"/>
-      <path d="M198 629L273 607L224 783H162ZM525 621L776 465V850H446Z"/>
-      <path d="M528 632L738 497V530L530 679Z" fill="#e73521"/>
     </g>
   </defs>
 
   <rect width="100%" height="100%" fill="#efe6ce"/>
-  <svg class="poster" viewBox="0 0 600 706" preserveAspectRatio="xMinYMin slice">
+  <svg class="poster" viewBox="0 0 600 904" preserveAspectRatio="xMinYMin slice">
     <use xlink:href="#relay"/>
     <use xlink:href="#slogan" x="40" y="42"/>
   </svg>
-  <svg class="broadside" viewBox="0 0 900 450" preserveAspectRatio="xMidYMid slice">
-    <use xlink:href="#relay" transform="translate(310 -43) scale(.96)"/>
+  <svg class="broadside" viewBox="0 0 900 450" preserveAspectRatio="xMinYMin slice">
+    <use xlink:href="#relay" transform="translate(320 -4) scale(.86)"/>
     <use xlink:href="#slogan" transform="translate(50 65) scale(1.24)"/>
   </svg>
 </svg>

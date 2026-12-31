@@ -585,4 +585,138 @@
       });
     }
   }
+
+  /* =========================================================================
+     8. Reading Progress Bar
+     ========================================================================= */
+  const progressFill = document.getElementById('read-progress-fill');
+  if (progressFill) {
+    let progressTicking = false;
+    function updateReadProgress() {
+      const maxScroll = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+      const pct = Math.max(0, Math.min(100, (window.scrollY / maxScroll) * 100));
+      progressFill.style.width = `${pct.toFixed(1)}%`;
+    }
+    window.addEventListener('scroll', () => {
+      if (progressTicking) return;
+      progressTicking = true;
+      window.requestAnimationFrame(() => {
+        progressTicking = false;
+        updateReadProgress();
+      });
+    }, { passive: true });
+    window.addEventListener('resize', updateReadProgress, { passive: true });
+    updateReadProgress();
+  }
+
+  /* =========================================================================
+     9. Interactive Screenshot & Diagram Lightbox
+     ========================================================================= */
+  const lightbox = document.getElementById('lightbox');
+  const lbImg = document.getElementById('lightbox-img');
+  const lbTitle = document.getElementById('lightbox-title');
+  const lbCaption = document.getElementById('lightbox-caption');
+  const lbCount = document.getElementById('lightbox-count');
+  const lbPrev = document.getElementById('lightbox-prev');
+  const lbNext = document.getElementById('lightbox-next');
+  const lbClose = document.getElementById('lightbox-close');
+
+  const lightboxTriggers = Array.from(document.querySelectorAll('[data-lightbox]'));
+  const lightboxItems = [];
+  const seenSrcKey = new Map();
+
+  for (const trigger of lightboxTriggers) {
+    const key = trigger.dataset.lbGroup || trigger.dataset.lbDark || trigger.dataset.lbLight || trigger.dataset.lbTitle || '';
+    if (!seenSrcKey.has(key)) {
+      seenSrcKey.set(key, lightboxItems.length);
+      lightboxItems.push({
+        key,
+        title: trigger.dataset.lbTitle || 'Preview',
+        caption: trigger.dataset.lbCaption || '',
+        dark: trigger.dataset.lbDark || '',
+        light: trigger.dataset.lbLight || trigger.dataset.lbDark || '',
+      });
+    }
+    trigger.dataset.lbIndex = String(seenSrcKey.get(key));
+  }
+
+  let lbIndex = 0;
+  let lbOpener = null;
+
+  function renderLightboxItem() {
+    if (!lightbox || !lbImg || lightboxItems.length === 0) return;
+    const item = lightboxItems[lbIndex];
+    const src = currentTheme() === 'light' && item.light ? item.light : item.dark;
+    lbImg.src = src;
+    lbImg.alt = item.title;
+    if (lbTitle) lbTitle.textContent = item.title;
+    if (lbCaption) lbCaption.textContent = item.caption;
+    if (lbCount) lbCount.textContent = `${lbIndex + 1} / ${lightboxItems.length}`;
+  }
+
+  function openLightbox(index, opener) {
+    if (!lightbox || lightboxItems.length === 0) return;
+    lbIndex = ((index % lightboxItems.length) + lightboxItems.length) % lightboxItems.length;
+    lbOpener = opener || document.activeElement;
+    renderLightboxItem();
+    lightbox.classList.add('open');
+    lightbox.setAttribute('aria-hidden', 'false');
+    body.classList.add('lightbox-open');
+    if (lbClose) lbClose.focus();
+  }
+
+  function closeLightbox() {
+    if (!lightbox || !lightbox.classList.contains('open')) return;
+    lightbox.classList.remove('open');
+    lightbox.setAttribute('aria-hidden', 'true');
+    body.classList.remove('lightbox-open');
+    if (lbOpener && typeof lbOpener.focus === 'function') {
+      lbOpener.focus();
+    }
+    lbOpener = null;
+  }
+
+  function stepLightbox(delta) {
+    if (!lightbox || !lightbox.classList.contains('open') || lightboxItems.length === 0) return;
+    lbIndex = (lbIndex + delta + lightboxItems.length) % lightboxItems.length;
+    renderLightboxItem();
+  }
+
+  for (const trigger of lightboxTriggers) {
+    trigger.addEventListener('click', () => {
+      openLightbox(Number(trigger.dataset.lbIndex || 0), trigger);
+    });
+  }
+
+  if (lbPrev) lbPrev.addEventListener('click', () => stepLightbox(-1));
+  if (lbNext) lbNext.addEventListener('click', () => stepLightbox(1));
+  if (lbClose) lbClose.addEventListener('click', closeLightbox);
+
+  if (lightbox) {
+    lightbox.addEventListener('click', (ev) => {
+      if (ev.target === lightbox) closeLightbox();
+    });
+  }
+
+  document.addEventListener('keydown', (ev) => {
+    if (!lightbox || !lightbox.classList.contains('open')) return;
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      closeLightbox();
+    } else if (ev.key === 'ArrowLeft') {
+      ev.preventDefault();
+      stepLightbox(-1);
+    } else if (ev.key === 'ArrowRight') {
+      ev.preventDefault();
+      stepLightbox(1);
+    }
+  });
+
+  // Keep open lightbox image aligned if theme flips with Shift+T
+  const origObserver = new MutationObserver(() => {
+    if (lightbox && lightbox.classList.contains('open')) {
+      renderLightboxItem();
+    }
+  });
+  origObserver.observe(html, { attributes: true, attributeFilter: ['data-theme'] });
 })();

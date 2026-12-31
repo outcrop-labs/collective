@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 352 56" width="352" height="56" fill="#171819">
+  <title>Collective</title>
+  <style>
+    /* The embedding page sets color-scheme when the user switches themes. */
+    @media (prefers-color-scheme: dark) {
+      svg { fill: #f4f0e6 }
+      #beam { fill: #f3442e }
+    }
+  </style>
+  <g id="mark">
+    <path d="M0 14L14 0H48L30 14H20L14 20V36L20 42H50V56H14L0 42Z"/>
+    <path id="beam" fill="#df301e" d="M20 35L56 7V28Z"/>
+  </g>
+  <g id="lettering" transform="translate(72 8)" fill-rule="evenodd">
+    <path id="C" d="M6 0H22L28 6V14L18 16V10L16 8H12L10 10V30L12 32H16L18 30V24H28V34L22 40H6L0 34V6Z"/>
+    <path transform="translate(32)" d="M6 0H24L30 6V34L24 40H6L0 34V6ZM12 8L10 10V30L12 32H18L20 30V10L18 8Z"/>
+    <path id="L" d="M66 0H76V32H88V40H66Z"/>
+    <use href="#L" x="26"/>
+    <path id="E" d="M118 0H142V8H128V16H140V24H128V32H142V40H118Z"/>
+    <use href="#C" x="146"/>
+    <path d="M177 0H205V8H196V40H186V8H177Z"/>
+    <path d="M208 0H218V40H208Z"/>
+    <path d="M221 0H232L237 28L242 0H253L244 40H230Z"/>
+    <use href="#E" x="138"/>
+  </g>
+</svg>
