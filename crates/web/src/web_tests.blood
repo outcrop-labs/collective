@@ -21,7 +21,8 @@ test "ui renders headerless toolbars, standard vs advanced disclosure, modals, a
     assert auth_html.contains("/assets/agitprop-tower.svg")
     assert auth_html.contains("aria-label=\"Night Shift\"")
     assert auth_html.contains("aria-label=\"People&#39;s Press\"")
-    assert auth_html.contains("COLLECTIVE")
+    assert auth_html.contains("src=\"/assets/collective.svg\"")
+    assert auth_html.contains("alt=\"COLLECTIVE\"")
     assert !auth_html.contains("OUTCROP LABS")
     assert !auth_html.contains("Outcrop Labs")
     assert !auth_html.contains("MITNC-1.0")
@@ -59,7 +60,8 @@ test "ui renders headerless toolbars, standard vs advanced disclosure, modals, a
     for i in 0u64..tabs.len() {
         let _ = apply_event(mut s, UiEvent { kind: "action", name: "nav", arg: tabs[i].clone() })
         let html = render_app(s)
-        assert html.contains("COLLECTIVE")
+        assert html.contains("src=\"/assets/collective.svg\"")
+        assert html.contains("alt=\"COLLECTIVE\"")
         assert !html.contains("OUTCROP LABS")
         assert html.contains("data-action=\"nav\" data-arg=\"settings\"")
         assert html.contains("data-action=\"nav\" data-arg=\"admin\"")
@@ -104,6 +106,7 @@ test "ui renders headerless toolbars, standard vs advanced disclosure, modals, a
         } else if tabs[i] == "federation" {
             assert html.contains("data-plate=\"federation\"")
             assert html.contains("class=\"federation-link\"")
+            assert html.contains("href=\"#exchange-arrow\" transform=\"rotate(180)\"")
         } else if tabs[i] == "admin" {
             assert html.contains("Overview &amp; Audit")
             assert html.contains("Users &amp; Invites")
@@ -287,7 +290,7 @@ test "theme and illustration hooks remain available in the web assets" {
         assert css.contains("--draft-rule")
         assert css.contains("--matrix-dot")
         assert css.contains("--anim-offset")
-        assert css.contains("--travel")
+        assert css.contains("@keyframes federation-transfer")
         assert css.contains(".relay-wave")
         assert css.contains(".optic-reticle")
         assert css.contains(".cipher-track")
@@ -296,6 +299,9 @@ test "theme and illustration hooks remain available in the web assets" {
         assert css.contains(".about-credit")
         let index = std.sys.Fs.read_text("assets/index.html")?
         assert index.contains("<title>Collective</title>")
+        assert index.contains(brand_lockup())
+        let lockup = std.sys.Fs.read_text("assets/collective.svg")?
+        assert lockup.contains("prefers-color-scheme: dark")
     }
 }
 

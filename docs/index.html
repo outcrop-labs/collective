@@ -45,24 +45,25 @@
       </button>
 
       <a class="brand-link" href="#top" aria-label="Collective Documentation home">
-        <svg class="brand-mark" viewBox="4 4 33 32" width="28" height="28" aria-hidden="true">
-          <path fill="currentColor" d="M11 4H32V12H15L12 15V25L15 28H32V36H11L4 29V11Z"/>
-          <path fill="var(--signal)" d="M16 20L37 13V27Z"/>
-        </svg>
-        <span class="brand-text">
-          <span class="wordmark">COLLECTIVE</span>
-          <span class="brand-sub">TECHNICAL MANUAL // v0.2</span>
-        </span>
+        <img class="brand-lockup" src="./images/collective.svg" width="176" height="28" alt="COLLECTIVE" />
+        <span class="brand-sub">MANUAL // v0.3.0</span>
       </a>
     </div>
 
     <div class="header-right">
       <nav class="header-links" aria-label="Quick section jumps">
+        <a class="header-nav-link" href="#console-tour">Tour</a>
         <a class="header-nav-link" href="#quickstart">Quickstart</a>
-        <a class="header-nav-link" href="#rbac">RBAC</a>
         <a class="header-nav-link" href="#api-reference">API</a>
         <a class="header-nav-link" href="#railway">Railway</a>
       </nav>
+
+      <a class="header-gh-link" href="https://github.com/outcrop-labs/collective" target="_blank" rel="noopener noreferrer" aria-label="View Collective on GitHub">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+          <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+        </svg>
+        <span>GitHub</span>
+      </a>
 
       <button type="button" class="kbd-hint" id="header-search-trigger" title="Focus documentation search (/)">
         <span>Search</span>
@@ -97,6 +98,10 @@
       </div>
     </div>
   </header>
+
+  <div class="read-progress" aria-hidden="true">
+    <div class="read-progress-fill" id="read-progress-fill"></div>
+  </div>
 
   <div class="drawer-veil" id="drawer-veil" aria-hidden="true"></div>
 
@@ -135,8 +140,13 @@
             <span>Overview &amp; Architecture</span>
           </a>
           <a class="nav-link nav-sub" href="#architecture" data-nav-link="architecture">System Topology</a>
-          <a class="nav-link" href="#quickstart" data-nav-link="quickstart">
+          <a class="nav-link" href="#console-tour" data-nav-link="console-tour">
             <span class="nav-link-num">02</span>
+            <span>Web Console Tour</span>
+          </a>
+          <a class="nav-link nav-sub" href="#dual-themes" data-nav-link="dual-themes">Dual Themes</a>
+          <a class="nav-link" href="#quickstart" data-nav-link="quickstart">
+            <span class="nav-link-num">03</span>
             <span>Quickstart &amp; Config</span>
           </a>
           <a class="nav-link nav-sub" href="#configuration" data-nav-link="configuration">TOML &amp; Env Vars</a>
@@ -145,7 +155,7 @@
         <div class="nav-group" data-nav-group>
           <div class="nav-group-label">Infrastructure</div>
           <a class="nav-link" href="#nodes" data-nav-link="nodes">
-            <span class="nav-link-num">03</span>
+            <span class="nav-link-num">04</span>
             <span>GPU Nodes &amp; Tunnel</span>
           </a>
           <a class="nav-link nav-sub" href="#agent-tunnel" data-nav-link="agent-tunnel">Agent Reverse Tunnel</a>
@@ -155,13 +165,13 @@
         <div class="nav-group" data-nav-group>
           <div class="nav-group-label">Access &amp; Security</div>
           <a class="nav-link" href="#rbac" data-nav-link="rbac">
-            <span class="nav-link-num">04</span>
+            <span class="nav-link-num">05</span>
             <span>Admin, RBAC &amp; Users</span>
           </a>
           <a class="nav-link nav-sub" href="#scopes" data-nav-link="scopes">12 Permission Scopes</a>
           <a class="nav-link nav-sub" href="#user-management" data-nav-link="user-management">Lifecycle &amp; Audit</a>
           <a class="nav-link" href="#api-keys" data-nav-link="api-keys">
-            <span class="nav-link-num">05</span>
+            <span class="nav-link-num">06</span>
             <span>Fine-Grained API Keys</span>
           </a>
           <a class="nav-link nav-sub" href="#key-rotation" data-nav-link="key-rotation">Edit &amp; Atomic Rotation</a>
@@ -170,7 +180,7 @@
         <div class="nav-group" data-nav-group>
           <div class="nav-group-label">Interfaces</div>
           <a class="nav-link" href="#api-reference" data-nav-link="api-reference">
-            <span class="nav-link-num">06</span>
+            <span class="nav-link-num">07</span>
             <span>API Reference</span>
           </a>
           <a class="nav-link nav-sub" href="#openai-api" data-nav-link="openai-api">OpenAI Data Plane</a>
@@ -180,19 +190,23 @@
         <div class="nav-group" data-nav-group>
           <div class="nav-group-label">Cluster &amp; Operations</div>
           <a class="nav-link" href="#compute-pools" data-nav-link="compute-pools">
-            <span class="nav-link-num">07</span>
+            <span class="nav-link-num">08</span>
             <span>Compute &amp; Federation</span>
           </a>
           <a class="nav-link nav-sub" href="#compute-runner" data-nav-link="compute-runner">Compute Job Runner</a>
           <a class="nav-link nav-sub" href="#federation" data-nav-link="federation">Ed25519 P2P Peering</a>
           <a class="nav-link" href="#railway" data-nav-link="railway">
-            <span class="nav-link-num">08</span>
+            <span class="nav-link-num">09</span>
             <span>Railway Deployment</span>
           </a>
           <a class="nav-link nav-sub" href="#railway-server" data-nav-link="railway-server">Server &amp; Volume</a>
           <a class="nav-link nav-sub" href="#release-builds" data-nav-link="release-builds">Multi-Arch &amp; Soak</a>
+          <a class="nav-link" href="#troubleshooting" data-nav-link="troubleshooting">
+            <span class="nav-link-num">10</span>
+            <span>Troubleshooting</span>
+          </a>
           <a class="nav-link" href="#license" data-nav-link="license">
-            <span class="nav-link-num">09</span>
+            <span class="nav-link-num">11</span>
             <span>License &amp; About</span>
           </a>
         </div>
@@ -215,21 +229,51 @@
           <div class="hero-top">
             <span class="plate-stamp">
               <span class="led led-err" aria-hidden="true"></span>
-              <span>THE RELAY // SYSTEM SPECIFICATION</span>
+              <span>THE RELAY // v0.3.0 SYSTEM MANUAL</span>
             </span>
             <span class="version-chip">RELEASE v0.3.0 · MITNC-1.0</span>
           </div>
 
-          <h1 class="hero-title" id="hero-heading">SEIZE THE MEANS OF COMPUTE.</h1>
+          <div class="hero-grid">
+            <div class="hero-copy">
+              <h1 class="hero-title" id="hero-heading">SEIZE THE MEANS OF COMPUTE.</h1>
 
-          <p class="hero-lead">
-            <strong>Collective</strong> is a 100% <strong>Blood</strong> self-hostable federated OpenRouter, GPU compute pooling hub, and peer-to-peer collective inference relay — compiled natively for server, tunnel daemon, and freestanding WebAssembly with zero external JavaScript frameworks.
-          </p>
+              <p class="hero-lead">
+                <strong>Collective</strong> is a 100% <strong>Blood</strong> self-hostable federated OpenRouter, GPU compute pooling hub, and peer-to-peer collective inference relay — compiled natively for server, tunnel daemon, and freestanding WebAssembly with zero external JavaScript frameworks.
+              </p>
 
-          <div class="hero-actions">
-            <a class="btn btn-primary" href="#quickstart">Build &amp; Quickstart</a>
-            <a class="btn btn-secondary" href="#api-reference">OpenAI &amp; REST API</a>
-            <a class="btn btn-secondary" href="#railway">Deploy on Railway</a>
+              <div class="hero-actions">
+                <a class="btn btn-primary" href="#quickstart">Quickstart</a>
+                <a class="btn btn-secondary" href="#console-tour">Console Tour</a>
+                <a class="btn btn-secondary" href="#api-reference">API Reference</a>
+                <a class="btn btn-secondary" href="#railway">Railway</a>
+              </div>
+            </div>
+
+            <div class="hero-stage">
+              <button
+                type="button"
+                class="browser-frame"
+                data-lightbox
+                data-lb-group="hero-overview"
+                data-lb-dark="./images/ui-overview-dark.png"
+                data-lb-light="./images/ui-overview-light.png"
+                data-lb-title="Collective Console — Overview"
+                data-lb-caption="Live Blood WASM32 operator console showing 4 online nodes, 6 pooled GPUs (160 GB VRAM), and SSE/JSON request attribution. Adapts automatically to Night Shift and People's Press themes."
+                aria-label="Enlarge Collective Overview console screenshot"
+              >
+                <div class="browser-chrome">
+                  <span class="browser-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                  <span class="browser-url">relay.example.com · collective_ui.wasm</span>
+                  <span>v0.3.0</span>
+                </div>
+                <div class="browser-media">
+                  <img class="theme-img-dark" src="./images/ui-overview-dark.png" width="1440" height="900" alt="Collective Overview console in Night Shift dark theme showing 4 online nodes, 160 GB pooled VRAM, and recent requests ledger" />
+                  <img class="theme-img-light" src="./images/ui-overview-light.png" width="1440" height="900" alt="Collective Overview console in People's Press light theme showing 4 online nodes, 160 GB pooled VRAM, and recent requests ledger" />
+                  <span class="zoom-badge" aria-hidden="true">Inspect ↗</span>
+                </div>
+              </button>
+            </div>
           </div>
 
           <div class="kpi-grid" aria-label="Technical specifications">
@@ -318,81 +362,22 @@
               <span>PLATE 01 // COLLECTIVE DATA &amp; CONTROL PLANE</span>
               <span>HTTP/1.1 · SSE · OUTBOUND TUNNEL · ED25519</span>
             </div>
-            <div class="diagram-body">
-              <svg class="arch-svg" viewBox="0 0 840 315" role="img" aria-label="Collective system architecture connecting OpenAI SDK clients and browsers to collective-server with SQLite WAL, routing to direct GPU nodes, NAT-piercing collective-agent tunnels, and Ed25519 federated peers.">
-                <defs>
-                  <marker id="arrow-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                    <path d="M0 1L10 5L0 9Z" fill="var(--rule)"/>
-                  </marker>
-                  <marker id="arrow-sig" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                    <path d="M0 1L10 5L0 9Z" fill="var(--signal)"/>
-                  </marker>
-                </defs>
-
-                <!-- Clients Column -->
-                <rect x="16" y="24" width="185" height="92" fill="var(--paper)" stroke="var(--line)" stroke-width="1.5"/>
-                <rect x="16" y="24" width="185" height="4" fill="var(--signal)"/>
-                <text x="28" y="48" fill="var(--highlight)" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600">DATA PLANE CLIENTS</text>
-                <text x="28" y="68" fill="var(--ink)" font-family="Tektur, sans-serif" font-size="14" font-weight="700">OpenAI SDKs / curl</text>
-                <text x="28" y="88" fill="var(--secondary)" font-family="IBM Plex Mono, monospace" font-size="10">Bearer sk-col-...</text>
-                <text x="28" y="104" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">/v1/chat · /v1/models</text>
-
-                <rect x="16" y="140" width="185" height="86" fill="var(--paper)" stroke="var(--line)" stroke-width="1.5"/>
-                <text x="28" y="162" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600">OPERATOR CONSOLE</text>
-                <text x="28" y="182" fill="var(--ink)" font-family="Tektur, sans-serif" font-size="14" font-weight="700">Browser WASM UI</text>
-                <text x="28" y="200" fill="var(--secondary)" font-family="IBM Plex Mono, monospace" font-size="10">collective_ui.wasm</text>
-                <text x="28" y="215" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">/api/v1/* · zero JS fw</text>
-
-                <!-- Hub Column -->
-                <rect x="262" y="18" width="276" height="214" fill="var(--well)" stroke="var(--signal)" stroke-width="2"/>
-                <rect x="262" y="18" width="276" height="26" fill="var(--tint)"/>
-                <text x="276" y="35" fill="var(--highlight)" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600">collective-server (BLOOD 0.0.27)</text>
-
-                <rect x="276" y="56" width="248" height="44" fill="var(--paper)" stroke="var(--line)" stroke-width="1"/>
-                <text x="288" y="74" fill="var(--ink)" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600">RBAC · Key Policy · GCRA RPM/TPM</text>
-                <text x="288" y="90" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">12 scopes · allow/block · IP &amp; quotas</text>
-
-                <rect x="276" y="110" width="248" height="44" fill="var(--paper)" stroke="var(--line)" stroke-width="1"/>
-                <text x="288" y="128" fill="var(--ink)" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600">Router · SlotTracker · PipeLane</text>
-                <text x="288" y="144" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">SSE streaming · failover · TunnelBroker</text>
-
-                <rect x="276" y="164" width="248" height="54" fill="var(--paper)" stroke="var(--line)" stroke-width="1"/>
-                <rect x="276" y="164" width="4" height="54" fill="var(--ok)"/>
-                <text x="290" y="184" fill="var(--ok)" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600">SQLite 3 WAL · foreign_keys</text>
-                <text x="290" y="200" fill="var(--secondary)" font-family="IBM Plex Mono, monospace" font-size="10">users · keys · nodes · gpus · usage</text>
-                <text x="290" y="212" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">busy_timeout · Argon2id · Ed25519</text>
-
-                <!-- Backends & Federation Column -->
-                <rect x="600" y="18" width="224" height="84" fill="var(--paper)" stroke="var(--line)" stroke-width="1.5"/>
-                <rect x="600" y="18" width="4" height="84" fill="var(--ok)"/>
-                <text x="614" y="38" fill="var(--ok)" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600">DIRECT URL NODES</text>
-                <text x="614" y="57" fill="var(--ink)" font-family="Tektur, sans-serif" font-size="13.5" font-weight="700">LAN / Tailscale / HTTPS</text>
-                <text x="614" y="75" fill="var(--secondary)" font-family="IBM Plex Mono, monospace" font-size="10">Ollama · vLLM · SGLang</text>
-                <text x="614" y="90" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">llama.cpp · TensorFold</text>
-
-                <rect x="600" y="114" width="224" height="90" fill="var(--paper)" stroke="var(--line)" stroke-width="1.5"/>
-                <rect x="600" y="114" width="4" height="90" fill="var(--warn)"/>
-                <text x="614" y="134" fill="var(--warn)" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600">OUTBOUND AGENT TUNNEL</text>
-                <text x="614" y="153" fill="var(--ink)" font-family="Tektur, sans-serif" font-size="13.5" font-weight="700">collective-agent (NAT)</text>
-                <text x="614" y="171" fill="var(--secondary)" font-family="IBM Plex Mono, monospace" font-size="10">/tunnel/v1/heartbeat · next</text>
-                <text x="614" y="188" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">NVIDIA / AMD ROCm + local /v1</text>
-
-                <rect x="600" y="218" width="224" height="78" fill="var(--paper)" stroke="var(--line)" stroke-width="1.5"/>
-                <rect x="600" y="218" width="4" height="78" fill="var(--signal)"/>
-                <text x="614" y="238" fill="var(--highlight)" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600">P2P FEDERATION</text>
-                <text x="614" y="257" fill="var(--ink)" font-family="Tektur, sans-serif" font-size="13.5" font-weight="700">Allied Collectives</text>
-                <text x="614" y="275" fill="var(--secondary)" font-family="IBM Plex Mono, monospace" font-size="10">Ed25519 signed peering</text>
-                <text x="614" y="288" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">inference &amp; compute quotas</text>
-
-                <!-- Connectors -->
-                <line x1="201" y1="70" x2="258" y2="70" stroke="var(--signal)" stroke-width="2" marker-end="url(#arrow-sig)"/>
-                <line x1="201" y1="182" x2="258" y2="182" stroke="var(--rule)" stroke-width="1.5" marker-end="url(#arrow-ink)"/>
-                <line x1="538" y1="60" x2="596" y2="60" stroke="var(--rule)" stroke-width="1.5" marker-end="url(#arrow-ink)"/>
-                <line x1="596" y1="158" x2="542" y2="158" stroke="var(--signal)" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arrow-sig)"/>
-                <path d="M 400 232 L 400 258 L 596 258" fill="none" stroke="var(--rule)" stroke-width="1.5" marker-end="url(#arrow-ink)"/>
-                <text x="412" y="252" fill="var(--muted)" font-family="IBM Plex Mono, monospace" font-size="10">Signed Federation Sync</text>
-                <text x="546" y="148" fill="var(--warn)" font-family="IBM Plex Mono, monospace" font-size="9.5">outbound</text>
-              </svg>
+            <div class="diagram-body diagram-body-img">
+              <button
+                type="button"
+                class="figure-trigger"
+                data-lightbox
+                data-lb-group="architecture"
+                data-lb-dark="./images/architecture-dark.png"
+                data-lb-light="./images/architecture-light.png"
+                data-lb-title="Plate 01 — Collective Data &amp; Control Plane"
+                data-lb-caption="Full system schematic: OpenAI SDKs and freestanding WASM32 UI connect to collective-server (RBAC, slot router, TunnelBroker, Ed25519 federation engine, SQLite 3 WAL) backed by direct GPUs, outbound NAT-piercing collective-agent workers, and priority-50 federated peers."
+                aria-label="Enlarge Collective system architecture schematic"
+              >
+                <img class="theme-img-dark" src="./images/architecture-dark.png" width="1600" height="900" loading="lazy" decoding="async" alt="Collective architecture schematic in dark theme showing clients, collective-server modules, SQLite WAL, direct URL nodes, outbound tunnel agent, and Ed25519 federation peers" />
+                <img class="theme-img-light" src="./images/architecture-light.png" width="1600" height="900" loading="lazy" decoding="async" alt="Collective architecture schematic in light theme showing clients, collective-server modules, SQLite WAL, direct URL nodes, outbound tunnel agent, and Ed25519 federation peers" />
+                <span class="zoom-badge" aria-hidden="true">Zoom schematic ↗</span>
+              </button>
             </div>
           </div>
 
@@ -406,10 +391,129 @@
           </div>
         </section>
 
-        <!-- SECTION 02: QUICKSTART & CONFIGURATION -->
-        <section class="doc-section" id="quickstart" data-section="quickstart" data-search-item data-search-kind="Section" data-search-title="02 Quickstart & Configuration" data-search-keywords="build.sh BLOOD_CC clang-22 wasm-ld founder setup token collective.toml">
+        <!-- SECTION 02: WEB CONSOLE VISUAL TOUR -->
+        <section class="doc-section" id="console-tour" data-section="console-tour" data-search-item data-search-kind="Section" data-search-title="02 Web Console Visual Tour" data-search-keywords="screenshots gallery night shift peoples press dual theme playground nodes keys compute federation admin auth gate">
           <div class="section-header">
-            <span class="section-index">02 // Bootstrapping</span>
+            <span class="section-index">02 // Interface Tour</span>
+            <h2>Web Console Visual Tour <a class="anchor-link" href="#console-tour" aria-label="Permalink to Web Console Visual Tour">#</a></h2>
+          </div>
+
+          <p>
+            Every screenshot below is captured live from <code>collective-server</code> serving freestanding <code>collective_ui.wasm</code> populated with fictional showcase data. Click any frame to inspect full-resolution details, or use <kbd>Shift+T</kbd> (theme) and <kbd>Shift+A</kbd> (dense Advanced mode) inside the console.
+          </p>
+
+          <h3 id="dual-themes" data-section="dual-themes" data-search-item data-search-kind="Section" data-search-title="Dual Themes: Night Shift & People's Press" data-search-keywords="dark light theme Shift+T Shift+A Night Shift People's Press">
+            Dual Themes: Night Shift &amp; People's Press <a class="anchor-link" href="#dual-themes" aria-label="Permalink to Dual Themes">#</a>
+          </h3>
+
+          <figure class="shot-card shot-card-wide">
+            <button
+              type="button"
+              class="shot-trigger"
+              data-lightbox
+              data-lb-group="themes"
+              data-lb-dark="./images/themes-comparison.png"
+              data-lb-light="./images/themes-comparison.png"
+              data-lb-title="Dual Theme System — Night Shift vs. People's Press"
+              data-lb-caption="Side-by-side comparison of Collective's two built-in Constructivist palettes, toggled instantaneously with Shift+T and persisted in localStorage."
+              aria-label="Enlarge Night Shift vs People's Press comparison"
+            >
+              <img src="./images/themes-comparison.png" width="1600" height="710" loading="lazy" decoding="async" alt="Side-by-side comparison of Collective Night Shift dark theme and People's Press light theme" />
+              <span class="zoom-badge" aria-hidden="true">Zoom ↗</span>
+            </button>
+            <div class="shot-body">
+              <div class="shot-title-row">
+                <span class="shot-title">Night Shift &amp; People's Press</span>
+                <span class="badge">Shift+T · Shift+A</span>
+              </div>
+              <p class="shot-desc">Dark charcoal control room (default) paired with a high-contrast warm newsprint broadside. Both palettes maintain WCAG AA contrast across every table, badge, form, and terminal readout.</p>
+            </div>
+          </figure>
+
+          <div class="shot-gallery">
+            <figure class="shot-card">
+              <button type="button" class="shot-trigger" data-lightbox data-lb-group="tour-auth" data-lb-dark="./images/ui-auth-dark.png" data-lb-title="Auth Gate — Constructivist Broadside" data-lb-caption="First-boot founder setup, Argon2id sign-in, and COL-XXXX-XXXX-XXXX invite redemption framed beside the original agitprop-tower.svg artwork." aria-label="Enlarge Auth Gate screenshot">
+                <img src="./images/ui-auth-dark.png" width="1440" height="900" loading="lazy" decoding="async" alt="Collective Auth Gate login screen with Constructivist optical relay illustration" />
+                <span class="zoom-badge" aria-hidden="true">Zoom ↗</span>
+              </button>
+              <div class="shot-body">
+                <div class="shot-title-row"><span class="shot-title">Auth Gate &amp; First-Boot Setup</span><span class="badge">Argon2id</span></div>
+                <p class="shot-desc">Split Constructivist monolith combining original SVG artwork with founder setup, sign-in, and role-scoped invite redemption.</p>
+              </div>
+            </figure>
+
+            <figure class="shot-card">
+              <button type="button" class="shot-trigger" data-lightbox data-lb-group="tour-playground" data-lb-dark="./images/ui-playground-dark.png" data-lb-title="Playground &amp; Reasoning Traces" data-lb-caption="Live SSE streaming chat with collapsible reasoning_content thought trace, formatted HTTP code block, Stop button, and live node latency attribution." aria-label="Enlarge Playground screenshot">
+                <img src="./images/ui-playground-dark.png" width="1440" height="1020" loading="lazy" decoding="async" alt="Collective Playground showing expanded Thought trace and streamed assistant reply" />
+                <span class="zoom-badge" aria-hidden="true">Zoom ↗</span>
+              </button>
+              <div class="shot-body">
+                <div class="shot-title-row"><span class="shot-title">Playground &amp; Thought Traces</span><span class="badge">SSE Live</span></div>
+                <p class="shot-desc">Stream directly against <code>/v1/chat/completions</code> with collapsible reasoning traces, generation parameters, and node attribution.</p>
+              </div>
+            </figure>
+
+            <figure class="shot-card">
+              <button type="button" class="shot-trigger" data-lightbox data-lb-group="tour-nodes" data-lb-dark="./images/ui-nodes-dark.png" data-lb-title="GPU Nodes &amp; Tunnel Fleet" data-lb-caption="Mixed direct URL and NAT-piercing tunnel nodes showing backend engines, Compute runner badges, live slot occupancy, latency, and routing priority." aria-label="Enlarge Nodes screenshot">
+                <img src="./images/ui-nodes-dark.png" width="1440" height="900" loading="lazy" decoding="async" alt="Collective Nodes management table showing direct and tunnel GPU nodes" />
+                <span class="zoom-badge" aria-hidden="true">Zoom ↗</span>
+              </button>
+              <div class="shot-body">
+                <div class="shot-title-row"><span class="shot-title">Nodes &amp; Capacity</span><span class="badge">Direct · Tunnel</span></div>
+                <p class="shot-desc">Manage LAN, Tailscale, and NAT-tunneled nodes with live slot tracking, priority weights, backend types, and edit drawers.</p>
+              </div>
+            </figure>
+
+            <figure class="shot-card">
+              <button type="button" class="shot-trigger" data-lightbox data-lb-group="tour-keys" data-lb-dark="./images/ui-keys-dark.png" data-lb-title="Fine-Grained API Keys" data-lb-caption="Advanced-mode API key inventory displaying scopes, monthly usage quotas, routing strategies, RPM/TPM/concurrency limits, and wildcard allow/block model policies." aria-label="Enlarge API Keys screenshot">
+                <img src="./images/ui-keys-dark.png" width="1440" height="900" loading="lazy" decoding="async" alt="Collective API Keys table with scopes, quotas, and model wildcard policies" />
+                <span class="zoom-badge" aria-hidden="true">Zoom ↗</span>
+              </button>
+              <div class="shot-body">
+                <div class="shot-title-row"><span class="shot-title">Scoped API Keys</span><span class="badge">BLAKE2s-256</span></div>
+                <p class="shot-desc">Control endpoint scopes, wildcard model rules, RPM/TPM budgets, socket-checked IP allowlists, and atomic secret rotation.</p>
+              </div>
+            </figure>
+
+            <figure class="shot-card">
+              <button type="button" class="shot-trigger" data-lightbox data-lb-group="tour-compute" data-lb-dark="./images/ui-compute-dark.png" data-lb-title="GPU Pool &amp; Training Job Queue" data-lb-caption="Multi-vendor NVIDIA RTX and AMD ROCm hardware telemetry paired with logical compute pools and queued, running (68%), and completed (100%) jobs." aria-label="Enlarge GPU Pool screenshot">
+                <img src="./images/ui-compute-dark.png" width="1440" height="1020" loading="lazy" decoding="async" alt="Collective GPU Pool showing NVIDIA RTX 5090/4090 and AMD RX 7900 XTX telemetry plus training jobs" />
+                <span class="zoom-badge" aria-hidden="true">Zoom ↗</span>
+              </button>
+              <div class="shot-body">
+                <div class="shot-title-row"><span class="shot-title">GPU Pool &amp; Jobs</span><span class="badge">NVIDIA · ROCm</span></div>
+                <p class="shot-desc">Live VRAM bars, utilization, thermals, driver versions, compute pools, and opt-in training jobs with <code>PROGRESS:0-100</code> updates.</p>
+              </div>
+            </figure>
+
+            <figure class="shot-card">
+              <button type="button" class="shot-trigger" data-lightbox data-lb-group="tour-federation" data-lb-dark="./images/ui-federation-dark.png" data-lb-title="Ed25519 P2P Federation" data-lb-caption="Instance Ed25519 identity bar alongside active peered collectives showing pinned public key prefixes, synced remote model catalogs, capability pills, and reciprocal quotas." aria-label="Enlarge Federation screenshot">
+                <img src="./images/ui-federation-dark.png" width="1440" height="900" loading="lazy" decoding="async" alt="Collective Federation screen showing two active Ed25519 peered collectives" />
+                <span class="zoom-badge" aria-hidden="true">Zoom ↗</span>
+              </button>
+              <div class="shot-body">
+                <div class="shot-title-row"><span class="shot-title">P2P Federation</span><span class="badge">Ed25519</span></div>
+                <p class="shot-desc">Pin peer keys via TOFU, sync remote catalogs with capability tags, configure reciprocal quotas, and trigger instant failover.</p>
+              </div>
+            </figure>
+
+            <figure class="shot-card shot-card-wide">
+              <button type="button" class="shot-trigger" data-lightbox data-lb-group="tour-admin" data-lb-dark="./images/ui-admin-dark.png" data-lb-title="Admin Console — Overview &amp; Audit" data-lb-caption="Permission-scoped governance console featuring live user/key/node/traffic metrics, quick actions, and a searchable chronological audit log." aria-label="Enlarge Admin Console screenshot">
+                <img src="./images/ui-admin-dark.png" width="1440" height="900" loading="lazy" decoding="async" alt="Collective Admin Console Overview and Audit tab" />
+                <span class="zoom-badge" aria-hidden="true">Zoom ↗</span>
+              </button>
+              <div class="shot-body">
+                <div class="shot-title-row"><span class="shot-title">Admin Console &amp; Audit Log</span><span class="badge">12-Scope RBAC</span></div>
+                <p class="shot-desc">Unified governance across Overview &amp; Audit, Users &amp; Invites, Global Keys, and Instance settings including consistent SQLite WAL backups.</p>
+              </div>
+            </figure>
+          </div>
+        </section>
+
+        <!-- SECTION 03: QUICKSTART & CONFIGURATION -->
+        <section class="doc-section" id="quickstart" data-section="quickstart" data-search-item data-search-kind="Section" data-search-title="03 Quickstart & Configuration" data-search-keywords="build.sh BLOOD_CC clang-22 wasm-ld founder setup token collective.toml">
+          <div class="section-header">
+            <span class="section-index">03 // Bootstrapping</span>
             <h2>Quickstart &amp; Configuration <a class="anchor-link" href="#quickstart" aria-label="Permalink to Quickstart">#</a></h2>
           </div>
 
@@ -708,12 +812,21 @@ stale_seconds = <span class="tok-n">300</span></code></pre>
           </div>
         </section>
 
-        <!-- SECTION 03: GPU NODES & AGENT TUNNEL -->
-        <section class="doc-section" id="nodes" data-section="nodes" data-search-item data-search-kind="Section" data-search-title="03 GPU Nodes & Agent Tunnel" data-search-keywords="nodes commissioning enrollment token agt-col- collective-agent tunnel ollama vllm llama.cpp tensorfold sglang backend-key rocm amd-smi rocm-smi nvidia-smi">
+        <!-- SECTION 04: GPU NODES & AGENT TUNNEL -->
+        <section class="doc-section" id="nodes" data-section="nodes" data-search-item data-search-kind="Section" data-search-title="04 GPU Nodes & Agent Tunnel" data-search-keywords="nodes commissioning enrollment token agt-col- collective-agent tunnel ollama vllm llama.cpp sglang backend-key rocm amd-smi rocm-smi nvidia-smi">
           <div class="section-header">
-            <span class="section-index">03 // Compute Fleet</span>
+            <span class="section-index">04 // Compute Fleet</span>
             <h2>GPU Nodes &amp; Agent Tunnel <a class="anchor-link" href="#nodes" aria-label="Permalink to GPU Nodes">#</a></h2>
           </div>
+
+          <figure class="doc-figure">
+            <div class="doc-figure-bar"><span>CONSOLE VIEW // NODES</span><span>DIRECT + TUNNEL · LIVE SLOTS</span></div>
+            <button type="button" class="figure-trigger" data-lightbox data-lb-group="tour-nodes" data-lb-dark="./images/ui-nodes-dark.png" data-lb-title="GPU Nodes &amp; Tunnel Fleet" data-lb-caption="Mixed direct URL and NAT-piercing tunnel nodes showing backend engines, Compute runner badges, live slot occupancy, latency, and routing priority." aria-label="Enlarge Nodes console screenshot">
+              <img src="./images/ui-nodes-dark.png" width="1440" height="900" loading="lazy" decoding="async" alt="Collective Nodes console view showing direct and tunnel GPU rigs" />
+              <span class="zoom-badge" aria-hidden="true">Zoom ↗</span>
+            </button>
+            <figcaption><span>Mix direct LAN/Tailscale endpoints and outbound NAT-piercing <code>collective-agent</code> rigs in a single routing table.</span></figcaption>
+          </figure>
 
           <p>
             Collective routes inference across any mix of directly reachable inference servers and home GPU rigs operating behind residential NAT or corporate firewalls. Nodes support two visibility scopes: <code>collective</code> (shared across all permitted members) and <code>private</code> (accessible exclusively to the node owner and admins). Open the <strong>Node</strong> or <strong>Model</strong> edit drawers in the Web Console to tune concurrency, priority, weight, visibility, aliases, context windows, and capabilities live.
@@ -880,12 +993,21 @@ curl -sS -X POST https://hub.example.com/api/v1/nodes \
           </div>
         </section>
 
-        <!-- SECTION 04: ADMIN CONSOLE, RBAC & USER MANAGEMENT -->
-        <section class="doc-section" id="rbac" data-section="rbac" data-search-item data-search-kind="Section" data-search-title="04 Admin Console, RBAC & User Management" data-search-keywords="rbac admin member guest disabled scopes custom_permissions monthly_token_limit audit last admin">
+        <!-- SECTION 05: ADMIN CONSOLE, RBAC & USER MANAGEMENT -->
+        <section class="doc-section" id="rbac" data-section="rbac" data-search-item data-search-kind="Section" data-search-title="05 Admin Console, RBAC & User Management" data-search-keywords="rbac admin member guest disabled scopes custom_permissions monthly_token_limit audit last admin">
           <div class="section-header">
-            <span class="section-index">04 // Governance &amp; Access Control</span>
+            <span class="section-index">05 // Governance &amp; Access Control</span>
             <h2>Admin Console, RBAC &amp; User Management <a class="anchor-link" href="#rbac" aria-label="Permalink to RBAC">#</a></h2>
           </div>
+
+          <figure class="doc-figure">
+            <div class="doc-figure-bar"><span>CONSOLE VIEW // ADMIN</span><span>OVERVIEW &amp; AUDIT LOG</span></div>
+            <button type="button" class="figure-trigger" data-lightbox data-lb-group="tour-admin" data-lb-dark="./images/ui-admin-dark.png" data-lb-title="Admin Console — Overview &amp; Audit" data-lb-caption="Permission-scoped governance console featuring live user/key/node/traffic metrics, quick actions, and a searchable chronological audit log." aria-label="Enlarge Admin Console screenshot">
+              <img src="./images/ui-admin-dark.png" width="1440" height="900" loading="lazy" decoding="async" alt="Collective Admin Console Overview and Audit log" />
+              <span class="zoom-badge" aria-hidden="true">Zoom ↗</span>
+            </button>
+            <figcaption><span>Inspect live user, session, key, node, and 24h traffic metrics alongside the chronological administrative audit log.</span></figcaption>
+          </figure>
 
           <p>
             Collective enforces capability-based Role-Based Access Control (RBAC) across every management endpoint and data-plane operation. Every account has one <strong>base role</strong>, an optional custom override mode (<code>custom_permissions: true</code> with an explicit <code>permissions</code> scope array), an optional per-user <strong><code>monthly_token_limit</code></strong>, and an independent <strong><code>disabled</code></strong> suspension switch. Each user response exposes the resolved <code>effective_permissions</code> list.
@@ -1114,12 +1236,21 @@ curl -sS https://hub.example.com/api/v1/admin/summary \
           </p>
         </section>
 
-        <!-- SECTION 05: FINE-GRAINED API KEY PERMISSIONS -->
-        <section class="doc-section" id="api-keys" data-section="api-keys" data-search-item data-search-kind="Section" data-search-title="05 Fine-Grained API Key Permissions" data-search-keywords="sk-col scopes chat completions embeddings models allowed_models blocked_models allowed_nodes allow_streaming allow_federated max_tokens_per_request rpm_limit tpm_limit daily_token_limit monthly_token_limit reset_usage allowed_ips rotate">
+        <!-- SECTION 06: FINE-GRAINED API KEY PERMISSIONS -->
+        <section class="doc-section" id="api-keys" data-section="api-keys" data-search-item data-search-kind="Section" data-search-title="06 Fine-Grained API Key Permissions" data-search-keywords="sk-col scopes chat completions embeddings models allowed_models blocked_models allowed_nodes allow_streaming allow_federated max_tokens_per_request rpm_limit tpm_limit daily_token_limit monthly_token_limit reset_usage allowed_ips rotate">
           <div class="section-header">
-            <span class="section-index">05 // Data-Plane Policy</span>
+            <span class="section-index">06 // Data-Plane Policy</span>
             <h2>Fine-Grained API Key Permissions <a class="anchor-link" href="#api-keys" aria-label="Permalink to API Keys">#</a></h2>
           </div>
+
+          <figure class="doc-figure">
+            <div class="doc-figure-bar"><span>CONSOLE VIEW // API KEYS</span><span>SCOPES · QUOTAS · MODEL RULES</span></div>
+            <button type="button" class="figure-trigger" data-lightbox data-lb-group="tour-keys" data-lb-dark="./images/ui-keys-dark.png" data-lb-title="Fine-Grained API Keys" data-lb-caption="Advanced-mode API key inventory displaying scopes, monthly usage quotas, routing strategies, RPM/TPM/concurrency limits, and wildcard allow/block model policies." aria-label="Enlarge API Keys console screenshot">
+              <img src="./images/ui-keys-dark.png" width="1440" height="900" loading="lazy" decoding="async" alt="Collective API Keys table displaying scopes, strategies, and quotas" />
+              <span class="zoom-badge" aria-hidden="true">Zoom ↗</span>
+            </button>
+            <figcaption><span>Every <code>sk-col-…</code> key enforces endpoint scopes, wildcard model allow/block lists, RPM/TPM caps, and socket-checked IP allowlists.</span></figcaption>
+          </figure>
 
           <p>
             API keys use the <code>sk-col-&lt;48-hex-chars&gt;</code> format. Only the first 14 characters (<code>key_prefix</code>) and a BLAKE2s-256 digest (<code>key_hash</code>) are persisted in SQLite. Every key carries an enforceable policy evaluated on every <code>/v1/*</code> request before a slot is acquired on any GPU node.
@@ -1148,7 +1279,7 @@ curl -sS https://hub.example.com/api/v1/admin/summary \
                   <td class="nowrap"><code>allowed_models</code></td>
                   <td class="mono">string[]</td>
                   <td class="mono">[] (all)</td>
-                  <td>Exact IDs or prefix/glob wildcards (e.g. <code>["qwen2.5-*", "nemochonk-*"]</code>). Empty list permits all online catalog models unless excluded by <code>blocked_models</code>.</td>
+                  <td>Exact IDs or prefix/glob wildcards (e.g. <code>["qwen3-*", "llama-3.3-*"]</code>). Empty list permits all online catalog models unless excluded by <code>blocked_models</code>.</td>
                 </tr>
                 <tr data-search-item data-search-kind="Key Policy" data-search-title="blocked_models" data-search-keywords="wildcard denylist override precedence">
                   <td class="nowrap"><code>blocked_models</code></td>
@@ -1243,8 +1374,8 @@ curl -sS -X POST https://hub.example.com/api/v1/keys \
     "name": "ci-summarizer",
     "description": "CI PR summary worker key",
     "scopes": ["chat", "models"],
-    "allowed_models": ["qwen2.5-*", "nemochonk-*"],
-    "blocked_models": ["qwen2.5-72b*"],
+    "allowed_models": ["qwen3-*", "qwen2.5-coder-*"],
+    "blocked_models": ["qwen3-235b*"],
     "allowed_nodes": ["node_4090_rig1"],
     "allow_streaming": true,
     "allow_federated": false,
@@ -1273,10 +1404,10 @@ curl -sS -X POST https://hub.example.com/api/v1/keys/key_9a10f4c2/rotate \
           </div>
         </section>
 
-        <!-- SECTION 06: API REFERENCE -->
-        <section class="doc-section" id="api-reference" data-section="api-reference" data-search-item data-search-kind="Section" data-search-title="06 API Reference" data-search-keywords="openai data plane management rest api curl python typescript endpoints">
+        <!-- SECTION 07: API REFERENCE -->
+        <section class="doc-section" id="api-reference" data-section="api-reference" data-search-item data-search-kind="Section" data-search-title="07 API Reference" data-search-keywords="openai data plane management rest api curl python typescript endpoints">
           <div class="section-header">
-            <span class="section-index">06 // Protocol Reference</span>
+            <span class="section-index">07 // Protocol Reference</span>
             <h2>API Reference <a class="anchor-link" href="#api-reference" aria-label="Permalink to API Reference">#</a></h2>
           </div>
 
@@ -1432,6 +1563,15 @@ emb = client.embeddings.create(
               The Web Console's Playground talks directly to <code>/v1/chat/completions</code> with live SSE or buffered delivery, renders model reasoning traces (<code>reasoning_content</code>) in a dedicated collapsible panel separate from final assistant text, provides an instant <strong>Stop</strong> button to abort in-flight streams, and exposes <code>max_tokens</code>, <code>temperature</code>, and <code>reasoning_effort</code> controls per conversation.
             </p>
           </div>
+
+          <figure class="doc-figure">
+            <div class="doc-figure-bar"><span>CONSOLE VIEW // PLAYGROUND</span><span>SSE STREAM · REASONING TRACE</span></div>
+            <button type="button" class="figure-trigger" data-lightbox data-lb-group="tour-playground" data-lb-dark="./images/ui-playground-dark.png" data-lb-title="Playground &amp; Reasoning Traces" data-lb-caption="Live SSE streaming chat with collapsible reasoning_content thought trace, formatted HTTP code block, Stop button, and live node latency attribution." aria-label="Enlarge Playground screenshot">
+              <img src="./images/ui-playground-dark.png" width="1440" height="1020" loading="lazy" decoding="async" alt="Collective Playground streaming reasoning_content and formatted response" />
+              <span class="zoom-badge" aria-hidden="true">Zoom ↗</span>
+            </button>
+            <figcaption><span>Live SSE response streamed through <code>/v1/chat/completions</code> with collapsible thought trace and node latency header.</span></figcaption>
+          </figure>
 
           <h3 id="management-api" data-section="management-api" data-search-item data-search-kind="Section" data-search-title="Management REST API (/api/v1)" data-search-keywords="rest api health auth sessions users admin summary backup sqlite keys nodes invites pools compute federation usage instance">
             Management REST API (<code>/api/v1</code>) <a class="anchor-link" href="#management-api" aria-label="Permalink to Management REST API">#</a>
@@ -1671,11 +1811,11 @@ emb = client.embeddings.create(
                   <td><code>nodes:manage</code></td>
                   <td>Probe direct backend for models (<code>POST /discover</code>), upsert model aliases/concurrency (<code>POST /models</code>), or detach (<code>DELETE /models/{model_id}</code>).</td>
                 </tr>
-                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET / POST /api/v1/compute/pools &amp; /api/v1/pools" data-search-keywords="compute pools gpus training jobs">
+                <tr data-search-item data-search-kind="Endpoint" data-search-title="GET / POST /api/v1/compute/pools" data-search-keywords="compute pools gpus training jobs">
                   <td><span class="method-badge method-get">CRUD</span></td>
                   <td class="nowrap"><code>/api/v1/compute/gpus</code> · <code>/pools</code> · <code>/jobs</code></td>
                   <td><code>compute:manage</code></td>
-                  <td>Inspect fleet GPUs (<code>/api/v1/compute/gpus</code>), manage pools (<code>/api/v1/compute/pools</code> / <code>/api/v1/pools</code>), and submit/update training jobs (<code>/api/v1/compute/jobs/{id}</code>).</td>
+                  <td>Inspect fleet GPUs (<code>/api/v1/compute/gpus</code>), manage pools (<code>/api/v1/compute/pools</code>), and submit/update training jobs (<code>/api/v1/compute/jobs</code>, <code>PATCH /api/v1/compute/jobs/{id}</code>).</td>
                 </tr>
                 <tr data-search-item data-search-kind="Endpoint" data-search-title="GET / POST / PATCH / DELETE /api/v1/federation/peers" data-search-keywords="federation peers ed25519 peering endpoint_url public_key_hex direction">
                   <td><span class="method-badge method-post">CRUD</span></td>
@@ -1774,12 +1914,21 @@ emb = client.embeddings.create(
           </div>
         </section>
 
-        <!-- SECTION 07: COMPUTE POOLS & FEDERATION -->
-        <section class="doc-section" id="compute-pools" data-section="compute-pools" data-search-item data-search-kind="Section" data-search-title="07 Compute Pools & Federation" data-search-keywords="gpu pools training jobs lora qlora full_finetune eval ed25519 federation p2p peering">
+        <!-- SECTION 08: COMPUTE POOLS & FEDERATION -->
+        <section class="doc-section" id="compute-pools" data-section="compute-pools" data-search-item data-search-kind="Section" data-search-title="08 Compute Pools & Federation" data-search-keywords="gpu pools training jobs lora qlora full_finetune eval ed25519 federation p2p peering">
           <div class="section-header">
-            <span class="section-index">07 // Pillars 2 &amp; 3</span>
+            <span class="section-index">08 // Pillars 2 &amp; 3</span>
             <h2>Compute Pools &amp; Federation <a class="anchor-link" href="#compute-pools" aria-label="Permalink to Compute Pools &amp; Federation">#</a></h2>
           </div>
+
+          <figure class="doc-figure">
+            <div class="doc-figure-bar"><span>CONSOLE VIEW // GPU POOL</span><span>NVIDIA + AMD ROCm · JOB QUEUE</span></div>
+            <button type="button" class="figure-trigger" data-lightbox data-lb-group="tour-compute" data-lb-dark="./images/ui-compute-dark.png" data-lb-title="GPU Pool &amp; Training Job Queue" data-lb-caption="Multi-vendor NVIDIA RTX and AMD ROCm hardware telemetry paired with logical compute pools and queued, running (68%), and completed (100%) jobs." aria-label="Enlarge GPU Pool console screenshot">
+              <img src="./images/ui-compute-dark.png" width="1440" height="1020" loading="lazy" decoding="async" alt="Collective GPU Pool showing NVIDIA and AMD hardware stats and training jobs" />
+              <span class="zoom-badge" aria-hidden="true">Zoom ↗</span>
+            </button>
+            <figcaption><span>Multi-vendor VRAM, load, thermal, and driver telemetry aggregated across pooled rigs with live training job progress bars.</span></figcaption>
+          </figure>
 
           <h3>Shared GPU Compute Pools</h3>
           <p>
@@ -1932,6 +2081,15 @@ curl -sS -X POST https://hub.example.com/api/v1/compute/jobs \
           <h3 id="federation" data-section="federation" data-search-item data-search-kind="Section" data-search-title="Ed25519 Signed P2P Federation" data-search-keywords="ed25519 public_key_hex peering mutual inbound outbound allow_federated /federation/v1 identity handshake catalog sync tofu nonce replay anti-loop hops priority 50 X-Collective-Fed-Signature">
             Ed25519 Signed P2P Federation <a class="anchor-link" href="#federation" aria-label="Permalink to Federation">#</a>
           </h3>
+
+          <figure class="doc-figure">
+            <div class="doc-figure-bar"><span>CONSOLE VIEW // FEDERATION</span><span>ED25519 PEERS · CATALOG SYNC</span></div>
+            <button type="button" class="figure-trigger" data-lightbox data-lb-group="tour-federation" data-lb-dark="./images/ui-federation-dark.png" data-lb-title="Ed25519 P2P Federation" data-lb-caption="Instance Ed25519 identity bar alongside active peered collectives showing pinned public key prefixes, synced remote model catalogs, capability pills, and reciprocal quotas." aria-label="Enlarge Federation console screenshot">
+              <img src="./images/ui-federation-dark.png" width="1440" height="900" loading="lazy" decoding="async" alt="Collective Federation screen showing allied Ed25519 peered collectives" />
+              <span class="zoom-badge" aria-hidden="true">Zoom ↗</span>
+            </button>
+            <figcaption><span>Linked collectives publish Ed25519 identity keys, synced model catalogs with capability tags, and reciprocal in/out concurrency quotas.</span></figcaption>
+          </figure>
 
           <p>
             Every Collective hub generates an <strong>Ed25519 identity keypair</strong> on first initialization, persisted in <code>instance_config</code>. Copy the SHA-256 fingerprint from <strong>Settings → About</strong> or <strong>Admin → Instance</strong>, or probe the hex public key directly via <code>GET /api/v1/instance</code> or <code>GET /federation/v1/identity</code>. Peered collectives exchange signed handshakes, synchronize model catalogs, and proxy 1-hop streaming and non-streaming inference across hubs over <code>/federation/v1/*</code>.
@@ -2121,10 +2279,10 @@ curl -sS -X POST https://hub.example.com/api/v1/federation/peers/peer_4c81e2a0/s
           </div>
         </section>
 
-        <!-- SECTION 08: RAILWAY DEPLOYMENT GUIDE -->
-        <section class="doc-section" id="railway" data-section="railway" data-search-item data-search-kind="Section" data-search-title="08 Railway Deployment Guide" data-search-keywords="railway deploy root directory /docs railway.json Dockerfile Caddyfile healthz volume /data COLLECTIVE_PORT COLLECTIVE_DB COLLECTIVE_DB_PATH">
+        <!-- SECTION 09: RAILWAY DEPLOYMENT GUIDE -->
+        <section class="doc-section" id="railway" data-section="railway" data-search-item data-search-kind="Section" data-search-title="09 Railway Deployment Guide" data-search-keywords="railway deploy root directory /docs railway.json Dockerfile Caddyfile healthz volume /data COLLECTIVE_PORT COLLECTIVE_DB COLLECTIVE_DB_PATH">
           <div class="section-header">
-            <span class="section-index">08 // Cloud Operations</span>
+            <span class="section-index">09 // Cloud Operations</span>
             <h2>Railway Deployment Guide <a class="anchor-link" href="#railway" aria-label="Permalink to Railway Deployment">#</a></h2>
           </div>
 
@@ -2175,6 +2333,7 @@ curl -sS -X POST https://hub.example.com/api/v1/federation/peers/peer_4c81e2a0/s
 
 <span class="tok-k">COPY</span> Caddyfile /etc/caddy/Caddyfile
 <span class="tok-k">COPY</span> index.html styles.css docs.js favicon.svg /srv/docs/
+<span class="tok-k">COPY</span> images /srv/docs/images
 
 <span class="tok-k">RUN</span> caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 
@@ -2293,10 +2452,55 @@ COLLECTIVE_SOAK_KEY="sk-col-..." ./scripts/soak-test.py \
           </div>
         </section>
 
-        <!-- SECTION 09: LICENSE & ABOUT -->
-        <section class="doc-section" id="license" data-section="license" data-search-item data-search-kind="Section" data-search-title="09 License & About (MITNC-1.0)" data-search-keywords="license MIT NO CLAUDE MITNC-1.0 Outcrop Labs copyright SPDX">
+        <!-- SECTION 10: TROUBLESHOOTING & OPERATIONS FAQ -->
+        <section class="doc-section" id="troubleshooting" data-section="troubleshooting" data-search-item data-search-kind="Section" data-search-title="10 Troubleshooting & Operations FAQ" data-search-keywords="faq troubleshoot nat firewall 409 conflict allowed_ips trusted proxies stale models backup sqlite wal">
           <div class="section-header">
-            <span class="section-index">09 // Legal &amp; Attribution</span>
+            <span class="section-index">10 // Field Notes</span>
+            <h2>Troubleshooting &amp; Operations FAQ <a class="anchor-link" href="#troubleshooting" aria-label="Permalink to Troubleshooting">#</a></h2>
+          </div>
+
+          <div class="faq-list">
+            <details class="faq-item" open>
+              <summary>Why does an API key with <code>allowed_ips</code> return <code>403</code> behind Caddy, Nginx, or Railway?</summary>
+              <div class="faq-body">
+                <p>To prevent <code>X-Forwarded-For</code> spoofing, Collective evaluates <code>allowed_ips</code> strictly against the TCP socket peer address unless that peer matches <code>COLLECTIVE_TRUSTED_PROXIES</code> (or <code>[server].trusted_proxies</code> in <code>collective.toml</code>). Add your reverse proxy's socket IP (for example <code>127.0.0.1</code> when running Caddy on the same host) to <code>COLLECTIVE_TRUSTED_PROXIES</code> and restart.</p>
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>Why did my home GPU tunnel node flip to Offline?</summary>
+              <div class="faq-body">
+                <p><code>collective-server</code> marks a tunnel node offline when no heartbeat arrives within <code>COLLECTIVE_STALE_NODE_SECONDS</code> (default <code>60s</code>). Verify that <code>collective-agent</code> is running (<code>systemctl --user status collective-agent</code>), that outbound HTTPS reaches your hub's <code>/tunnel/v1/heartbeat</code> route, and that your node token (<code>agt-col-…</code>) matches the commissioned node.</p>
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>How do I resolve a <code>409 Conflict</code> during Ed25519 federation sync?</summary>
+              <div class="faq-body">
+                <p>Once a peer's <code>public_key_hex</code> is pinned via TOFU (or entered manually), any key mismatch triggers <code>409 Conflict</code> to stop impersonation. If the remote hub intentionally regenerated its SQLite database or Ed25519 identity, confirm its new key out-of-band via <code>GET /federation/v1/identity</code>, update the pinned key with <code>PATCH /api/v1/federation/peers/{id}</code>, and re-run <code>POST /api/v1/federation/peers/{id}/sync</code>.</p>
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>Why did an unloaded model disappear from <code>/v1/models</code>?</summary>
+              <div class="faq-body">
+                <p>Automatic stale-model pruning removes models from a node's catalog whenever subsequent discovery probes (or 15s agent heartbeats) confirm the backend no longer serves them. Reload the model in Ollama / vLLM / llama.cpp and wait for the next heartbeat or click <strong>Discover models</strong> in the Node drawer.</p>
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>Can I back up SQLite safely while traffic is live?</summary>
+              <div class="faq-body">
+                <p>Yes. Never copy only <code>collective.db</code> while omitting <code>-wal</code>/<code>-shm</code>. Instead, download a consistent snapshot via <code>GET /api/v1/admin/backup</code> (requires <code>instance:manage</code>) from the CLI or <strong>Admin → Instance</strong> without stopping the server.</p>
+              </div>
+            </details>
+          </div>
+        </section>
+
+        <!-- SECTION 11: LICENSE & ABOUT -->
+        <section class="doc-section" id="license" data-section="license" data-search-item data-search-kind="Section" data-search-title="11 License & About (MITNC-1.0)" data-search-keywords="license MIT NO CLAUDE MITNC-1.0 Outcrop Labs copyright SPDX">
+          <div class="section-header">
+            <span class="section-index">11 // Legal &amp; Attribution</span>
             <h2>License &amp; About <a class="anchor-link" href="#license" aria-label="Permalink to License">#</a></h2>
           </div>
 
@@ -2333,13 +2537,39 @@ COLLECTIVE_SOAK_KEY="sk-col-..." ./scripts/soak-test.py \
           <span>Copyright &copy; 2026 Outcrop Labs · Licensed under MIT + NO CLAUDE (MITNC-1.0)</span>
           <div class="footer-links">
             <a href="#top">Back to Top</a>
+            <a href="#console-tour">Console Tour</a>
             <a href="#api-reference">API Reference</a>
             <a href="#railway">Railway Guide</a>
+            <a href="https://github.com/outcrop-labs/collective" target="_blank" rel="noopener noreferrer">GitHub</a>
             <a href="#license">License</a>
           </div>
         </footer>
       </div>
     </main>
+  </div>
+
+  <!-- Interactive Lightbox Modal -->
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-labelledby="lightbox-title" aria-hidden="true">
+    <div class="lightbox-dialog">
+      <div class="lightbox-head">
+        <div class="lightbox-title-group">
+          <span class="lightbox-count" id="lightbox-count">1 / 1</span>
+          <span class="lightbox-title" id="lightbox-title">Preview</span>
+        </div>
+        <div class="lightbox-controls">
+          <button type="button" class="lightbox-btn" id="lightbox-prev" aria-label="Previous image">← Prev</button>
+          <button type="button" class="lightbox-btn" id="lightbox-next" aria-label="Next image">Next →</button>
+          <button type="button" class="lightbox-btn lightbox-close" id="lightbox-close" aria-label="Close preview">Esc ×</button>
+        </div>
+      </div>
+      <div class="lightbox-stage">
+        <img id="lightbox-img" alt="" />
+      </div>
+      <div class="lightbox-foot">
+        <span id="lightbox-caption"></span>
+        <span class="lightbox-hint">← / → Navigate · Esc Close · Shift+T Theme</span>
+      </div>
+    </div>
   </div>
 
   <div class="sr-only" id="copy-announcer" aria-live="polite" aria-atomic="true"></div>
